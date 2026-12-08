@@ -1,6 +1,10 @@
 # Lucy Engine (v1.5)
 
-Pure-Rust + custom CUDA inference engine designed from scratch for legacy datacenter GPUs (**NVIDIA Tesla V100 `sm_70`** and **Tesla P100 `sm_60`**) with zero Python runtime overhead.
+[English](README.md) | [한국어](README_KO.md)
+
+Pure-Rust + custom CUDA inference engine built from scratch for legacy datacenter GPUs (**NVIDIA Tesla V100 `sm_70`** and **Tesla P100 `sm_60`**) with zero Python runtime overhead.
+
+> **한국어 요약**: 파이썬 런타임 없이 순수 Rust + 커스텀 CUDA 커널로 구현한 V100(`sm_70`) · P100(`sm_60`) 전용 LLM 추론 엔진입니다. 자세한 한국어 설명은 [README_KO.md](README_KO.md)를 참고하세요.
 
 ## Key Features
 
