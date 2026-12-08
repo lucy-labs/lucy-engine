@@ -1,0 +1,8 @@
+/cuda/build/
+/rust/target/
+*.so
+*.o
+*.ptx
+*.log
+*.bak*
+.DS_Store

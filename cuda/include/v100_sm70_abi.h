@@ -1,0 +1,221 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    V100_OK = 0,
+    V100_ERR_INVALID_ARG = 1,
+    V100_ERR_CUDA = 2,
+    V100_ERR_UNSUPPORTED = 3
+} v100_status_t;
+
+typedef enum {
+    V100_QUANT_FP16 = 0,
+    V100_QUANT_NVFP4 = 1,
+    V100_QUANT_AWQ_INT4_G32 = 2,
+    V100_QUANT_AWQ_INT4_G128 = 3,
+    V100_QUANT_FP8_E4M3 = 4
+} v100_quant_t;
+
+typedef struct {
+    int32_t tile_m;
+    int32_t tile_n;
+    int32_t tile_k;
+    int32_t split_k;
+} v100_gemm_lut_entry_t;
+
+typedef struct {
+    float max_logit_margin;
+    float min_prob_ratio;
+    int32_t top_k;
+    int32_t strict_greedy;
+} v100_relax_cfg_t;
+
+typedef void* v100_graph_handle_t;
+
+/* 1. 공용 양자화 행렬곱 (uint4 128비트 벡터 GEMV / M>8 WMMA 더블버퍼 텐서코어 GEMM) */
+v100_status_t v100_sm70_quant_linear_f16(
+    const void* x_f16, const void* w_packed, const void* scales_f16,
+    const void* zeros_packed, void* y_f16,
+    int32_t M, int32_t N, int32_t K, v100_quant_t quant_type,
+    const v100_gemm_lut_entry_t* lut_override, void* cuda_stream
+);
+
+/* 2. 공용 MoE 그룹 행렬곱 (QwenNext-Flash · 딥시크 · 신형 MoE 공용) */
+v100_status_t v100_sm70_moe_grouped_linear_f16(
+    const void* x_f16, const void* w_experts_packed, const void* scales_f16,
+    const int32_t* expert_ids, const float* expert_weights, void* y_f16,
+    int32_t num_tokens, int32_t top_k, int32_t N, int32_t K,
+    v100_quant_t quant_type, void* cuda_stream
+);
+
+/* 3-A. 원패스 융합 RMSNorm + RoPE */
+v100_status_t v100_sm70_fused_rmsnorm_rope_f16(
+    const void* x_f16, const void* norm_weight_f16, const int32_t* positions,
+    void* out_f16, int32_t num_tokens, int32_t hidden_size, int32_t head_dim,
+    float eps, float rope_theta, void* cuda_stream
+);
+
+/* 3-B. 원패스 융합 Residual Add + RMSNorm (커널 런치 절감) */
+v100_status_t v100_sm70_fused_residual_rmsnorm_f16(
+    void* residual_f16, const void* delta_f16, const void* norm_weight_f16,
+    void* out_f16, int32_t num_tokens, int32_t hidden_size, float eps, void* cuda_stream
+);
+
+/* 4-A. Flash-V100 Split-K 디코드 GQA 어텐션 (FP16 / FP8-E4M3 KV, 긴 문맥 병렬 분할) */
+v100_status_t v100_sm70_attention_step_f16(
+    const void* q_f16, const void* k_cache, const void* v_cache,
+    const int32_t* seq_lens, void* out_f16,
+    int32_t batch_size, int32_t max_seq_len, int32_t num_heads, int32_t num_kv_heads,
+    int32_t head_dim, int32_t is_fp8_kv, float kv_scale, void* cuda_stream
+);
+
+/* 4-B. GDN 선형 어텐션 1-Pass 순환 상태 갱신 (공유메모리 q/k 캐싱 + 레지스터 갱신) */
+v100_status_t v100_sm70_gdn_linear_attn_step_f16(
+    const void* q_f16, const void* k_f16, const void* v_f16,
+    const float* decay_f32, const float* beta_f32, float* state_f32, void* out_f16,
+    int32_t batch_size, int32_t num_heads, int32_t head_dim, void* cuda_stream
+);
+
+/* 5. NVLink TP4/TP8 커스텀 올리듀스 (PACK32 + IPC 스핀 배리어) */
+v100_status_t v100_sm70_nvlink_allreduce_f16(
+    void* local_buf_f16, void** peer_bufs_f16, uint32_t** peer_flags,
+    uint32_t step_seq, int32_t num_elems, int32_t rank, int32_t world_size, void* cuda_stream
+);
+
+/* 6. 공용 초안 검증기 (MTP / DFlash2 + Relaxed Greedy 완화 수락) */
+v100_status_t v100_sm70_relaxed_verify_topk(
+    const int32_t* draft_tokens, const int32_t* target_topk_ids,
+    const float* target_topk_logits, int32_t* accepted_tokens,
+    int32_t* accepted_counts, int32_t batch_size, int32_t k_spec,
+    v100_relax_cfg_t cfg, void* cuda_stream
+);
+
+/* 7. 순수 러스트/C++용 CUDA Graph 캡처·실행 API (파이썬 런타임 0%) */
+v100_status_t v100_sm70_graph_begin_capture(void* cuda_stream);
+v100_status_t v100_sm70_graph_end_capture(void* cuda_stream, v100_graph_handle_t* out_graph);
+v100_status_t v100_sm70_graph_launch(v100_graph_handle_t graph, void* cuda_stream);
+v100_status_t v100_sm70_graph_destroy(v100_graph_handle_t graph);
+
+
+/* 8-A. 프리필(pf_hi) 전용 고속 4비트 -> FP16 블록 역양자화 (cuBLASLt FP16 텐서코어 직결용) */
+v100_status_t v100_sm70_dequant_fp16_block(
+    const void* w_packed, const void* scales_f16, const void* zeros_packed,
+    void* w_f16_out, int32_t N, int32_t K, v100_quant_t quant_type, void* cuda_stream
+);
+
+/* 8-B. 인과(Causal) 블록 스킵 + 역순 스케줄링 Flash-V100 프리필 어텐션 */
+v100_status_t v100_sm70_flash_prefill_causal_f16(
+    const void* q_f16, const void* k_f16, const void* v_f16, void* out_f16,
+    int32_t batch_size, int32_t seq_len, int32_t num_heads, int32_t num_kv_heads,
+    int32_t head_dim, void* cuda_stream
+);
+
+/* 8-C. GDN 선형 어텐션 청크 병렬 프리필 (27B · QwenNext-Flash 하이브리드 75% 층 공용) */
+v100_status_t v100_sm70_gdn_chunk_prefill_f16(
+    const void* q_f16, const void* k_f16, const void* v_f16,
+    const float* decay_f32, const float* beta_f32, float* state_f32, void* out_f16,
+    int32_t batch_size, int32_t seq_len, int32_t num_heads, int32_t head_dim, void* cuda_stream
+);
+
+
+/* 8-D. 프리필(pf_hi) cuBLAS FP16 텐서코어(125 TFLOPS) 직결 선형층 (dequant -> cublasGemmEx) */
+v100_status_t v100_sm70_prefill_linear_f16(
+    const void* x_f16, const void* w_packed, const void* scales_f16, const void* zeros_packed,
+    void* w_f16_scratch, void* y_f16, int32_t M, int32_t N, int32_t K,
+    v100_quant_t quant_type, void* cuda_stream
+);
+
+/* 9. 순수 러스트용 GPU 메모리·디바이스·스트림 관리 C ABI (파이썬 PyTorch 0%) */
+v100_status_t v100_sm70_set_device(int32_t device_id);
+v100_status_t v100_sm70_malloc(void** dev_ptr, size_t bytes);
+v100_status_t v100_sm70_free(void* dev_ptr);
+v100_status_t v100_sm70_memcpy_h2d(void* dst_dev, const void* src_host, size_t bytes, void* cuda_stream);
+v100_status_t v100_sm70_memcpy_d2h(void* dst_host, const void* src_dev, size_t bytes, void* cuda_stream);
+v100_status_t v100_sm70_stream_create(void** out_stream);
+v100_status_t v100_sm70_stream_sync(void* cuda_stream);
+v100_status_t v100_sm70_stream_destroy(void* cuda_stream);
+
+
+/* 10. 홈랩 실전 교훈 반영 업그레이드: 동적 SM 조회 · 정렬 그룹 MoE 프리필 · 2블록 MoE 디코드 · q<=8 3D Split-K · aux_stream 이벤트 */
+v100_status_t v100_sm70_device_sm_count(int32_t device_id, int32_t* out_sm_count);
+
+/* 10-A. 전문가별 정렬 그룹 MoE 프리필 GEMM (청크 m=1 GEMV 대비 8~9배 가속 구조) */
+v100_status_t v100_sm70_moe_sorted_prefill_gemm_f16(
+    const void* x_f16, const void* w_experts_packed, const void* scales_f16,
+    const int32_t* sorted_token_ids, const int32_t* expert_offsets,
+    const float* sorted_weights, void* y_f16,
+    int32_t num_experts, int32_t N, int32_t K,
+    v100_quant_t quant_type, void* cuda_stream
+);
+
+/* 10-B. 소배치(bsz*k <= 256) 2블록 분산 MoE 디코드 (V100 80 SM 점유율 2배) */
+v100_status_t v100_sm70_moe_decode_coop2_f16(
+    const void* x_f16, const void* w_experts_packed, const void* scales_f16,
+    const int32_t* expert_ids, const float* expert_weights, void* y_f16,
+    int32_t num_tokens, int32_t top_k, int32_t N, int32_t K,
+    v100_quant_t quant_type, void* cuda_stream
+);
+
+/* 10-C. DFlash2/MTP 검증용 3D Split-K 어텐션 (q_len <= 8, 2D 폴백 차단) */
+v100_status_t v100_sm70_attention_verify_3d_f16(
+    const void* q_f16, const void* k_cache, const void* v_cache,
+    const int32_t* seq_lens, void* out_f16,
+    int32_t batch_size, int32_t q_len, int32_t max_seq_len,
+    int32_t num_heads, int32_t num_kv_heads, int32_t head_dim,
+    int32_t is_fp8_kv, float kv_scale, void* cuda_stream
+);
+
+/* 10-D. aux_stream 듀얼 스트림 오버랩용 경량 CUDA Event API */
+v100_status_t v100_sm70_event_create(void** out_event);
+v100_status_t v100_sm70_event_record(void* event, void* cuda_stream);
+v100_status_t v100_sm70_stream_wait_event(void* cuda_stream, void* event);
+v100_status_t v100_sm70_event_destroy(void* event);
+
+
+/* 11-A. Volta 전용 센티널 내장 volatile 8B LL NVLink 올리듀스 (4B half2 + 4B step_seq, st.cg/ld.cv 금지) */
+v100_status_t v100_sm70_nvlink_allreduce_ll8b_f16(
+    void* local_buf_f16, uint64_t* local_inbox_ll8b, uint64_t** peer_inboxes_ll8b,
+    uint32_t step_seq, int32_t num_elems, int32_t rank, int32_t world_size, void* cuda_stream
+);
+
+/* 11-B. SM70 FP8 스칼라 폴백 차단용 INT8 KV(위치·헤드별 스케일, KLD +0.0000) 3D Split-K 어텐션 (q_len <= 8) */
+v100_status_t v100_sm70_attention_int8kv_3d_f16(
+    const void* q_f16, const int8_t* k_cache_i8, const int8_t* v_cache_i8,
+    const float* k_scales, const float* v_scales, const int32_t* seq_lens, void* out_f16,
+    int32_t batch_size, int32_t q_len, int32_t max_seq_len,
+    int32_t num_heads, int32_t num_kv_heads, int32_t head_dim, void* cuda_stream
+);
+
+
+/* 12. 실제 ./models/qwen-27b-nvfp4 체크포인트 직결 커널 3종 (F8_E4M3 어텐션 · NVFP4+F8스케일 MLP/lm_head · SwiGLU) */
+v100_status_t v100_sm70_fp8_linear_f16(
+    const void* x_f16, const uint8_t* w_fp8, float w_scale, void* y_f16,
+    int32_t M, int32_t N, int32_t K, void* cuda_stream
+);
+v100_status_t v100_sm70_nvfp4_f8scale_gemv_f16(
+    const void* x_f16, const uint8_t* w_u8, const uint8_t* w_scale_f8, float w_scale_2,
+    void* y_f16, int32_t M, int32_t N, int32_t K, void* cuda_stream
+);
+v100_status_t v100_sm70_swiglu_f16(
+    const void* gate_f16, const void* up_f16, void* out_f16, int32_t num_elems, void* cuda_stream
+);
+
+
+/* 13. 대량 병렬(M > 4) 자동 cuBLAS FP16 텐서코어 분기 (FP8 / NVFP4+F8스케일 공용) */
+v100_status_t v100_sm70_fp8_batch_linear_f16(
+    const void* x_f16, const uint8_t* w_fp8, float w_scale, void* w_f16_scratch,
+    void* y_f16, int32_t M, int32_t N, int32_t K, void* cuda_stream
+);
+v100_status_t v100_sm70_nvfp4_f8scale_batch_linear_f16(
+    const void* x_f16, const uint8_t* w_u8, const uint8_t* w_scale_f8, float w_scale_2,
+    void* w_f16_scratch, void* y_f16, int32_t M, int32_t N, int32_t K, void* cuda_stream
+);
+
+#ifdef __cplusplus
+}
+#endif

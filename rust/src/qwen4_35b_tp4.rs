@@ -1,0 +1,3413 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use crate::safetensors::SafetensorsIndex;
+use crate::tokenizer::{format_qwen3_chat, BpeTokenizer, ChatMessage};
+
+const NUM_LAYERS: usize = 40;
+const H: usize = 2048;
+const HC: usize = 4;
+const HC_H: usize = 8192;
+const HC_LR: usize = 256;
+const NUM_EXPERTS: usize = 256;
+const EXPERTS_PER_RANK: usize = 64;
+const TOP_K: usize = 8;
+const MOE_INTER: usize = 512;
+const SHARED_INTER: usize = 512;
+const SHARED_INTER_RANK: usize = 128;
+const VOCAB: usize = 248320;
+const EOS_ID: i64 = 248044;
+const PLE_LAYER: usize = 1;
+const PLE_SHARDS: usize = 128;
+const PLE_SHARD_ROWS: usize = 1_250_028;
+const PLE_HEAD_DIM: usize = 128;
+const PLE_NGRAM_HEADS: usize = 16;
+const GDN_NKH_RANK: usize = 4;
+const GDN_NVH_RANK: usize = 8;
+const GDN_CONV_CH_RANK: usize = 2048;
+const GDN_Z_RANK: usize = 1024;
+const GQA_NQH_RANK: usize = 4;
+const GQA_NKVH_RANK: usize = 1;
+const GQA_HD: usize = 256;
+const GQA_ROPE_DIM: usize = 64;
+const ROPE_THETA: f32 = 10_000_000.0;
+const RMS_EPS: f32 = 1e-6;
+
+#[derive(Clone)]
+struct TensorLoc {
+    file: PathBuf,
+    data_start: u64,
+    nbytes: usize,
+    dtype: String,
+    shape: Vec<usize>,
+}
+
+fn index_model_dir(dir: &Path) -> Result<HashMap<String, TensorLoc>, String> {
+    let mut map = HashMap::with_capacity(140_000);
+    let mut shards: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+        .collect();
+    shards.sort();
+    for sp in shards {
+        let sf = SafetensorsIndex::from_file(&sp)?;
+        for (name, meta) in sf.tensors {
+            map.insert(
+                name,
+                TensorLoc {
+                    file: sp.clone(),
+                    data_start: meta.data_start as u64,
+                    nbytes: (meta.data_end - meta.data_start) as usize,
+                    dtype: meta.dtype,
+                    shape: meta.shape,
+                },
+            );
+        }
+    }
+    Ok(map)
+}
+
+fn read_bytes(loc: &TensorLoc) -> Result<Vec<u8>, String> {
+    let mut f = File::open(&loc.file).map_err(|e| e.to_string())?;
+    f.seek(SeekFrom::Start(loc.data_start)).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; loc.nbytes];
+    f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+#[inline]
+fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+#[inline]
+fn f16_to_f32(u: u16) -> f32 {
+    let s = ((u >> 15) & 1) as u32;
+    let e = ((u >> 10) & 31) as i32;
+    let m = (u & 1023) as u32;
+    let sign = if s != 0 { -1.0f32 } else { 1.0f32 };
+    if e == 0 {
+        sign * (m as f32) * 2.0f32.powi(-24)
+    } else if e == 31 {
+        0.0f32
+    } else {
+        sign * (1.0f32 + (m as f32) / 1024.0f32) * 2.0f32.powi(e - 15)
+    }
+}
+
+#[inline]
+fn f32_to_f16_u16(f: f32) -> u16 {
+    let bits = f.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = (bits & 0x007fffff) >> 13;
+    if exp <= 0 { return sign; }
+    if exp >= 31 { return sign | 0x7c00; }
+    sign | ((exp as u16) << 10) | (mant as u16)
+}
+
+#[inline]
+fn fp8_e4m3_to_f32(v: u8) -> f32 {
+    let sign = if (v & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((v >> 3) & 0x0f) as i32;
+    let man = (v & 0x07) as i32;
+    if exp == 0 {
+        sign * (man as f32) * (1.0f32 / 512.0f32)
+    } else if exp == 15 && man == 7 {
+        0.0f32
+    } else {
+        sign * (1.0f32 + (man as f32) * 0.125f32) * 2.0f32.powi(exp - 7)
+    }
+}
+
+fn read_f16_u16_vec(map: &HashMap<String, TensorLoc>, key: &str) -> Result<Vec<u16>, String> {
+    let loc = map.get(key).ok_or_else(|| format!("missing tensor: {}", key))?;
+    let raw = read_bytes(loc)?;
+    let n = raw.len() / 2;
+    let mut out = Vec::with_capacity(n);
+    if loc.dtype == "F16" {
+        for i in 0..n { out.push(u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]])); }
+    } else if loc.dtype == "BF16" {
+        for i in 0..n {
+            let b = u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]);
+            out.push(f32_to_f16_u16(bf16_to_f32(b)));
+        }
+    } else {
+        return Err(format!("unexpected dtype {} for {}", loc.dtype, key));
+    }
+    Ok(out)
+}
+
+fn read_linear_f16(map: &HashMap<String, TensorLoc>, base: &str) -> Result<Vec<u16>, String> {
+    let wk = format!("{}.weight", base);
+    if map.contains_key(&wk) {
+        return read_f16_u16_vec(map, &wk);
+    }
+    let pk = format!("{}.weight_packed", base);
+    let sk = format!("{}.weight_scale", base);
+    let zk = format!("{}.weight_zero_point", base);
+    let loc_p = map.get(&pk).ok_or_else(|| format!("missing tensor: {} or {}", wk, pk))?;
+    let loc_s = map.get(&sk).ok_or_else(|| format!("missing tensor: {}", sk))?;
+    let loc_z = map.get(&zk).ok_or_else(|| format!("missing tensor: {}", zk))?;
+    let n_rows = loc_p.shape[0];
+    let k8 = loc_p.shape[1];
+    let k_cols = k8 * 8;
+    let n_g32 = k_cols / 32;
+    let raw_p = read_bytes(loc_p)?;
+    let raw_s = read_bytes(loc_s)?;
+    let raw_z = read_bytes(loc_z)?;
+    let mut out = vec![0u16; n_rows * k_cols];
+    for r in 0..n_rows {
+        let z_row = r >> 3;
+        let z_sh = (r & 7) << 2;
+        for g in 0..n_g32 {
+            let s_idx = r * n_g32 + g;
+            let sc = f16_to_f32(u16::from_le_bytes([raw_s[2 * s_idx], raw_s[2 * s_idx + 1]]));
+            let z_idx = z_row * n_g32 + g;
+            let zpack = u32::from_le_bytes([raw_z[4 * z_idx], raw_z[4 * z_idx + 1], raw_z[4 * z_idx + 2], raw_z[4 * z_idx + 3]]);
+            let zp = ((zpack >> z_sh) & 0xF) as f32;
+            for p in 0..4 {
+                let p_idx = r * k8 + g * 4 + p;
+                let wpack = u32::from_le_bytes([raw_p[4 * p_idx], raw_p[4 * p_idx + 1], raw_p[4 * p_idx + 2], raw_p[4 * p_idx + 3]]);
+                let dst_base = r * k_cols + g * 32 + p * 8;
+                for j in 0..8 {
+                    let q = ((wpack >> (j << 2)) & 0xF) as f32;
+                    out[dst_base + j] = f32_to_f16_u16((q - zp) * sc);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_f32_vec(map: &HashMap<String, TensorLoc>, key: &str) -> Result<Vec<f32>, String> {
+    let loc = map.get(key).ok_or_else(|| format!("missing tensor: {}", key))?;
+    let raw = read_bytes(loc)?;
+    if loc.dtype == "BF16" {
+        let n = raw.len() / 2;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n { out.push(bf16_to_f32(u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]))); }
+        Ok(out)
+    } else if loc.dtype == "F32" {
+        let n = raw.len() / 4;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n { out.push(f32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]])); }
+        Ok(out)
+    } else {
+        Err(format!("unexpected dtype {} for {}", loc.dtype, key))
+    }
+}
+
+fn read_i64_vec(map: &HashMap<String, TensorLoc>, key: &str) -> Result<Vec<i64>, String> {
+    let loc = map.get(key).ok_or_else(|| format!("missing tensor: {}", key))?;
+    let raw = read_bytes(loc)?;
+    let n = raw.len() / 8;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        out.push(i64::from_le_bytes([
+            raw[8 * i], raw[8 * i + 1], raw[8 * i + 2], raw[8 * i + 3],
+            raw[8 * i + 4], raw[8 * i + 5], raw[8 * i + 6], raw[8 * i + 7],
+        ]));
+    }
+    Ok(out)
+}
+
+struct HostPleTable35 {
+    multipliers: [i64; 3],
+    vocab_sizes: [i64; PLE_NGRAM_HEADS],
+    offsets: [i64; PLE_NGRAM_HEADS],
+    weight_scale: f32,
+    shard_locs: Vec<TensorLoc>,
+    shard_files: Vec<File>,
+}
+
+impl HostPleTable35 {
+    fn load(map: &HashMap<String, TensorLoc>) -> Result<Self, String> {
+        let pref = format!("model.language_model.layers.{}.ple.ple_embedding", PLE_LAYER);
+        let m_v = read_i64_vec(map, &format!("{}.layer_multipliers", pref))?;
+        let vs_v = read_i64_vec(map, &format!("{}.ngram_heads_vocab_sizes", pref))?;
+        let off_v = read_i64_vec(map, &format!("{}.ngram_heads_offsets", pref))?;
+        let ws_v = read_f32_vec(map, &format!("{}.ngram_embedding.weight_scale", pref))?;
+        let mut multipliers = [0i64; 3]; multipliers.copy_from_slice(&m_v);
+        let mut vocab_sizes = [0i64; PLE_NGRAM_HEADS]; vocab_sizes.copy_from_slice(&vs_v);
+        let mut offsets = [0i64; PLE_NGRAM_HEADS]; offsets.copy_from_slice(&off_v);
+        let mut shard_locs = Vec::with_capacity(PLE_SHARDS);
+        for s in 0..PLE_SHARDS {
+            let k = format!("{}.ngram_embedding.shard_{}.weight", pref, s);
+            shard_locs.push(map.get(&k).ok_or_else(|| format!("missing PLE shard {}", k))?.clone());
+        }
+        let mut shard_files = Vec::with_capacity(shard_locs.len());
+        for loc in &shard_locs { shard_files.push(File::open(&loc.file).map_err(|e| e.to_string())?); }
+        Ok(Self { multipliers, vocab_sizes, offsets, weight_scale: ws_v[0], shard_locs, shard_files })
+    }
+
+    fn lookup_sequence(&self, prev2: &mut [i64; 2], input_ids: &[i64]) -> Result<Vec<u16>, String> {
+        let mut hist = Vec::with_capacity(2 + input_ids.len());
+        hist.push(prev2[0]); hist.push(prev2[1]); hist.extend_from_slice(input_ids);
+        let total = hist.len();
+        if total >= 2 { prev2[0] = hist[total - 2]; prev2[1] = hist[total - 1]; }
+        let mut last_eos = vec![-1isize; total];
+        let mut cur_eos: isize = -1;
+        for i in 0..total {
+            last_eos[i] = cur_eos;
+            if hist[i] == EOS_ID { cur_eos = i as isize; }
+        }
+        let shift_at = |i: usize, sh: usize| -> i64 {
+            if sh == 0 { return hist[i]; }
+            let pos_in_seg = (i as isize) - (last_eos[i] + 1);
+            if pos_in_seg >= (sh as isize) && i >= sh { hist[i - sh] } else { EOS_ID }
+        };
+        let mut out = vec![0u16; input_ids.len() * H];
+        let mut row_buf = [0u8; PLE_HEAD_DIM];
+        for (ti, pos) in (2..total).enumerate() {
+            let t0 = shift_at(pos, 0); let t1 = shift_at(pos, 1); let t2 = shift_at(pos, 2);
+            let mix2 = t0.wrapping_mul(self.multipliers[0]) ^ t1.wrapping_mul(self.multipliers[1]);
+            let mix3 = mix2 ^ t2.wrapping_mul(self.multipliers[2]);
+            for h_idx in 0..PLE_NGRAM_HEADS {
+                let mixed = if h_idx < 8 { mix2 } else { mix3 };
+                let gid = (mixed.rem_euclid(self.vocab_sizes[h_idx]) + self.offsets[h_idx]) as usize;
+                let shard_id = gid / PLE_SHARD_ROWS;
+                let local_row = gid % PLE_SHARD_ROWS;
+                let byte_off = self.shard_locs[shard_id].data_start + (local_row * PLE_HEAD_DIM) as u64;
+                self.shard_files[shard_id].read_exact_at(&mut row_buf, byte_off).map_err(|e| e.to_string())?;
+                let dst = &mut out[ti * H + h_idx * PLE_HEAD_DIM..ti * H + (h_idx + 1) * PLE_HEAD_DIM];
+                for d in 0..PLE_HEAD_DIM {
+                    dst[d] = f32_to_f16_u16(fp8_e4m3_to_f32(row_buf[d]) * self.weight_scale);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(feature = "cuda")]
+mod cuda_impl {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::{Arc, Barrier};
+    use std::time::Instant;
+    use crate::serve_http::{handle_openai_conn, sample_from_candidates, SamplingParams, ServeReq, TokEvent};
+    use crate::speculative::{verify_topk_sequence, RelaxConfig};
+    #[derive(Clone)]
+    enum StepCmd {
+        Idle,
+        RestoreFull {
+            slot: usize,
+            restore_cache_id: u64,
+        },
+        PrefillChunk {
+            slot: usize,
+            start_pos: usize,
+            is_first: bool,
+            is_last: bool,
+            tokens: Vec<i64>,
+            ple_flat: Vec<u16>,
+            restore_cache_id: Option<u64>,
+            save_cache_id: Option<u64>,
+            evict_cache_ids: Vec<u64>,
+            use_topk: bool,
+        },
+        Decode {
+            slots: Vec<i32>,
+            pos: Vec<i32>,
+            tokens: Vec<i64>,
+            ple_flat: Vec<u16>,
+            use_topk: bool,
+        },
+        DecodeMtp {
+            slot: usize,
+            pos: usize,
+            cur_tok: i64,
+            ple_prev2: [i64; 2],
+        },
+    }
+
+    extern "C" {
+        fn v100_sm70_set_device(dev: i32) -> i32;
+        fn v100_sm70_enable_peer_access(src: i32, dst: i32) -> i32;
+        fn v100_sm70_stream_create(out: *mut *mut c_void) -> i32;
+        fn v100_sm70_stream_destroy(st: *mut c_void) -> i32;
+        fn v100_sm70_stream_sync(st: *mut c_void) -> i32;
+        fn v100_sm70_malloc(out: *mut *mut c_void, bytes: usize) -> i32;
+        fn v100_sm70_free(p: *mut c_void) -> i32;
+        fn v100_sm70_memset_zero(p: *mut c_void, bytes: usize, st: *mut c_void) -> i32;
+        fn v100_sm70_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize, st: *mut c_void) -> i32;
+        fn v100_sm70_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize, st: *mut c_void) -> i32;
+        fn v100_sm70_memcpy_d2d(dst: *mut c_void, src: *const c_void, bytes: usize, st: *mut c_void) -> i32;
+        fn v100_sm70_f16_linear_f16(x: *const c_void, w: *const c_void, y: *mut c_void, m: i32, n: i32, k: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_scale_silu_inplace_f16(x: *mut c_void, scale: f32, n: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_expand_hc_f16(x: *const c_void, h: *mut c_void, m: i32, hc: i32, dim: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_hc_group_rmsnorm_f16(hi: *const c_void, w: *const c_void, ho: *mut c_void, m: i32, hc: i32, dim: i32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_hc_group_rmsnorm_vec_f16(hi: *const c_void, w: *const c_void, ho: *mut c_void, m: i32, hc: i32, dim: i32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_hc_inject_f16(hi: *mut c_void, bo: *const c_void, ir: *const c_void, m: i32, hc: i32, dim: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_ple_gate_f16(kn: *const c_void, qn: *const c_void, v: *const c_void, go: *mut c_void, m: i32, hc: i32, dim: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_ple_dilated_conv_add_f16(gv: *const c_void, gn: *const c_void, cs: *mut c_void, cw: *const c_void, hi: *mut c_void, m: i32, c: i32, prefill: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_router_topk_f16(rl: *const c_void, ids: *mut i32, ws: *mut f32, m: i32, ne: i32, tk: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_shared_gate_add_f16(mo: *mut c_void, so: *const c_void, gs: *const c_void, m: i32, dim: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_mtp_add_embed_f16(h4: *const c_void, e1: *const c_void, out4: *mut c_void, h: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_conv1d_silu_prefill_f16(qi: *const c_void, cs: *mut c_void, cw: *const c_void, qo: *mut c_void, s: i32, c: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_ab_batch_f16(x: *const c_void, wa: *const c_void, wb: *const c_void, al: *const f32, db: *const f32, dec: *mut f32, beta: *mut f32, b: i32, nvh: i32, dim: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(qo: *const c_void, zb: *const c_void, dec: *const f32, beta: *const f32, nw: *const c_void, st32: *mut f32, out: *mut c_void, s: i32, nkh: i32, nvh: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen35_gqa_prep_kv_prefill_f16(qp: *const c_void, kp: *const c_void, vp: *const c_void, qn: *const c_void, kn: *const c_void, qo: *mut c_void, go: *mut c_void, kc: *mut c_void, vc: *mut c_void, s: i32, pos_off: i32, nqh: i32, nkvh: i32, hd: i32, rdim: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen35_gqa_prefill_causal_gated_f16(q: *const c_void, g: *const c_void, kc: *const c_void, vc: *const c_void, out: *mut c_void, s: i32, pos_off: i32, nqh: i32, nkvh: i32, hd: i32, scale: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_repack_ct_awq_g32_to_w4a8_g128(wp: *const u32, wz: *const u32, ws: *const c_void, oqw: *mut u32, osc: *mut c_void, el: i32, k: i32, n: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_w4a8_g128_moe_ep4_f16(x_f16: *const c_void, gqw: *const u32, gsc: *const c_void, uqw: *const u32, usc: *const c_void, dqw: *const u32, dsc: *const c_void, ids: *const i32, ws: *const f32, y: *mut c_void, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_w8a16_hc_down_silu_inj_f16(x: *const c_void, di: *const c_void, ds: *const c_void, lr: *mut c_void, ii: *const c_void, isc: *const c_void, io: *mut c_void, m: i32, hc_lr: i32, hc: i32, k: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_w8a16_dual_linear_f16(x: *const c_void, w0: *const c_void, s0: *const c_void, y0: *mut c_void, n0: i32, w1: *const c_void, s1: *const c_void, y1: *mut c_void, n1: i32, m: i32, k: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_w8a16_triple_linear_f16(x: *const c_void, w0: *const c_void, s0: *const c_void, y0: *mut c_void, n0: i32, w1: *const c_void, s1: *const c_void, y1: *mut c_void, n1: i32, w2: *const c_void, s2: *const c_void, y2: *mut c_void, n2: i32, m: i32, k: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_w8a16_sh_down_gate_add_f16(sh_g: *const c_void, wi: *const c_void, ws: *const c_void, gs: *const c_void, moe_io: *mut c_void, m: i32, n: i32, k: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_batch_copy_slot_u4(dst_arr: *const *mut c_void, src_arr: *const *mut c_void, n_bufs: i32, bytes_per_buf: i32, dst_slot_off: i32, src_slot_off: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_w8a16_linear_f16(x: *const c_void, wi8: *const c_void, wsc: *const c_void, y: *mut c_void, m: i32, n: i32, k: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_w8a16_hc_up_mix_2048_multim_f16(hn: *const c_void, lr: *const c_void, ui8: *const c_void, usc: *const c_void, mo: *mut c_void, m: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_w8a16_shared_gate_up_swiglu_multim_f16(x: *const c_void, gi8: *const c_void, gsc: *const c_void, ui8: *const c_void, usc: *const c_void, out: *mut c_void, m: i32, n: i32, k: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_nvlink_allreduce_p2p128_f16(src: *const c_void, dst: *mut c_void, ps0: *const *mut c_void, ps1: *const *mut c_void, lf: *mut u32, pf: *const *mut u32, pdf: *const *mut u32, step: u32, n: i32, rank: i32, ws: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_argmax_batch_f16(logits: *const c_void, b: i32, n: i32, out_ids: *mut i32, out_vals: *mut f32, st: *mut c_void) -> i32;
+        fn v100_sm70_q4_graph_begin_capture(st: *mut c_void) -> i32;
+        fn v100_sm70_q4_graph_end_instantiate(st: *mut c_void, out_exec: *mut *mut c_void) -> i32;
+        fn v100_sm70_q4_graph_launch(exec: *mut c_void, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_conv1d_silu_batch_f16(qi: *const c_void, cs: *mut c_void, cw: *const c_void, qo: *mut c_void, b: i32, c: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_delta_rule_gated_norm_sigmoid_batch_f16(qo: *const c_void, zb: *const c_void, dec: *const f32, beta: *const f32, nw: *const c_void, st32: *mut f32, out: *mut c_void, b: i32, nkh: i32, nvh: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen35_gqa_prep_kv_prefill_indirect(qp: *const c_void, kp: *const c_void, vp: *const c_void, qn: *const c_void, kn: *const c_void, qo: *mut c_void, go: *mut c_void, kc: *mut c_void, vc: *mut c_void, s: i32, d_pos_off: *const i32, nqh: i32, nkvh: i32, hd: i32, rdim: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen35_gqa_verify_causal_gated_indirect(qi: *const c_void, gi: *const c_void, kc: *const c_void, vc: *const c_void, out: *mut c_void, s: i32, d_pos_off: *const i32, nqh: i32, nkvh: i32, hd: i32, scale: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_hc_mix_f16(hn: *const c_void, ml: *const c_void, mo: *mut c_void, m: i32, hc: i32, dim: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gather_rows_vec_f16(xin: *const c_void, idx: *const i32, xout: *mut c_void, me: i32, dim: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_awq_g32_dequant_fast_nk_f16(qw: *const u32, qz: *const u32, sc: *const c_void, out: *mut c_void, k: i32, n: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_scatter_add_weighted_f32(src: *const c_void, idx: *const i32, w: *const f32, y32: *mut f32, me: i32, dim: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_f32_to_f16(src: *const f32, dst: *mut c_void, n: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_conv1d_silu_prefill_2d_f16(qi: *const c_void, cs: *mut c_void, cw: *const c_void, qo: *mut c_void, s: i32, c: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_q4_graph_destroy(exec: *mut c_void) -> i32;
+        fn v100_sm70_swiglu_f16(g: *const c_void, u: *const c_void, o: *mut c_void, n: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_hc_mix_vec_f16(hn: *const c_void, ml: *const c_void, mo: *mut c_void, m: i32, dim: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_moe_ep4_decode_f16(x: *const c_void, gqw: *const u32, gqz: *const u32, gsc: *const c_void, uqw: *const u32, uqz: *const u32, usc: *const c_void, dqw: *const u32, dqz: *const u32, dsc: *const c_void, ids: *const i32, ws: *const f32, mid: *mut c_void, y: *mut c_void, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_moe_ep4_grouped_dp4a_f16(x: *const c_void, gqw: *const u32, gqz: *const u32, gsc: *const c_void, uqw: *const u32, uqz: *const u32, usc: *const c_void, dqw: *const u32, dqz: *const u32, dsc: *const c_void, ids: *const i32, ws: *const f32, y: *mut c_void, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_topk16_batch_f16(logits: *const c_void, b: i32, n: i32, out_ids: *mut i32, out_vals: *mut f32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8_splitk(q: *const c_void, g: *const c_void, k_pool_i8: *const c_void, v_pool_i8: *const c_void, k_scale_f16: *const c_void, v_scale_f16: *const c_void, page_table: *const i32, slots: *const i32, pos_arr: *const i32, part_o: *mut c_void, part_m: *mut c_void, part_l: *mut c_void, out: *mut c_void, b: i32, max_pages_per_slot: i32, nqh: i32, nkvh: i32, hd: i32, num_splits: i32, scale: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_ple_dilated_conv_add_slots_f16(gv: *const c_void, gn: *const c_void, cs: *mut c_void, cw: *const c_void, hio: *mut c_void, slots: *const i32, b: i32, c: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_conv1d_silu_slots_f16(qi: *const c_void, cs: *mut c_void, cw: *const c_void, qo: *mut c_void, slots: *const i32, b: i32, c: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_delta_rule_gated_norm_sigmoid_slots_f16(qkv: *const c_void, z: *const c_void, dec: *const f32, beta: *const f32, nw: *const c_void, sf: *mut f32, out: *mut c_void, slots: *const i32, b: i32, nkh: i32, nvh: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen35_gqa_prep_kv_prefill_paged_q8(qp: *const c_void, kp: *const c_void, vp: *const c_void, qn: *const c_void, kn: *const c_void, qo: *mut c_void, go: *mut c_void, kc: *mut c_void, vc: *mut c_void, ks: *mut c_void, vs: *mut c_void, pt: *const i32, slot: i32, max_pages_per_slot: i32, s: i32, pos_offset: i32, nqh: i32, nkvh: i32, hd: i32, rdim: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen35_gqa_prefill_causal_gated_paged_q8(q: *const c_void, g: *const c_void, kc: *const c_void, vc: *const c_void, ks: *const c_void, vs: *const c_void, pt: *const i32, slot: i32, max_pages_per_slot: i32, out: *mut c_void, s: i32, pos_offset: i32, nqh: i32, nkvh: i32, hd: i32, scale: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(qp: *const c_void, kp: *const c_void, vp: *const c_void, qn: *const c_void, kn: *const c_void, qo: *mut c_void, go: *mut c_void, kc: *mut c_void, vc: *mut c_void, ks: *mut c_void, vs: *mut c_void, pt: *const i32, slots: *const i32, pos: *const i32, b: i32, max_pages_per_slot: i32, nqh: i32, nkvh: i32, hd: i32, rdim: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8(q: *const c_void, g: *const c_void, kc: *const c_void, vc: *const c_void, ks: *const c_void, vs: *const c_void, pt: *const i32, slots: *const i32, pos: *const i32, out: *mut c_void, b: i32, max_pages_per_slot: i32, nqh: i32, nkvh: i32, hd: i32, scale: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_p2p128_hc_inject_2048_smallm_graph(hyper_io: *mut c_void, inject_raw: *const c_void, ps0: *const *mut c_void, ps1: *const *mut c_void, lf: *mut u32, pf: *const *mut u32, pdf: *const *mut u32, d_ar_seq: *mut u32, m: i32, bank: i32, rank: i32, ws: i32, st: *mut c_void) -> i32;
+    }
+
+    fn dev_alloc(bytes: usize) -> Result<*mut c_void, String> {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        unsafe { if v100_sm70_malloc(&mut p, bytes) != 0 { return Err(format!("cudaMalloc({}) failed", bytes)); } }
+        Ok(p)
+    }
+
+    fn upload_u16(v: &[u16], st: *mut c_void) -> Result<*mut c_void, String> {
+        let p = dev_alloc(v.len() * 2)?;
+        unsafe { if v100_sm70_memcpy_h2d(p, v.as_ptr() as *const c_void, v.len() * 2, st) != 0 { return Err("h2d failed".into()); } }
+        Ok(p)
+    }
+
+    fn upload_f32(v: &[f32], st: *mut c_void) -> Result<*mut f32, String> {
+        let p = dev_alloc(v.len() * 4)? as *mut f32;
+        unsafe { if v100_sm70_memcpy_h2d(p as *mut c_void, v.as_ptr() as *const c_void, v.len() * 4, st) != 0 { return Err("h2d f32 failed".into()); } }
+        Ok(p)
+    }
+
+    #[derive(Clone, Copy)]
+    struct W8Mat { i8p: *mut c_void, sc: *mut c_void }
+
+    fn upload_w8a16(v: &[u16], rows: usize, cols: usize, st: *mut c_void) -> Result<W8Mat, String> {
+        let mut qi = vec![0u8; rows * cols];
+        let mut sc_u16 = vec![0u16; rows];
+        for r in 0..rows {
+            let row = &v[r * cols..(r + 1) * cols];
+            let mut amax = 0.0f32;
+            for &u in row { let a = f16_to_f32(u).abs(); if a > amax { amax = a; } }
+            let sc = (amax / 127.0f32).max(1e-8f32);
+            let inv = 1.0f32 / sc;
+            sc_u16[r] = f32_to_f16_u16(sc);
+            let dst = &mut qi[r * cols..(r + 1) * cols];
+            for c in 0..cols {
+                let q = (f16_to_f32(row[c]) * inv).round().clamp(-127.0, 127.0) as i8;
+                dst[c] = q as u8;
+            }
+        }
+        let i8p = dev_alloc(qi.len())?;
+        unsafe { if v100_sm70_memcpy_h2d(i8p, qi.as_ptr() as *const c_void, qi.len(), st) != 0 { return Err("w8 h2d failed".into()); } }
+        let sc = upload_u16(&sc_u16, st)?;
+        Ok(W8Mat { i8p, sc })
+    }
+
+    fn slice_rows_u16(v: &[u16], cols: usize, r0: usize, n_rows: usize) -> Vec<u16> {
+        v[r0 * cols..(r0 + n_rows) * cols].to_vec()
+    }
+
+
+    fn maybe_merge_lm_head_lora_shard(shard: &mut [u16], row_start: usize, n_rows: usize, cols: usize) -> Result<(), String> {
+        let path = match std::env::var("LUCY_LM_HEAD_LORA") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ => return Ok(()),
+        };
+        let lm = index_model_dir(Path::new(&path))?;
+        let a_f32 = read_f32_vec(&lm, "base_model.model.lm_head.lora_A.weight")?;
+        let b_f32 = read_f32_vec(&lm, "base_model.model.lm_head.lora_B.weight")?;
+        let rank = a_f32.len() / cols;
+        if rank == 0 || b_f32.len() < (row_start + n_rows) * rank {
+            return Err("invalid lm_head LoRA shape".into());
+        }
+        for i in 0..n_rows {
+            let b_row = &b_f32[(row_start + i) * rank..(row_start + i + 1) * rank];
+            let dst = &mut shard[i * cols..(i + 1) * cols];
+            for k in 0..cols {
+                let mut delta = 0.0f32;
+                for rr in 0..rank {
+                    delta += b_row[rr] * a_f32[rr * cols + k];
+                }
+                dst[k] = f32_to_f16_u16(f16_to_f32(dst[k]) + delta);
+            }
+        }
+        Ok(())
+    }
+
+    fn slice_cols_u16(v: &[u16], rows: usize, cols: usize, c0: usize, n_cols: usize) -> Vec<u16> {
+        let mut out = Vec::with_capacity(rows * n_cols);
+        for r in 0..rows { out.extend_from_slice(&v[r * cols + c0..r * cols + c0 + n_cols]); }
+        out
+    }
+
+    fn pack_ct_experts_w4a8(
+        map: &HashMap<String, TensorLoc>,
+        exp_prefix: &str,
+        e_start: usize,
+        proj: &str,
+        k_dim: usize,
+        n_dim: usize,
+        st: *mut c_void,
+    ) -> Result<(*mut u32, *mut c_void), String> {
+        let k8 = k_dim / 8;
+        let n_g32 = k_dim / 32;
+        let n_z = n_dim / 8;
+        let mut h_wp = vec![0u8; EXPERTS_PER_RANK * n_dim * k8 * 4];
+        let mut h_wz = vec![0u8; EXPERTS_PER_RANK * n_z * n_g32 * 4];
+        let mut h_ws = vec![0u8; EXPERTS_PER_RANK * n_dim * n_g32 * 2];
+        let bp = n_dim * k8 * 4;
+        let bz = n_z * n_g32 * 4;
+        let bs = n_dim * n_g32 * 2;
+        for le in 0..EXPERTS_PER_RANK {
+            let e = e_start + le;
+            let p = format!("{}.{}.{}", exp_prefix, e, proj);
+            let lp = map.get(&format!("{}.weight_packed", p)).ok_or_else(|| format!("missing {}.weight_packed", p))?;
+            let lz = map.get(&format!("{}.weight_zero_point", p)).ok_or_else(|| format!("missing {}.weight_zero_point", p))?;
+            let ls = map.get(&format!("{}.weight_scale", p)).ok_or_else(|| format!("missing {}.weight_scale", p))?;
+            let rp = read_bytes(lp)?; let rz = read_bytes(lz)?; let rs = read_bytes(ls)?;
+            h_wp[le * bp..(le + 1) * bp].copy_from_slice(&rp);
+            h_wz[le * bz..(le + 1) * bz].copy_from_slice(&rz);
+            h_ws[le * bs..(le + 1) * bs].copy_from_slice(&rs);
+        }
+        let d_wp = dev_alloc(h_wp.len())? as *mut u32;
+        let d_wz = dev_alloc(h_wz.len())? as *mut u32;
+        let d_ws = dev_alloc(h_ws.len())?;
+        let d_oqw = dev_alloc(EXPERTS_PER_RANK * n_dim * k8 * 4)? as *mut u32;
+        let d_osc = dev_alloc(EXPERTS_PER_RANK * n_dim * (k_dim / 128) * 2)?;
+        unsafe {
+            v100_sm70_memcpy_h2d(d_wp as *mut c_void, h_wp.as_ptr() as *const c_void, h_wp.len(), st);
+            v100_sm70_memcpy_h2d(d_wz as *mut c_void, h_wz.as_ptr() as *const c_void, h_wz.len(), st);
+            v100_sm70_memcpy_h2d(d_ws, h_ws.as_ptr() as *const c_void, h_ws.len(), st);
+            assert_eq!(v100_sm70_repack_ct_awq_g32_to_w4a8_g128(d_wp, d_wz, d_ws, d_oqw, d_osc, EXPERTS_PER_RANK as i32, k_dim as i32, n_dim as i32, st), 0);
+            v100_sm70_stream_sync(st);
+            v100_sm70_free(d_wp as *mut c_void);
+            v100_sm70_free(d_wz as *mut c_void);
+            v100_sm70_free(d_ws);
+        }
+        Ok((d_oqw, d_osc))
+    }
+
+    #[derive(Clone, Copy)]
+    struct P2pRing { s0: [usize; 4], s1: [usize; 4], flags: [usize; 4], done_flags: [usize; 4] }
+
+    pub fn run_q35_tp4_mtp_generate(model_dir: &str, k_draft: usize, max_new_tokens: usize) -> Result<(), String> {
+        let devs: [i32; 4] = std::env::var("LUCY_DEVS").ok().and_then(|v| {
+            let ps: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse::<i32>().ok()).collect();
+            if ps.len() == 4 { Some([ps[0], ps[1], ps[2], ps[3]]) } else { None }
+        }).unwrap_or([0i32, 1, 2, 3]);
+        let dir = Path::new(model_dir);
+        let map = Arc::new(index_model_dir(dir)?);
+        let ple_host = Arc::new(HostPleTable35::load(&map)?);
+        let embed_host = Arc::new(read_f16_u16_vec(&map, "model.language_model.embed_tokens.weight")?);
+        let tok = Arc::new(BpeTokenizer::from_tokenizer_json_file(dir.join("tokenizer.json").to_str().unwrap())?);
+        for a in 0..4 { for b in 0..4 { if a != b { unsafe { v100_sm70_enable_peer_access(devs[a], devs[b]); } } } }
+        let max_m: usize = (1 + k_draft).max(8);
+        let mut s0 = [0usize; 4]; let mut s1 = [0usize; 4]; let mut fl = [0usize; 4];
+        for r in 0..4 {
+            unsafe { v100_sm70_set_device(devs[r]); }
+            s0[r] = dev_alloc(max_m * H * 2)? as usize;
+            s1[r] = dev_alloc(max_m * H * 2)? as usize;
+            fl[r] = dev_alloc(64 * 4)? as usize;
+            unsafe { v100_sm70_memset_zero(fl[r] as *mut c_void, 64 * 4, std::ptr::null_mut()); }
+        }
+        let ring = P2pRing { s0, s1, flags: fl, done_flags: fl };
+        let bar = Arc::new(Barrier::new(4));
+        let argmax_slots: Arc<Vec<[std::sync::atomic::AtomicU64; 4]>> = Arc::new(
+            (0..max_m).map(|_| [
+                std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+            ]).collect()
+        );
+        let mut handles = Vec::new();
+        for r in 0..4 {
+            let map = Arc::clone(&map); let ple_host = Arc::clone(&ple_host);
+            let embed_host = Arc::clone(&embed_host); let tok = Arc::clone(&tok);
+            let bar = Arc::clone(&bar); let argmax_slots = Arc::clone(&argmax_slots);
+            handles.push(std::thread::spawn(move || -> Result<(), String> {
+                unsafe { v100_sm70_set_device(devs[r]); }
+                let mut st: *mut c_void = std::ptr::null_mut();
+                unsafe { if v100_sm70_stream_create(&mut st) != 0 { return Err("stream_create failed".into()); } }
+                let t_load = Instant::now();
+                let e_start = r * EXPERTS_PER_RANK;
+
+                struct W8Hc { hc_norm: *mut c_void, down: W8Mat, up: W8Mat, inject: Option<W8Mat> }
+                struct W8Gdn { in_qkv: W8Mat, in_z: W8Mat, in_a: *mut c_void, in_b: *mut c_void, conv1d: *mut c_void, a_log: *mut f32, dt_bias: *mut f32, norm_w: *mut c_void, out_proj: W8Mat }
+                struct W8Gqa { q_proj: W8Mat, k_proj: W8Mat, v_proj: W8Mat, o_proj: W8Mat, q_norm: *mut c_void, k_norm: *mut c_void }
+                enum W8Attn { Gdn(W8Gdn), Gqa(W8Gqa) }
+                struct PleGpu { key_proj: *mut c_void, value_proj: *mut c_void, norm_key: *mut c_void, norm_query: *mut c_void, norm_conv: *mut c_void, conv1d: *mut c_void }
+                struct W8Moe { router: W8Mat, sh_gate: W8Mat, sh_up: W8Mat, sh_down: W8Mat, sh_gate_scalar: *mut c_void, gate_qw: *mut u32, gate_sc: *mut c_void, up_qw: *mut u32, up_sc: *mut c_void, down_qw: *mut u32, down_sc: *mut c_void }
+                struct W8Layer { ple: Option<PleGpu>, attn_hc: W8Hc, attn: W8Attn, mlp_hc: W8Hc, moe: W8Moe }
+
+                let load_hc_w8 = |pref: &str, use_inj: bool| -> Result<W8Hc, String> {
+                    Ok(W8Hc {
+                        hc_norm: upload_u16(&read_f16_u16_vec(&map, &format!("{}.hc_norm.weight", pref))?, st)?,
+                        down: upload_w8a16(&read_linear_f16(&map, &format!("{}.input_mix_weight_down", pref))?, HC_LR, HC_H, st)?,
+                        up: upload_w8a16(&read_linear_f16(&map, &format!("{}.input_mix_weight_up", pref))?, HC_H, HC_LR, st)?,
+                        inject: if use_inj { Some(upload_w8a16(&read_linear_f16(&map, &format!("{}.block_inject_weight", pref))?, HC, HC_H, st)?) } else { None },
+                    })
+                };
+
+                let mut layers = Vec::with_capacity(NUM_LAYERS);
+                for l in 0..NUM_LAYERS {
+                    let p = format!("model.language_model.layers.{}", l);
+                    let ple = if l == PLE_LAYER {
+                        Some(PleGpu {
+                            key_proj: upload_u16(&read_linear_f16(&map, &format!("{}.ple.key_proj", p))?, st)?,
+                            value_proj: upload_u16(&read_linear_f16(&map, &format!("{}.ple.value_proj", p))?, st)?,
+                            norm_key: upload_u16(&read_f16_u16_vec(&map, &format!("{}.ple.norm_key.weight", p))?, st)?,
+                            norm_query: upload_u16(&read_f16_u16_vec(&map, &format!("{}.ple.norm_query.weight", p))?, st)?,
+                            norm_conv: upload_u16(&read_f16_u16_vec(&map, &format!("{}.ple.norm_conv.weight", p))?, st)?,
+                            conv1d: upload_u16(&read_f16_u16_vec(&map, &format!("{}.ple.conv1d.weight", p))?, st)?,
+                        })
+                    } else { None };
+                    let attn_hc = load_hc_w8(&format!("{}.attn_hyper_connection", p), true)?;
+                    let mlp_hc = load_hc_w8(&format!("{}.mlp_hyper_connection", p), true)?;
+                    let attn = if l % 4 == 3 {
+                        let qp_full = read_linear_f16(&map, &format!("{}.self_attn.q_proj", p))?;
+                        let kp_full = read_linear_f16(&map, &format!("{}.self_attn.k_proj", p))?;
+                        let vp_full = read_linear_f16(&map, &format!("{}.self_attn.v_proj", p))?;
+                        let op_full = read_linear_f16(&map, &format!("{}.self_attn.o_proj", p))?;
+                        let kv_idx = r / 2;
+                        W8Attn::Gqa(W8Gqa {
+                            q_proj: upload_w8a16(&slice_rows_u16(&qp_full, H, r * (GQA_NQH_RANK * GQA_HD * 2), GQA_NQH_RANK * GQA_HD * 2), GQA_NQH_RANK * GQA_HD * 2, H, st)?,
+                            k_proj: upload_w8a16(&slice_rows_u16(&kp_full, H, kv_idx * GQA_HD, GQA_HD), GQA_HD, H, st)?,
+                            v_proj: upload_w8a16(&slice_rows_u16(&vp_full, H, kv_idx * GQA_HD, GQA_HD), GQA_HD, H, st)?,
+                            o_proj: upload_w8a16(&slice_cols_u16(&op_full, H, 16 * GQA_HD, r * (GQA_NQH_RANK * GQA_HD), GQA_NQH_RANK * GQA_HD), H, GQA_NQH_RANK * GQA_HD, st)?,
+                            q_norm: upload_u16(&read_f16_u16_vec(&map, &format!("{}.self_attn.q_norm.weight", p))?, st)?,
+                            k_norm: upload_u16(&read_f16_u16_vec(&map, &format!("{}.self_attn.k_norm.weight", p))?, st)?,
+                        })
+                    } else {
+                        let qkv_full = read_linear_f16(&map, &format!("{}.linear_attn.in_proj_qkv", p))?;
+                        let mut qkv_sh = Vec::with_capacity(GDN_CONV_CH_RANK * H);
+                        qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_full, H, r * 512, 512));
+                        qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_full, H, 2048 + r * 512, 512));
+                        qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_full, H, 4096 + r * 1024, 1024));
+                        let conv_full = read_f16_u16_vec(&map, &format!("{}.linear_attn.conv1d.weight", p))?;
+                        let mut conv_sh = Vec::with_capacity(GDN_CONV_CH_RANK * 4);
+                        conv_sh.extend_from_slice(&slice_rows_u16(&conv_full, 4, r * 512, 512));
+                        conv_sh.extend_from_slice(&slice_rows_u16(&conv_full, 4, 2048 + r * 512, 512));
+                        conv_sh.extend_from_slice(&slice_rows_u16(&conv_full, 4, 4096 + r * 1024, 1024));
+                        let z_full = read_linear_f16(&map, &format!("{}.linear_attn.in_proj_z", p))?;
+                        let a_full = read_linear_f16(&map, &format!("{}.linear_attn.in_proj_a", p))?;
+                        let b_full = read_linear_f16(&map, &format!("{}.linear_attn.in_proj_b", p))?;
+                        let al_full = read_f32_vec(&map, &format!("{}.linear_attn.A_log", p))?;
+                        let db_full = read_f32_vec(&map, &format!("{}.linear_attn.dt_bias", p))?;
+                        let op_full = read_linear_f16(&map, &format!("{}.linear_attn.out_proj", p))?;
+                        W8Attn::Gdn(W8Gdn {
+                            in_qkv: upload_w8a16(&qkv_sh, GDN_CONV_CH_RANK, H, st)?,
+                            in_z: upload_w8a16(&slice_rows_u16(&z_full, H, r * GDN_Z_RANK, GDN_Z_RANK), GDN_Z_RANK, H, st)?,
+                            in_a: upload_u16(&slice_rows_u16(&a_full, H, r * GDN_NVH_RANK, GDN_NVH_RANK), st)?,
+                            in_b: upload_u16(&slice_rows_u16(&b_full, H, r * GDN_NVH_RANK, GDN_NVH_RANK), st)?,
+                            conv1d: upload_u16(&conv_sh, st)?,
+                            a_log: upload_f32(&al_full[r * GDN_NVH_RANK..(r + 1) * GDN_NVH_RANK], st)?,
+                            dt_bias: upload_f32(&db_full[r * GDN_NVH_RANK..(r + 1) * GDN_NVH_RANK], st)?,
+                            norm_w: upload_u16(&read_f16_u16_vec(&map, &format!("{}.linear_attn.norm.weight", p))?, st)?,
+                            out_proj: upload_w8a16(&slice_cols_u16(&op_full, H, 32 * 128, r * GDN_Z_RANK, GDN_Z_RANK), H, GDN_Z_RANK, st)?,
+                        })
+                    };
+                    let sh_g_full = read_linear_f16(&map, &format!("{}.mlp.shared_expert.gate_proj", p))?;
+                    let sh_u_full = read_linear_f16(&map, &format!("{}.mlp.shared_expert.up_proj", p))?;
+                    let sh_d_full = read_linear_f16(&map, &format!("{}.mlp.shared_expert.down_proj", p))?;
+                    let ep = format!("{}.mlp.experts", p);
+                    let (gate_qw, gate_sc) = pack_ct_experts_w4a8(&map, &ep, e_start, "gate_proj", H, MOE_INTER, st)?;
+                    let (up_qw, up_sc) = pack_ct_experts_w4a8(&map, &ep, e_start, "up_proj", H, MOE_INTER, st)?;
+                    let (down_qw, down_sc) = pack_ct_experts_w4a8(&map, &ep, e_start, "down_proj", MOE_INTER, H, st)?;
+                    let moe = W8Moe {
+                        router: upload_w8a16(&read_linear_f16(&map, &format!("{}.mlp.gate", p))?, NUM_EXPERTS, H, st)?,
+                        sh_gate: upload_w8a16(&slice_rows_u16(&sh_g_full, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,
+                        sh_up: upload_w8a16(&slice_rows_u16(&sh_u_full, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,
+                        sh_down: upload_w8a16(&slice_cols_u16(&sh_d_full, H, SHARED_INTER, r * SHARED_INTER_RANK, SHARED_INTER_RANK), H, SHARED_INTER_RANK, st)?,
+                        sh_gate_scalar: upload_u16(&read_f16_u16_vec(&map, &format!("{}.mlp.shared_expert_gate.weight", p))?, st)?,
+                        gate_qw, gate_sc, up_qw, up_sc, down_qw, down_sc,
+                    };
+                    layers.push(W8Layer { ple, attn_hc, attn, mlp_hc, moe });
+                }
+                let final_hc = load_hc_w8("model.language_model.hyper_connection_mixer", false)?;
+                let vocab_rank = VOCAB / 4;
+                let lm_full = read_f16_u16_vec(&map, "lm_head.weight")?;
+                let mut lm_sh = slice_rows_u16(&lm_full, H, r * vocab_rank, vocab_rank);
+                maybe_merge_lm_head_lora_shard(&mut lm_sh, r * vocab_rank, vocab_rank, H)?;
+                let lm_head = upload_w8a16(&lm_sh, vocab_rank, H, st)?;
+
+                let mtp_norm_emb = upload_u16(&read_f16_u16_vec(&map, "mtp.pre_fc_norm_embedding.weight")?, st)?;
+                let mtp_norm_hid = upload_u16(&read_f16_u16_vec(&map, "mtp.pre_fc_norm_hidden.weight")?, st)?;
+                let mtp_fc_emb = upload_w8a16(&read_linear_f16(&map, "mtp.fc_embedding")?, H, H, st)?;
+                let mtp_fc_hid = upload_w8a16(&read_linear_f16(&map, "mtp.fc_hidden")?, H, H, st)?;
+                let mtp_attn_hc = load_hc_w8("mtp.layers.0.attn_hyper_connection", true)?;
+                let mtp_mlp_hc = load_hc_w8("mtp.layers.0.mlp_hyper_connection", true)?;
+                let mtp_final_hc = load_hc_w8("mtp.hyper_connection_mixer", false)?;
+                let kv_idx = r / 2;
+                let mq = read_linear_f16(&map, "mtp.layers.0.self_attn.q_proj")?;
+                let mk = read_linear_f16(&map, "mtp.layers.0.self_attn.k_proj")?;
+                let mv = read_linear_f16(&map, "mtp.layers.0.self_attn.v_proj")?;
+                let mo = read_linear_f16(&map, "mtp.layers.0.self_attn.o_proj")?;
+                let mtp_gqa = W8Gqa {
+                    q_proj: upload_w8a16(&slice_rows_u16(&mq, H, r * (GQA_NQH_RANK * GQA_HD * 2), GQA_NQH_RANK * GQA_HD * 2), GQA_NQH_RANK * GQA_HD * 2, H, st)?,
+                    k_proj: upload_w8a16(&slice_rows_u16(&mk, H, kv_idx * GQA_HD, GQA_HD), GQA_HD, H, st)?,
+                    v_proj: upload_w8a16(&slice_rows_u16(&mv, H, kv_idx * GQA_HD, GQA_HD), GQA_HD, H, st)?,
+                    o_proj: upload_w8a16(&slice_cols_u16(&mo, H, 16 * GQA_HD, r * (GQA_NQH_RANK * GQA_HD), GQA_NQH_RANK * GQA_HD), H, GQA_NQH_RANK * GQA_HD, st)?,
+                    q_norm: upload_u16(&read_f16_u16_vec(&map, "mtp.layers.0.self_attn.q_norm.weight")?, st)?,
+                    k_norm: upload_u16(&read_f16_u16_vec(&map, "mtp.layers.0.self_attn.k_norm.weight")?, st)?,
+                };
+                let mshg = read_linear_f16(&map, "mtp.layers.0.mlp.shared_expert.gate_proj")?;
+                let mshu = read_linear_f16(&map, "mtp.layers.0.mlp.shared_expert.up_proj")?;
+                let mshd = read_linear_f16(&map, "mtp.layers.0.mlp.shared_expert.down_proj")?;
+                let (mgqw, mgsc) = pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "gate_proj", H, MOE_INTER, st)?;
+                let (muqw, musc) = pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "up_proj", H, MOE_INTER, st)?;
+                let (mdqw, mdsc) = pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "down_proj", MOE_INTER, H, st)?;
+                let mtp_moe = W8Moe {
+                    router: upload_w8a16(&read_linear_f16(&map, "mtp.layers.0.mlp.gate")?, NUM_EXPERTS, H, st)?,
+                    sh_gate: upload_w8a16(&slice_rows_u16(&mshg, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,
+                    sh_up: upload_w8a16(&slice_rows_u16(&mshu, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,
+                    sh_down: upload_w8a16(&slice_cols_u16(&mshd, H, SHARED_INTER, r * SHARED_INTER_RANK, SHARED_INTER_RANK), H, SHARED_INTER_RANK, st)?,
+                    sh_gate_scalar: upload_u16(&read_f16_u16_vec(&map, "mtp.layers.0.mlp.shared_expert_gate.weight")?, st)?,
+                    gate_qw: mgqw, gate_sc: mgsc, up_qw: muqw, up_sc: musc, down_qw: mdqw, down_sc: mdsc,
+                };
+
+                unsafe { v100_sm70_stream_sync(st); }
+                bar.wait();
+                if r == 0 { println!("[Lucy Qwen4-35B-A3B + MTP-{} GPU {:?}] 40층 + 1층 MTP 로드 완료: {:.2}s", k_draft, devs, t_load.elapsed().as_secs_f64()); }
+
+                let max_seq: usize = 512;
+                let d_x_in = dev_alloc(max_m * H * 2)?;
+                let d_hyper = dev_alloc(max_m * HC_H * 2)?;
+                let d_verify_hyper = dev_alloc(max_m * HC_H * 2)?;
+                let d_last_hyper = dev_alloc(HC_H * 2)?;
+                let d_hnorm = dev_alloc(max_m * HC_H * 2)?;
+                let d_hc_lr = dev_alloc(max_m * HC_LR * 2)?;
+                let d_hc_inj = dev_alloc(max_m * HC * 2)?;
+                let d_mixed = dev_alloc(max_m * H * 2)?;
+                let d_ar_out = dev_alloc(max_m * H * 2)?;
+                let d_ple_emb = dev_alloc(max_m * H * 2)?;
+                let d_ple_k = dev_alloc(max_m * HC_H * 2)?;
+                let d_ple_kn = dev_alloc(max_m * HC_H * 2)?;
+                let d_ple_qn = dev_alloc(max_m * HC_H * 2)?;
+                let d_ple_v = dev_alloc(max_m * H * 2)?;
+                let d_ple_gv = dev_alloc(max_m * HC_H * 2)?;
+                let d_ple_gn = dev_alloc(max_m * HC_H * 2)?;
+                let d_ple_conv_st = dev_alloc(9 * HC_H * 2)?;
+                let d_ple_conv_snap = dev_alloc(9 * HC_H * 2)?;
+                let d_qkv = dev_alloc(max_m * GDN_CONV_CH_RANK * 2)?;
+                let d_qkv_out = dev_alloc(max_m * GDN_CONV_CH_RANK * 2)?;
+                let d_z = dev_alloc(max_m * GDN_Z_RANK * 2)?;
+                let d_gdn_out = dev_alloc(max_m * GDN_Z_RANK * 2)?;
+                let d_dec = dev_alloc(max_m * GDN_NVH_RANK * 4)? as *mut f32;
+                let d_beta = dev_alloc(max_m * GDN_NVH_RANK * 4)? as *mut f32;
+                let d_gqa_qproj = dev_alloc(max_m * GQA_NQH_RANK * GQA_HD * 2 * 2)?;
+                let d_gqa_kproj = dev_alloc(max_m * GQA_NKVH_RANK * GQA_HD * 2)?;
+                let d_gqa_vproj = dev_alloc(max_m * GQA_NKVH_RANK * GQA_HD * 2)?;
+                let d_gqa_q = dev_alloc(max_m * GQA_NQH_RANK * GQA_HD * 2)?;
+                let d_gqa_gate = dev_alloc(max_m * GQA_NQH_RANK * GQA_HD * 2)?;
+                let d_gqa_out = dev_alloc(max_m * GQA_NQH_RANK * GQA_HD * 2)?;
+                let d_router = dev_alloc(max_m * NUM_EXPERTS * 2)?;
+                let d_topk_ids = dev_alloc(max_m * TOP_K * 4)? as *mut i32;
+                let d_topk_w = dev_alloc(max_m * TOP_K * 4)? as *mut f32;
+                let d_sh_g = dev_alloc(max_m * SHARED_INTER_RANK * 2)?;
+                let d_sh_o = dev_alloc(max_m * H * 2)?;
+                let d_sh_gs = dev_alloc(max_m * 2)?;
+                let d_logits = dev_alloc(max_m * vocab_rank * 2)?;
+                let d_arg_id = dev_alloc(max_m * 4)? as *mut i32;
+                let d_arg_val = dev_alloc(max_m * 4)? as *mut f32;
+                let d_mtp_e = dev_alloc(H * 2)?; let d_mtp_en = dev_alloc(H * 2)?; let d_mtp_ef = dev_alloc(H * 2)?;
+                let d_mtp_hn = dev_alloc(HC_H * 2)?; let d_mtp_hf = dev_alloc(HC_H * 2)?;
+                let d_mtp_k = dev_alloc(max_seq * GQA_NKVH_RANK * GQA_HD * 2)?;
+                let d_mtp_v = dev_alloc(max_seq * GQA_NKVH_RANK * GQA_HD * 2)?;
+                unsafe {
+                    v100_sm70_memset_zero(d_mtp_k, max_seq * GQA_NKVH_RANK * GQA_HD * 2, st);
+                    v100_sm70_memset_zero(d_mtp_v, max_seq * GQA_NKVH_RANK * GQA_HD * 2, st);
+                    v100_sm70_memset_zero(d_ple_conv_st, 9 * HC_H * 2, st);
+                }
+                let mut gdn_conv_st = Vec::new(); let mut gdn_rec_st = Vec::new();
+                let mut gdn_conv_snap = Vec::new(); let mut gdn_rec_snap = Vec::new();
+                let mut gdn_saved_qkv = Vec::new(); let mut gdn_saved_dec = Vec::new(); let mut gdn_saved_beta = Vec::new();
+                let mut gqa_k_cache = Vec::new(); let mut gqa_v_cache = Vec::new();
+                for l in 0..NUM_LAYERS {
+                    if l % 4 == 3 {
+                        let kc = dev_alloc(max_seq * GQA_NKVH_RANK * GQA_HD * 2)?;
+                        let vc = dev_alloc(max_seq * GQA_NKVH_RANK * GQA_HD * 2)?;
+                        unsafe { v100_sm70_memset_zero(kc, max_seq * GQA_NKVH_RANK * GQA_HD * 2, st); v100_sm70_memset_zero(vc, max_seq * GQA_NKVH_RANK * GQA_HD * 2, st); }
+                        gqa_k_cache.push(kc); gqa_v_cache.push(vc);
+                    } else {
+                        let cs = dev_alloc(3 * GDN_CONV_CH_RANK * 2)?;
+                        let rs_p = dev_alloc(GDN_NVH_RANK * 128 * 128 * 4)? as *mut f32;
+                        let csn = dev_alloc(3 * GDN_CONV_CH_RANK * 2)?;
+                        let rsn = dev_alloc(GDN_NVH_RANK * 128 * 128 * 4)? as *mut f32;
+                        unsafe {
+                            v100_sm70_memset_zero(cs, 3 * GDN_CONV_CH_RANK * 2, st);
+                            v100_sm70_memset_zero(rs_p as *mut c_void, GDN_NVH_RANK * 128 * 128 * 4, st);
+                        }
+                        gdn_conv_st.push(cs); gdn_rec_st.push(rs_p);
+                        gdn_conv_snap.push(csn); gdn_rec_snap.push(rsn);
+                        gdn_saved_qkv.push(dev_alloc(max_m * GDN_CONV_CH_RANK * 2)?);
+                        gdn_saved_dec.push(dev_alloc(max_m * GDN_NVH_RANK * 4)? as *mut f32);
+                        gdn_saved_beta.push(dev_alloc(max_m * GDN_NVH_RANK * 4)? as *mut f32);
+                    }
+                }
+                let ps0_host = [ring.s0[0] as *mut c_void, ring.s0[1] as *mut c_void, ring.s0[2] as *mut c_void, ring.s0[3] as *mut c_void];
+                let ps1_host = [ring.s1[0] as *mut c_void, ring.s1[1] as *mut c_void, ring.s1[2] as *mut c_void, ring.s1[3] as *mut c_void];
+                let pf_host = [ring.flags[0] as *mut u32, ring.flags[1] as *mut u32, ring.flags[2] as *mut u32, ring.flags[3] as *mut u32];
+                let pdf_host = [(ring.flags[0] + 8) as *mut u32, (ring.flags[1] + 8) as *mut u32, (ring.flags[2] + 8) as *mut u32, (ring.flags[3] + 8) as *mut u32];
+                let d_ps0 = dev_alloc(32)? as *mut *mut c_void; let d_ps1 = dev_alloc(32)? as *mut *mut c_void;
+                let d_pf = dev_alloc(32)? as *mut *mut u32; let d_pdf = dev_alloc(32)? as *mut *mut u32;
+                unsafe {
+                    v100_sm70_memcpy_h2d(d_ps0 as *mut c_void, ps0_host.as_ptr() as *const c_void, 32, st);
+                    v100_sm70_memcpy_h2d(d_ps1 as *mut c_void, ps1_host.as_ptr() as *const c_void, 32, st);
+                    v100_sm70_memcpy_h2d(d_pf as *mut c_void, pf_host.as_ptr() as *const c_void, 32, st);
+                    v100_sm70_memcpy_h2d(d_pdf as *mut c_void, pdf_host.as_ptr() as *const c_void, 32, st);
+                    v100_sm70_stream_sync(st);
+                }
+                let mut ar_step: u32 = 1;
+                let cur_ar_src = |step: u32| -> *mut c_void { if (step & 1) == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void } };
+                let do_allreduce = |m: i32, step: u32| unsafe {
+                    let src = cur_ar_src(step);
+                    v100_sm70_nvlink_allreduce_p2p128_f16(
+                        src, d_ar_out, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                        pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32,
+                        step, m * H as i32, r as i32, 4, st,
+                    );
+                };
+                let run_hc_mix_w8 = |hc: &W8Hc, m: i32, need_inj: bool| unsafe {
+                    v100_sm70_qwen4_hc_group_rmsnorm_vec_f16(d_hyper, hc.hc_norm, d_hnorm, m, HC as i32, H as i32, RMS_EPS, st);
+                    let (ii, isc) = if need_inj { if let Some(inj) = hc.inject { (inj.i8p as *const c_void, inj.sc as *const c_void) } else { (std::ptr::null(), std::ptr::null()) } } else { (std::ptr::null(), std::ptr::null()) };
+                    v100_sm70_w8a16_hc_down_silu_inj_f16(d_hnorm, hc.down.i8p, hc.down.sc, d_hc_lr, ii, isc, d_hc_inj, m, HC_LR as i32, HC as i32, HC_H as i32, st);
+                    v100_sm70_w8a16_hc_up_mix_2048_multim_f16(d_hnorm, d_hc_lr, hc.up.i8p, hc.up.sc, d_mixed, m, st);
+                };
+                let tp4_argmax_batch = |m: usize| -> Vec<i32> {
+                    let mut loc_ids = vec![0i32; m]; let mut loc_vals = vec![-1e30f32; m];
+                    unsafe {
+                        v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, m as i32, vocab_rank as i32, H as i32, st);
+                        v100_sm70_argmax_batch_f16(d_logits, m as i32, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                        v100_sm70_memcpy_d2h(loc_ids.as_mut_ptr() as *mut c_void, d_arg_id as *const c_void, m * 4, st);
+                        v100_sm70_memcpy_d2h(loc_vals.as_mut_ptr() as *mut c_void, d_arg_val as *const c_void, m * 4, st);
+                        v100_sm70_stream_sync(st);
+                    }
+                    for bi in 0..m {
+                        let gid = (r * vocab_rank) as u32 + (loc_ids[bi] as u32);
+                        argmax_slots[bi][r].store(((loc_vals[bi].to_bits() as u64) << 32) | (gid as u64), std::sync::atomic::Ordering::Release);
+                    }
+                    bar.wait();
+                    let mut out = vec![0i32; m];
+                    for bi in 0..m {
+                        let mut bv = -1e30f32; let mut bid = 0i32;
+                        for k in 0..4 {
+                            let p = argmax_slots[bi][k].load(std::sync::atomic::Ordering::Acquire);
+                            let v = f32::from_bits((p >> 32) as u32); let id = (p & 0xFFFF_FFFF) as i32;
+                            if v > bv { bv = v; bid = id; }
+                        }
+                        out[bi] = bid;
+                    }
+                    out
+                };
+
+                let mut run_mtp_step = |tok_id: i64, d_in_h: *const c_void, mpos: usize, do_sample: bool, ar_s: &mut u32| -> i32 {
+                    let emb = &embed_host[(tok_id as usize) * H..(tok_id as usize + 1) * H];
+                    unsafe {
+                        v100_sm70_memcpy_h2d(d_mtp_e, emb.as_ptr() as *const c_void, H * 2, st);
+                        v100_sm70_qwen4_hc_group_rmsnorm_f16(d_mtp_e, mtp_norm_emb, d_mtp_en, 1, 1, H as i32, RMS_EPS, st);
+                        v100_sm70_w8a16_linear_f16(d_mtp_en, mtp_fc_emb.i8p, mtp_fc_emb.sc, d_mtp_ef, 1, H as i32, H as i32, st);
+                        v100_sm70_qwen4_hc_group_rmsnorm_f16(d_in_h, mtp_norm_hid, d_mtp_hn, 1, HC as i32, H as i32, RMS_EPS, st);
+                        v100_sm70_w8a16_linear_f16(d_mtp_hn, mtp_fc_hid.i8p, mtp_fc_hid.sc, d_mtp_hf, HC as i32, H as i32, H as i32, st);
+                        v100_sm70_qwen4_mtp_add_embed_f16(d_mtp_hf, d_mtp_ef, d_hyper, H as i32, st);
+                        run_hc_mix_w8(&mtp_attn_hc, 1, true);
+                        let ar_in = cur_ar_src(*ar_s);
+                        v100_sm70_w8a16_linear_f16(d_mixed, mtp_gqa.q_proj.i8p, mtp_gqa.q_proj.sc, d_gqa_qproj, 1, (GQA_NQH_RANK * GQA_HD * 2) as i32, H as i32, st);
+                        v100_sm70_w8a16_linear_f16(d_mixed, mtp_gqa.k_proj.i8p, mtp_gqa.k_proj.sc, d_gqa_kproj, 1, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
+                        v100_sm70_w8a16_linear_f16(d_mixed, mtp_gqa.v_proj.i8p, mtp_gqa.v_proj.sc, d_gqa_vproj, 1, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
+                        v100_sm70_qwen35_gqa_prep_kv_prefill_f16(
+                            d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, mtp_gqa.q_norm, mtp_gqa.k_norm,
+                            d_gqa_q, d_gqa_gate, d_mtp_k, d_mtp_v, 1, mpos as i32,
+                            GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                        );
+                        v100_sm70_qwen35_gqa_prefill_causal_gated_f16(
+                            d_gqa_q, d_gqa_gate, d_mtp_k, d_mtp_v, d_gqa_out,
+                            1, mpos as i32, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                            GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                        );
+                        v100_sm70_w8a16_linear_f16(d_gqa_out, mtp_gqa.o_proj.i8p, mtp_gqa.o_proj.sc, ar_in, 1, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                        do_allreduce(1, *ar_s); *ar_s = (*ar_s).wrapping_add(1);
+                        v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, 1, HC as i32, H as i32, st);
+                        run_hc_mix_w8(&mtp_mlp_hc, 1, true);
+                        let moe_in = cur_ar_src(*ar_s);
+                        v100_sm70_w8a16_linear_f16(d_mixed, mtp_moe.router.i8p, mtp_moe.router.sc, d_router, 1, NUM_EXPERTS as i32, H as i32, st);
+                        v100_sm70_qwen4_router_topk_f16(d_router, d_topk_ids, d_topk_w, 1, NUM_EXPERTS as i32, TOP_K as i32, st);
+                        v100_sm70_w4a8_g128_moe_ep4_f16(
+                            d_mixed, mtp_moe.gate_qw, mtp_moe.gate_sc, mtp_moe.up_qw, mtp_moe.up_sc, mtp_moe.down_qw, mtp_moe.down_sc,
+                            d_topk_ids, d_topk_w, moe_in, 1, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                        );
+                        v100_sm70_w8a16_shared_gate_up_swiglu_multim_f16(d_mixed, mtp_moe.sh_gate.i8p, mtp_moe.sh_gate.sc, mtp_moe.sh_up.i8p, mtp_moe.sh_up.sc, d_sh_g, 1, SHARED_INTER_RANK as i32, H as i32, st);
+                        v100_sm70_w8a16_linear_f16(d_sh_g, mtp_moe.sh_down.i8p, mtp_moe.sh_down.sc, d_sh_o, 1, H as i32, SHARED_INTER_RANK as i32, st);
+                        v100_sm70_f16_linear_f16(d_mixed, mtp_moe.sh_gate_scalar, d_sh_gs, 1, 1, H as i32, st);
+                        v100_sm70_qwen4_shared_gate_add_f16(moe_in, d_sh_o, d_sh_gs, 1, H as i32, st);
+                        do_allreduce(1, *ar_s); *ar_s = (*ar_s).wrapping_add(1);
+                        v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, 1, HC as i32, H as i32, st);
+                    }
+                    if do_sample { run_hc_mix_w8(&mtp_final_hc, 1, false); tp4_argmax_batch(1)[0] } else { 0 }
+                };
+
+                let mut run_target_batch = |ids: &[i64], ple_p2: &mut [i64; 2], pos_off: usize, save_gdn: bool, ar_s: &mut u32| -> Result<Vec<i32>, String> {
+                    let m = ids.len(); let mi = m as i32;
+                    let mut h_emb = Vec::with_capacity(m * H);
+                    for &id in ids { h_emb.extend_from_slice(&embed_host[(id as usize) * H..(id as usize + 1) * H]); }
+                    let h_ple = ple_host.lookup_sequence(ple_p2, ids)?;
+                    unsafe {
+                        v100_sm70_memcpy_h2d(d_x_in, h_emb.as_ptr() as *const c_void, m * H * 2, st);
+                        v100_sm70_memcpy_h2d(d_ple_emb, h_ple.as_ptr() as *const c_void, m * H * 2, st);
+                        v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, mi, HC as i32, H as i32, st);
+                    }
+                    let mut gi = 0usize; let mut qi = 0usize;
+                    for l in 0..NUM_LAYERS {
+                        let lg = &layers[l];
+                        if let Some(ple) = &lg.ple {
+                            unsafe {
+                                v100_sm70_f16_linear_f16(d_ple_emb, ple.key_proj, d_ple_k, mi, HC_H as i32, H as i32, st);
+                                v100_sm70_f16_linear_f16(d_ple_emb, ple.value_proj, d_ple_v, mi, H as i32, H as i32, st);
+                                v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_k, ple.norm_key, d_ple_kn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, ple.norm_query, d_ple_qn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                v100_sm70_qwen4_ple_gate_f16(d_ple_kn, d_ple_qn, d_ple_v, d_ple_gv, mi, HC as i32, H as i32, st);
+                                v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_gv, ple.norm_conv, d_ple_gn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                v100_sm70_qwen4_ple_dilated_conv_add_f16(d_ple_gv, d_ple_gn, d_ple_conv_st, ple.conv1d, d_hyper, mi, HC_H as i32, 1, st);
+                            }
+                        }
+                        run_hc_mix_w8(&lg.attn_hc, mi, true);
+                        let ar_in = cur_ar_src(*ar_s);
+                        match &lg.attn {
+                            W8Attn::Gdn(g) => {
+                                unsafe {
+                                    v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mi, H as i32, st);
+                                    v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, mi, GDN_NVH_RANK as i32, H as i32, st);
+                                    if save_gdn {
+                                        v100_sm70_memcpy_d2d(gdn_saved_qkv[gi], d_qkv, m * GDN_CONV_CH_RANK * 2, st);
+                                        v100_sm70_memcpy_d2d(gdn_saved_dec[gi] as *mut c_void, d_dec as *const c_void, m * GDN_NVH_RANK * 4, st);
+                                        v100_sm70_memcpy_d2d(gdn_saved_beta[gi] as *mut c_void, d_beta as *const c_void, m * GDN_NVH_RANK * 4, st);
+                                    }
+                                    v100_sm70_gdn_conv1d_silu_prefill_f16(d_qkv, gdn_conv_st[gi], g.conv1d, d_qkv_out, mi, GDN_CONV_CH_RANK as i32, st);
+                                    v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, gdn_rec_st[gi], d_gdn_out, mi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                    v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, mi, H as i32, GDN_Z_RANK as i32, st);
+                                }
+                                gi += 1;
+                            }
+                            W8Attn::Gqa(a) => {
+                                unsafe {
+                                    v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mi, H as i32, st);
+                                    v100_sm70_qwen35_gqa_prep_kv_prefill_f16(
+                                        d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
+                                        d_gqa_q, d_gqa_gate, gqa_k_cache[qi], gqa_v_cache[qi],
+                                        mi, pos_off as i32, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                        GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                    );
+                                    v100_sm70_qwen35_gqa_prefill_causal_gated_f16(
+                                        d_gqa_q, d_gqa_gate, gqa_k_cache[qi], gqa_v_cache[qi], d_gqa_out,
+                                        mi, pos_off as i32, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                        GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                    );
+                                    v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, mi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                }
+                                qi += 1;
+                            }
+                        }
+                        do_allreduce(mi, *ar_s); *ar_s = (*ar_s).wrapping_add(1);
+                        unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
+                        run_hc_mix_w8(&lg.mlp_hc, mi, true);
+                        let moe_in = cur_ar_src(*ar_s);
+                        unsafe {
+                            v100_sm70_w8a16_linear_f16(d_mixed, lg.moe.router.i8p, lg.moe.router.sc, d_router, mi, NUM_EXPERTS as i32, H as i32, st);
+                            v100_sm70_qwen4_router_topk_f16(d_router, d_topk_ids, d_topk_w, mi, NUM_EXPERTS as i32, TOP_K as i32, st);
+                            v100_sm70_w4a8_g128_moe_ep4_f16(
+                                d_mixed, lg.moe.gate_qw, lg.moe.gate_sc, lg.moe.up_qw, lg.moe.up_sc, lg.moe.down_qw, lg.moe.down_sc,
+                                d_topk_ids, d_topk_w, moe_in, mi, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                            );
+                            v100_sm70_w8a16_shared_gate_up_swiglu_multim_f16(d_mixed, lg.moe.sh_gate.i8p, lg.moe.sh_gate.sc, lg.moe.sh_up.i8p, lg.moe.sh_up.sc, d_sh_g, mi, SHARED_INTER_RANK as i32, H as i32, st);
+                            v100_sm70_w8a16_linear_f16(d_sh_g, lg.moe.sh_down.i8p, lg.moe.sh_down.sc, d_sh_o, mi, H as i32, SHARED_INTER_RANK as i32, st);
+                            v100_sm70_f16_linear_f16(d_mixed, lg.moe.sh_gate_scalar, d_sh_gs, mi, 1, H as i32, st);
+                            v100_sm70_qwen4_shared_gate_add_f16(moe_in, d_sh_o, d_sh_gs, mi, H as i32, st);
+                        }
+                        do_allreduce(mi, *ar_s); *ar_s = (*ar_s).wrapping_add(1);
+                        unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
+                    }
+                    unsafe { v100_sm70_memcpy_d2d(d_verify_hyper, d_hyper, m * HC_H * 2, st); }
+                    run_hc_mix_w8(&final_hc, mi, false);
+                    Ok(tp4_argmax_batch(m))
+                };
+
+                let p_kind = std::env::var("LUCY_PROMPT").unwrap_or_default();
+                let user_text = match p_kind.as_str() {
+                    "code" => "Write a clean Python implementation of Merge Sort and Binary Search with type hints and docstrings.",
+                    "json" => "대한민국 주요 5대 도시(서울, 부산, 인천, 대구, 대전)의 인구, 특징, 대표 명소를 JSON 배열 형식으로 출력해 주세요.",
+                    _ => "대한민국의 수도인 서울의 역사와 특징을 세 문장으로 설명해 주세요.",
+                };
+                let msgs = vec![ChatMessage { role: "user".into(), content: user_text.into() }];
+                let prompt = format_qwen3_chat(&msgs, false, true);
+                let prompt_ids: Vec<i64> = tok.encode(&prompt).into_iter().map(|x| x as i64).collect();
+                let mut ple_prev2 = [EOS_ID, EOS_ID];
+                let mut cur_tok = 0i64;
+                for t in 0..prompt_ids.len() {
+                    let outs = run_target_batch(&[prompt_ids[t]], &mut ple_prev2, t, false, &mut ar_step)?;
+                    unsafe { v100_sm70_memcpy_d2d(d_last_hyper, d_verify_hyper, HC_H * 2, st); }
+                    if k_draft > 0 && t + 1 < prompt_ids.len() {
+                        run_mtp_step(prompt_ids[t + 1], d_last_hyper, t, false, &mut ar_step);
+                    } else if t + 1 == prompt_ids.len() {
+                        cur_tok = outs[0] as i64;
+                    }
+                }
+                let mut cur_pos = prompt_ids.len();
+                let mut generated: Vec<i32> = vec![cur_tok as i32];
+                let d_vpos = dev_alloc(4)? as *mut i32;
+                let d_var_seq = dev_alloc(4)? as *mut u32;
+                let mut verify_graph: *mut c_void = std::ptr::null_mut();
+                let vm = 1 + k_draft;
+                let vmi = vm as i32;
+                if vm <= 8 {
+                    let bank0 = (ar_step & 1) as i32;
+                    let bank1 = ((ar_step + 1) & 1) as i32;
+                    let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                    let ar_buf1 = if bank1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                    unsafe {
+                        v100_sm70_stream_sync(st);
+                        assert_eq!(v100_sm70_q4_graph_begin_capture(st), 0);
+                        v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, vmi, HC as i32, H as i32, st);
+                        let mut gi = 0usize; let mut qi = 0usize;
+                        for l in 0..NUM_LAYERS {
+                            let lg = &layers[l];
+                            if let Some(ple) = &lg.ple {
+                                v100_sm70_f16_linear_f16(d_ple_emb, ple.key_proj, d_ple_k, vmi, HC_H as i32, H as i32, st);
+                                v100_sm70_f16_linear_f16(d_ple_emb, ple.value_proj, d_ple_v, vmi, H as i32, H as i32, st);
+                                v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_k, ple.norm_key, d_ple_kn, vmi, HC as i32, H as i32, RMS_EPS, st);
+                                v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, ple.norm_query, d_ple_qn, vmi, HC as i32, H as i32, RMS_EPS, st);
+                                v100_sm70_qwen4_ple_gate_f16(d_ple_kn, d_ple_qn, d_ple_v, d_ple_gv, vmi, HC as i32, H as i32, st);
+                                v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_gv, ple.norm_conv, d_ple_gn, vmi, HC as i32, H as i32, RMS_EPS, st);
+                                v100_sm70_qwen4_ple_dilated_conv_add_f16(d_ple_gv, d_ple_gn, d_ple_conv_st, ple.conv1d, d_hyper, vmi, HC_H as i32, 1, st);
+                            }
+                            run_hc_mix_w8(&lg.attn_hc, vmi, true);
+                            match &lg.attn {
+                                W8Attn::Gdn(g) => {
+                                    v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, vmi, H as i32, st);
+                                    v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, vmi, GDN_NVH_RANK as i32, H as i32, st);
+                                    if vm == 1 {
+                                        v100_sm70_gdn_conv1d_silu_batch_f16(d_qkv, gdn_conv_st[gi], g.conv1d, d_qkv_out, 1, GDN_CONV_CH_RANK as i32, st);
+                                        v100_sm70_gdn_delta_rule_gated_norm_sigmoid_batch_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, gdn_rec_st[gi], d_gdn_out, 1, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                    } else {
+                                        v100_sm70_memcpy_d2d(gdn_saved_qkv[gi], d_qkv, vm * GDN_CONV_CH_RANK * 2, st);
+                                        v100_sm70_memcpy_d2d(gdn_saved_dec[gi] as *mut c_void, d_dec as *const c_void, vm * GDN_NVH_RANK * 4, st);
+                                        v100_sm70_memcpy_d2d(gdn_saved_beta[gi] as *mut c_void, d_beta as *const c_void, vm * GDN_NVH_RANK * 4, st);
+                                        v100_sm70_gdn_conv1d_silu_prefill_f16(d_qkv, gdn_conv_st[gi], g.conv1d, d_qkv_out, vmi, GDN_CONV_CH_RANK as i32, st);
+                                        v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, gdn_rec_st[gi], d_gdn_out, vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                    }
+                                    v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_buf0, vmi, H as i32, GDN_Z_RANK as i32, st);
+                                    gi += 1;
+                                }
+                                W8Attn::Gqa(a) => {
+                                    v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, vmi, H as i32, st);
+                                    v100_sm70_qwen35_gqa_prep_kv_prefill_indirect(
+                                        d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
+                                        d_gqa_q, d_gqa_gate, gqa_k_cache[qi], gqa_v_cache[qi],
+                                        vmi, d_vpos, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                        GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                    );
+                                    v100_sm70_qwen35_gqa_verify_causal_gated_indirect(
+                                        d_gqa_q, d_gqa_gate, gqa_k_cache[qi], gqa_v_cache[qi], d_gqa_out,
+                                        vmi, d_vpos, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                        GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                    );
+                                    v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_buf0, vmi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                    qi += 1;
+                                }
+                            }
+                            v100_sm70_p2p128_hc_inject_2048_smallm_graph(
+                                d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_var_seq, vmi, bank0, r as i32, 4, st,
+                            );
+                            run_hc_mix_w8(&lg.mlp_hc, vmi, true);
+                            v100_sm70_w8a16_linear_f16(d_mixed, lg.moe.router.i8p, lg.moe.router.sc, d_router, vmi, NUM_EXPERTS as i32, H as i32, st);
+                            v100_sm70_qwen4_router_topk_f16(d_router, d_topk_ids, d_topk_w, vmi, NUM_EXPERTS as i32, TOP_K as i32, st);
+                            v100_sm70_w4a8_g128_moe_ep4_f16(
+                                d_mixed, lg.moe.gate_qw, lg.moe.gate_sc, lg.moe.up_qw, lg.moe.up_sc, lg.moe.down_qw, lg.moe.down_sc,
+                                d_topk_ids, d_topk_w, ar_buf1, vmi, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                            );
+                            v100_sm70_w8a16_shared_gate_up_swiglu_multim_f16(d_mixed, lg.moe.sh_gate.i8p, lg.moe.sh_gate.sc, lg.moe.sh_up.i8p, lg.moe.sh_up.sc, d_sh_g, vmi, SHARED_INTER_RANK as i32, H as i32, st);
+                            v100_sm70_f16_linear_f16(d_mixed, lg.moe.sh_gate_scalar, d_sh_gs, vmi, 1, H as i32, st);
+                            v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, lg.moe.sh_down.i8p, lg.moe.sh_down.sc, d_sh_gs, ar_buf1, vmi, H as i32, SHARED_INTER_RANK as i32, st);
+                            v100_sm70_p2p128_hc_inject_2048_smallm_graph(
+                                d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_var_seq, vmi, bank1, r as i32, 4, st,
+                            );
+                        }
+                        if vm > 1 { v100_sm70_memcpy_d2d(d_verify_hyper, d_hyper, vm * HC_H * 2, st); }
+                        run_hc_mix_w8(&final_hc, vmi, false);
+                        v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, vmi, vocab_rank as i32, H as i32, st);
+                        v100_sm70_argmax_batch_f16(d_logits, vmi, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                        assert_eq!(v100_sm70_q4_graph_end_instantiate(st, &mut verify_graph), 0);
+                        v100_sm70_stream_sync(st);
+                    }
+                }
+                unsafe { v100_sm70_stream_sync(st); }
+                bar.wait();
+                let decode_t0 = Instant::now();
+                let mut total_verify_steps = 0usize;
+                let mut total_accepted_drafts = 0usize;
+                let mut total_drafts = 0usize;
+                let mut acc_per_k = vec![0usize; k_draft];
+                let mut t_draft = 0.0f64; let mut t_verify = 0.0f64;
+
+                while generated.len() < max_new_tokens {
+                    let td0 = Instant::now();
+                    let mut drafts = Vec::with_capacity(k_draft);
+                    let mut d_tok = cur_tok;
+                    for k in 0..k_draft {
+                        let in_h: *const c_void = if k == 0 { d_last_hyper as *const c_void } else { d_hyper as *const c_void };
+                        let dt = run_mtp_step(d_tok, in_h, cur_pos - 1 + k, true, &mut ar_step);
+                        drafts.push(dt as i64);
+                        d_tok = dt as i64;
+                    }
+                    t_draft += td0.elapsed().as_secs_f64();
+                    total_drafts += k_draft;
+
+                    let ple_p2_snap = ple_prev2;
+                    if k_draft > 0 {
+                        unsafe {
+                            v100_sm70_memcpy_d2d(d_ple_conv_snap, d_ple_conv_st, 9 * HC_H * 2, st);
+                            for gi in 0..gdn_conv_st.len() {
+                                v100_sm70_memcpy_d2d(gdn_conv_snap[gi], gdn_conv_st[gi], 3 * GDN_CONV_CH_RANK * 2, st);
+                                v100_sm70_memcpy_d2d(gdn_rec_snap[gi] as *mut c_void, gdn_rec_st[gi] as *const c_void, GDN_NVH_RANK * 128 * 128 * 4, st);
+                            }
+                        }
+                    }
+                    let tv0 = Instant::now();
+                    let mut cand = Vec::with_capacity(1 + k_draft);
+                    cand.push(cur_tok); cand.extend_from_slice(&drafts);
+                    let target_outs = if !verify_graph.is_null() {
+                        let mut h_emb = Vec::with_capacity(vm * H);
+                        for &id in &cand { h_emb.extend_from_slice(&embed_host[(id as usize) * H..(id as usize + 1) * H]); }
+                        let h_ple = ple_host.lookup_sequence(&mut ple_prev2, &cand)?;
+                        let pos_i = cur_pos as i32;
+                        let seq_u = ar_step;
+                        let mut loc_ids = vec![0i32; vm];
+                        let mut loc_vals = vec![-1e30f32; vm];
+                        unsafe {
+                            v100_sm70_memcpy_h2d(d_vpos as *mut c_void, &pos_i as *const i32 as *const c_void, 4, st);
+                            v100_sm70_memcpy_h2d(d_var_seq as *mut c_void, &seq_u as *const u32 as *const c_void, 4, st);
+                            v100_sm70_memcpy_h2d(d_x_in, h_emb.as_ptr() as *const c_void, vm * H * 2, st);
+                            v100_sm70_memcpy_h2d(d_ple_emb, h_ple.as_ptr() as *const c_void, vm * H * 2, st);
+                            v100_sm70_q4_graph_launch(verify_graph, st);
+                            v100_sm70_memcpy_d2h(loc_ids.as_mut_ptr() as *mut c_void, d_arg_id as *const c_void, vm * 4, st);
+                            v100_sm70_memcpy_d2h(loc_vals.as_mut_ptr() as *mut c_void, d_arg_val as *const c_void, vm * 4, st);
+                            v100_sm70_stream_sync(st);
+                        }
+                        ar_step = ar_step.wrapping_add((NUM_LAYERS * 2) as u32);
+                        for bi in 0..vm {
+                            let gid = (r * vocab_rank) as u32 + (loc_ids[bi] as u32);
+                            argmax_slots[bi][r].store(((loc_vals[bi].to_bits() as u64) << 32) | (gid as u64), std::sync::atomic::Ordering::Release);
+                        }
+                        bar.wait();
+                        let mut out = vec![0i32; vm];
+                        for bi in 0..vm {
+                            let mut bv = -1e30f32; let mut bid = 0i32;
+                            for k in 0..4 {
+                                let p = argmax_slots[bi][k].load(std::sync::atomic::Ordering::Acquire);
+                                let v = f32::from_bits((p >> 32) as u32); let id = (p & 0xFFFF_FFFF) as i32;
+                                if v > bv { bv = v; bid = id; }
+                            }
+                            out[bi] = bid;
+                        }
+                        out
+                    } else {
+                        run_target_batch(&cand, &mut ple_prev2, cur_pos, k_draft > 0, &mut ar_step)?
+                    };
+                    t_verify += tv0.elapsed().as_secs_f64();
+                    total_verify_steps += 1;
+
+                    let mut n_accept = 0usize;
+                    while n_accept < k_draft && target_outs[n_accept] as i64 == drafts[n_accept] {
+                        acc_per_k[n_accept] += 1;
+                        n_accept += 1;
+                    }
+                    total_accepted_drafts += n_accept;
+
+                    let mut hit_eos = false;
+                    for k in 0..n_accept {
+                        let tk = drafts[k] as i32;
+                        generated.push(tk);
+                        if tk as i64 == EOS_ID || tk == 248046 || generated.len() >= max_new_tokens { hit_eos = true; break; }
+                    }
+                    let bonus = target_outs[n_accept];
+                    if !hit_eos {
+                        generated.push(bonus);
+                        if bonus as i64 == EOS_ID || bonus == 248046 { hit_eos = true; }
+                    }
+                    if hit_eos { break; }
+
+                    unsafe { v100_sm70_memcpy_d2d(d_last_hyper, (d_verify_hyper as *const u8).add(n_accept * HC_H * 2) as *const c_void, HC_H * 2, st); }
+                    if n_accept < k_draft {
+                        ple_prev2 = ple_p2_snap;
+                        let keep_m = (n_accept + 1) as i32;
+                        let _ = ple_host.lookup_sequence(&mut ple_prev2, &cand[0..=n_accept])?;
+                        unsafe {
+                            v100_sm70_memcpy_d2d(d_ple_conv_st, d_ple_conv_snap, 9 * HC_H * 2, st);
+                            if let Some(ple) = &layers[PLE_LAYER].ple {
+                                v100_sm70_qwen4_ple_dilated_conv_add_f16(d_ple_gv, d_ple_gn, d_ple_conv_st, ple.conv1d, d_hyper, keep_m, HC_H as i32, 1, st);
+                            }
+                            let mut gi = 0usize;
+                            for l in 0..NUM_LAYERS {
+                                if let W8Attn::Gdn(g) = &layers[l].attn {
+                                    v100_sm70_memcpy_d2d(gdn_conv_st[gi], gdn_conv_snap[gi], 3 * GDN_CONV_CH_RANK * 2, st);
+                                    v100_sm70_memcpy_d2d(gdn_rec_st[gi] as *mut c_void, gdn_rec_snap[gi] as *const c_void, GDN_NVH_RANK * 128 * 128 * 4, st);
+                                    v100_sm70_gdn_conv1d_silu_prefill_f16(gdn_saved_qkv[gi], gdn_conv_st[gi], g.conv1d, d_qkv_out, keep_m, GDN_CONV_CH_RANK as i32, st);
+                                    v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, gdn_saved_dec[gi], gdn_saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, keep_m, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                    gi += 1;
+                                }
+                            }
+                        }
+                    }
+                    for aj in 0..n_accept {
+                        let h_ptr = unsafe { (d_verify_hyper as *const u8).add(aj * HC_H * 2) as *const c_void };
+                        run_mtp_step(drafts[aj], h_ptr, cur_pos + aj, false, &mut ar_step);
+                    }
+                    unsafe { v100_sm70_stream_sync(st); }
+                    cur_pos += n_accept + 1;
+                    cur_tok = bonus as i64;
+                }
+                if r == 0 {
+                    let dt = decode_t0.elapsed().as_secs_f64();
+                    let tps = generated.len() as f64 / dt.max(1e-6);
+                    let avg_tok = generated.len() as f64 / total_verify_steps.max(1) as f64;
+                    let acc_rate = 100.0 * total_accepted_drafts as f64 / total_drafts.max(1) as f64;
+                    let ns = total_verify_steps.max(1) as f64;
+                    println!("[Lucy Qwen4-35B-A3B + MTP-{} GPU {:?}] 단일 E2E: {}토큰 / {:.2}s = {:.2} tok/s ({:.2} ms/tok) | 평균 {:.2} tok/step (수락률 {:.1}%)",
+                        k_draft, devs, generated.len(), dt, tps, 1000.0 / tps.max(1e-6), avg_tok, acc_rate);
+                    println!("  [MTP PROF] per-k acc={:?}/{:.0} | draft={:.2}ms verify={:.2}ms / step", acc_per_k, ns, t_draft*1e3/ns, t_verify*1e3/ns);
+                    println!("  출력: {}", tok.decode(&generated, false));
+                }
+                unsafe { v100_sm70_stream_destroy(st); }
+                Ok(())
+            }));
+        }
+        for h in handles { h.join().map_err(|_| "thread panic".to_string())??; }
+        Ok(())
+    }
+
+    struct PleGpu { key_proj: *mut c_void, value_proj: *mut c_void, norm_key: *mut c_void, norm_query: *mut c_void, norm_conv: *mut c_void, conv1d: *mut c_void }
+    struct GqaWeights { q_proj: *mut c_void, k_proj: *mut c_void, v_proj: *mut c_void, o_proj: *mut c_void, q_norm: *mut c_void, k_norm: *mut c_void }
+    struct SrvW8Hc { hc_norm: *mut c_void, down: W8Mat, up: W8Mat, inject: Option<W8Mat> }
+    fn load_hc_w8_srv(map: &HashMap<String, TensorLoc>, pref: &str, use_inj: bool, st: *mut c_void) -> Result<SrvW8Hc, String> {
+        Ok(SrvW8Hc {
+            hc_norm: upload_u16(&read_f16_u16_vec(map, &format!("{}.hc_norm.weight", pref))?, st)?,
+            down: upload_w8a16(&read_linear_f16(map, &format!("{}.input_mix_weight_down", pref))?, HC_LR, HC_H, st)?,
+            up: upload_w8a16(&read_linear_f16(map, &format!("{}.input_mix_weight_up", pref))?, HC_H, HC_LR, st)?,
+            inject: if use_inj { Some(upload_w8a16(&read_linear_f16(map, &format!("{}.block_inject_weight", pref))?, HC, HC_H, st)?) } else { None },
+        })
+    }
+
+    pub fn run_q35_tp4_serve(
+        model_dir: &str,
+        devs: [i32; 4],
+        bind_addr: &str,
+        model_name: &str,
+        max_slots: usize,
+        max_seq: usize,
+    ) -> Result<(), String> {
+        use std::collections::VecDeque;
+                use std::net::TcpListener;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{mpsc, Mutex};
+
+        let dir = Path::new(model_dir);
+        let t_load = Instant::now();
+        let map = Arc::new(index_model_dir(dir)?);
+        let tok = Arc::new(BpeTokenizer::from_tokenizer_json_file(dir.join("tokenizer.json").to_str().unwrap())?);
+        let ple_host = Arc::new(HostPleTable35::load(&map)?);
+        let embed_host = Arc::new(read_f16_u16_vec(&map, "model.language_model.embed_tokens.weight")?);
+
+        let chunk_cap: usize = 2048usize.max(max_slots);
+        let mut s0 = [0usize; 4]; let mut s1 = [0usize; 4]; let mut fl = [0usize; 4]; let mut df = [0usize; 4];
+        for r in 0..4 {
+            unsafe {
+                v100_sm70_set_device(devs[r]);
+                for o in 0..4 { if o != r { v100_sm70_enable_peer_access(devs[r], devs[o]); } }
+            }
+            s0[r] = dev_alloc(chunk_cap * H * 2)? as usize;
+            s1[r] = dev_alloc(chunk_cap * H * 2)? as usize;
+            fl[r] = dev_alloc(64 * 4)? as usize;
+            df[r] = dev_alloc(64 * 4)? as usize;
+            unsafe {
+                v100_sm70_memset_zero(fl[r] as *mut c_void, 64 * 4, std::ptr::null_mut());
+                v100_sm70_memset_zero(df[r] as *mut c_void, 64 * 4, std::ptr::null_mut());
+            }
+        }
+        let ring = P2pRing { s0, s1, flags: fl, done_flags: df };
+        let bar = Arc::new(Barrier::new(4));
+        let argmax_slots: Arc<Vec<[AtomicU64; 4]>> = Arc::new(
+            (0..max_slots).map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]).collect()
+        );
+        let topk_slots: Arc<Vec<[[AtomicU64; 16]; 4]>> = Arc::new(
+            (0..max_slots).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)))).collect()
+        );
+        let req_queue: Arc<Mutex<VecDeque<ServeReq>>> = Arc::new(Mutex::new(VecDeque::new()));
+        use crate::host_prefix_cache::{
+            HostPrefixConfig, HostPrefixIndex, HostPrefixMetrics, KvPagePool, KvPoolMetrics,
+            RankSnapshot, GQA_KV_BYTES_PER_TOKEN_PER_LAYER, GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER,
+            KV_PAGE_SIZE,
+        };
+        const PLE_CONV_BYTES_PER_RANK: usize = 9 * HC_H * 2;
+        const GDN_CONV_BYTES_PER_LAYER: usize = 3 * GDN_CONV_CH_RANK * 2;
+        const GDN_REC_BYTES_PER_LAYER: usize = GDN_NVH_RANK * 128 * 128 * 4;
+        const GDN_NUM_LAYERS: usize = 30;
+        const GQA_NUM_LAYERS: usize = 10;
+        assert_eq!(PLE_CONV_BYTES_PER_RANK, 9 * HC_H * 2);
+        assert_eq!(GDN_CONV_BYTES_PER_LAYER, 3 * GDN_CONV_CH_RANK * 2);
+        assert_eq!(GDN_REC_BYTES_PER_LAYER, GDN_NVH_RANK * 128 * 128 * 4);
+        assert_eq!(GQA_KV_BYTES_PER_TOKEN_PER_LAYER, GQA_NKVH_RANK * GQA_HD); assert_eq!(GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER, GQA_NKVH_RANK * 2);
+        let prefix_cfg = HostPrefixConfig::from_env();
+        let prefix_metrics = HostPrefixMetrics::new(prefix_cfg.capacity_bytes);
+        let kv_pool_gb: f64 = std::env::var("LUCY_KV_POOL_GB")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(7.5)
+            .max(0.5);
+        let bytes_per_page_all_layers = GQA_NUM_LAYERS
+            * KV_PAGE_SIZE
+            * 2
+            * (GQA_KV_BYTES_PER_TOKEN_PER_LAYER + GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER);
+        let num_kv_pages = (((kv_pool_gb * 1024.0 * 1024.0 * 1024.0) as usize)
+            / bytes_per_page_all_layers)
+            .max(max_slots * 2);
+        let max_pages_per_slot = (max_seq + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+        let kv_metrics = KvPoolMetrics::new(num_kv_pages);
+        let shared_page_table: Arc<Mutex<Vec<i32>>> =
+            Arc::new(Mutex::new(vec![-1i32; max_slots * max_pages_per_slot]));
+        let pt_dirty: Arc<[std::sync::atomic::AtomicBool; 4]> = Arc::new([
+            std::sync::atomic::AtomicBool::new(false),
+            std::sync::atomic::AtomicBool::new(false),
+            std::sync::atomic::AtomicBool::new(false),
+            std::sync::atomic::AtomicBool::new(false),
+        ]);
+
+        let active_count = Arc::new(AtomicUsize::new(0));
+        let queued_count = Arc::new(AtomicUsize::new(0));
+        let total_reqs = Arc::new(AtomicU64::new(0));
+        let shared_cmd: Arc<Mutex<StepCmd>> = Arc::new(Mutex::new(StepCmd::Idle));
+        let bind_owned = bind_addr.to_string();
+        let model_owned = model_name.to_string();
+
+        let mut handles = Vec::with_capacity(4);
+        for r in 0..4 {
+            let map = Arc::clone(&map);
+            let tok = Arc::clone(&tok);
+            let ple_host = Arc::clone(&ple_host);
+            let embed_host = Arc::clone(&embed_host);
+            let bar = Arc::clone(&bar);
+            let argmax_slots = Arc::clone(&argmax_slots);
+            let topk_slots = Arc::clone(&topk_slots);
+            let req_queue = Arc::clone(&req_queue);
+            let active_count = Arc::clone(&active_count);
+            let queued_count = Arc::clone(&queued_count);
+            let total_reqs = Arc::clone(&total_reqs);
+            let prefix_metrics = Arc::clone(&prefix_metrics);
+            let kv_metrics = Arc::clone(&kv_metrics);
+            let shared_page_table = Arc::clone(&shared_page_table);
+            let pt_dirty = Arc::clone(&pt_dirty);
+            let shared_cmd = Arc::clone(&shared_cmd);
+            let bind_s = bind_owned.clone();
+            let model_s = model_owned.clone();
+            let dev = devs[r];
+            handles.push(std::thread::spawn(move || -> Result<(), String> {
+                unsafe { v100_sm70_set_device(dev); }
+                let mut st: *mut c_void = std::ptr::null_mut();
+                if unsafe { v100_sm70_stream_create(&mut st) } != 0 { return Err("stream_create".into()); }
+
+                let mut ps0_host = [std::ptr::null_mut::<c_void>(); 4];
+                let mut ps1_host = [std::ptr::null_mut::<c_void>(); 4];
+                let mut pf_host = [std::ptr::null_mut::<u32>(); 4];
+                let mut pdf_host = [std::ptr::null_mut::<u32>(); 4];
+                for k in 0..4 {
+                    ps0_host[k] = ring.s0[k] as *mut c_void;
+                    ps1_host[k] = ring.s1[k] as *mut c_void;
+                    pf_host[k] = ring.flags[k] as *mut u32;
+                    pdf_host[k] = (ring.flags[k] + 8) as *mut u32;
+                }
+                let d_ps0 = dev_alloc(4 * std::mem::size_of::<*mut c_void>())?;
+                let d_ps1 = dev_alloc(4 * std::mem::size_of::<*mut c_void>())?;
+                let d_pf = dev_alloc(4 * std::mem::size_of::<*mut u32>())?;
+                let d_pdf = dev_alloc(4 * std::mem::size_of::<*mut u32>())?;
+                unsafe {
+                    v100_sm70_memcpy_h2d(d_ps0, ps0_host.as_ptr() as *const c_void, 4 * std::mem::size_of::<*mut c_void>(), st);
+                    v100_sm70_memcpy_h2d(d_ps1, ps1_host.as_ptr() as *const c_void, 4 * std::mem::size_of::<*mut c_void>(), st);
+                    v100_sm70_memcpy_h2d(d_pf, pf_host.as_ptr() as *const c_void, 4 * std::mem::size_of::<*mut u32>(), st);
+                    v100_sm70_memcpy_h2d(d_pdf, pdf_host.as_ptr() as *const c_void, 4 * std::mem::size_of::<*mut u32>(), st);
+                }
+
+                #[derive(Clone, Copy)]
+                
+                struct SrvW8Gdn { in_qkv: W8Mat, in_z: W8Mat, in_a: *mut c_void, in_b: *mut c_void, conv1d: *mut c_void, a_log: *mut f32, dt_bias: *mut f32, norm_w: *mut c_void, out_proj: W8Mat }
+                struct SrvW8Gqa { q_proj: W8Mat, k_proj: W8Mat, v_proj: W8Mat, o_proj: W8Mat, q_norm: *mut c_void, k_norm: *mut c_void }
+                enum SrvW8Attn { Gdn(SrvW8Gdn), Gqa(SrvW8Gqa) }
+                struct SrvW8Moe { router: W8Mat, sh_gate: W8Mat, sh_up: W8Mat, sh_down: W8Mat, sh_gate_scalar: *mut c_void, gate_qw: *mut u32, gate_qz: *mut u32, gate_sc: *mut c_void, up_qw: *mut u32, up_qz: *mut u32, up_sc: *mut c_void, down_qw: *mut u32, down_qz: *mut u32, down_sc: *mut c_void, is_w4a8_g128: bool }
+                struct SrvW8Layer { ple: Option<PleGpu>, attn_hc: SrvW8Hc, attn: SrvW8Attn, mlp_hc: SrvW8Hc, moe: SrvW8Moe }
+                let load_hc_w8 = |map: &_, pref: &str, use_inj: bool, st: *mut c_void| -> Result<SrvW8Hc, String> {
+                    let hc_norm = upload_u16(&read_f16_u16_vec(map, &format!("{}.hc_norm.weight", pref))?, st)?;
+                    let down = upload_w8a16(&read_f16_u16_vec(map, &format!("{}.input_mix_weight_down.weight", pref))?, HC_LR, HC_H, st)?;
+                    let up = upload_w8a16(&read_f16_u16_vec(map, &format!("{}.input_mix_weight_up.weight", pref))?, HC_H, HC_LR, st)?;
+                    let inject = if use_inj { Some(upload_w8a16(&read_f16_u16_vec(map, &format!("{}.block_inject_weight.weight", pref))?, HC, HC_H, st)?) } else { None };
+                    Ok(SrvW8Hc { hc_norm, down, up, inject })
+                };
+                let mut layers: Vec<SrvW8Layer> = Vec::with_capacity(NUM_LAYERS);
+                let e_start = r * EXPERTS_PER_RANK;
+                for l in 0..NUM_LAYERS {
+                    let p = format!("model.language_model.layers.{}", l);
+                    let ple = if l == PLE_LAYER {
+                        Some(PleGpu {
+                            key_proj: upload_u16(&read_linear_f16(&map, &format!("{}.ple.key_proj", p))?, st)?,
+                            value_proj: upload_u16(&read_linear_f16(&map, &format!("{}.ple.value_proj", p))?, st)?,
+                            norm_key: upload_u16(&read_f16_u16_vec(&map, &format!("{}.ple.norm_key.weight", p))?, st)?,
+                            norm_query: upload_u16(&read_f16_u16_vec(&map, &format!("{}.ple.norm_query.weight", p))?, st)?,
+                            norm_conv: upload_u16(&read_f16_u16_vec(&map, &format!("{}.ple.norm_conv.weight", p))?, st)?,
+                            conv1d: upload_u16(&read_f16_u16_vec(&map, &format!("{}.ple.conv1d.weight", p))?, st)?,
+                        })
+                    } else { None };
+                    let attn_hc = load_hc_w8_srv(&map, &format!("{}.attn_hyper_connection", p), true, st)?;
+                    let mlp_hc = load_hc_w8_srv(&map, &format!("{}.mlp_hyper_connection", p), true, st)?;
+                    let attn = if l % 4 == 3 {
+                        let qp_full = read_linear_f16(&map, &format!("{}.self_attn.q_proj", p))?;
+                        let kp_full = read_linear_f16(&map, &format!("{}.self_attn.k_proj", p))?;
+                        let vp_full = read_linear_f16(&map, &format!("{}.self_attn.v_proj", p))?;
+                        let op_full = read_linear_f16(&map, &format!("{}.self_attn.o_proj", p))?;
+                        let kv_idx = r / 2;
+                        SrvW8Attn::Gqa(SrvW8Gqa {
+                            q_proj: upload_w8a16(&slice_rows_u16(&qp_full, H, r * (GQA_NQH_RANK * GQA_HD * 2), GQA_NQH_RANK * GQA_HD * 2), GQA_NQH_RANK * GQA_HD * 2, H, st)?,
+                            k_proj: upload_w8a16(&slice_rows_u16(&kp_full, H, kv_idx * GQA_HD, GQA_HD), GQA_HD, H, st)?,
+                            v_proj: upload_w8a16(&slice_rows_u16(&vp_full, H, kv_idx * GQA_HD, GQA_HD), GQA_HD, H, st)?,
+                            o_proj: upload_w8a16(&slice_cols_u16(&op_full, H, 16 * GQA_HD, r * (GQA_NQH_RANK * GQA_HD), GQA_NQH_RANK * GQA_HD), H, GQA_NQH_RANK * GQA_HD, st)?,
+                            q_norm: upload_u16(&read_f16_u16_vec(&map, &format!("{}.self_attn.q_norm.weight", p))?, st)?,
+                            k_norm: upload_u16(&read_f16_u16_vec(&map, &format!("{}.self_attn.k_norm.weight", p))?, st)?,
+                        })
+                    } else {
+                        let qkv_full = read_linear_f16(&map, &format!("{}.linear_attn.in_proj_qkv", p))?;
+                        let mut qkv_sh = Vec::with_capacity(GDN_CONV_CH_RANK * H);
+                        qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_full, H, r * 512, 512));
+                        qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_full, H, 2048 + r * 512, 512));
+                        qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_full, H, 4096 + r * 1024, 1024));
+                        let conv_full = read_f16_u16_vec(&map, &format!("{}.linear_attn.conv1d.weight", p))?;
+                        let mut conv_sh = Vec::with_capacity(GDN_CONV_CH_RANK * 4);
+                        conv_sh.extend_from_slice(&slice_rows_u16(&conv_full, 4, r * 512, 512));
+                        conv_sh.extend_from_slice(&slice_rows_u16(&conv_full, 4, 2048 + r * 512, 512));
+                        conv_sh.extend_from_slice(&slice_rows_u16(&conv_full, 4, 4096 + r * 1024, 1024));
+                        let z_full = read_linear_f16(&map, &format!("{}.linear_attn.in_proj_z", p))?;
+                        let a_full = read_linear_f16(&map, &format!("{}.linear_attn.in_proj_a", p))?;
+                        let b_full = read_linear_f16(&map, &format!("{}.linear_attn.in_proj_b", p))?;
+                        let al_full = read_f32_vec(&map, &format!("{}.linear_attn.A_log", p))?;
+                        let db_full = read_f32_vec(&map, &format!("{}.linear_attn.dt_bias", p))?;
+                        let op_full = read_linear_f16(&map, &format!("{}.linear_attn.out_proj", p))?;
+                        SrvW8Attn::Gdn(SrvW8Gdn {
+                            in_qkv: upload_w8a16(&qkv_sh, GDN_CONV_CH_RANK, H, st)?,
+                            in_z: upload_w8a16(&slice_rows_u16(&z_full, H, r * GDN_Z_RANK, GDN_Z_RANK), GDN_Z_RANK, H, st)?,
+                            in_a: upload_u16(&slice_rows_u16(&a_full, H, r * GDN_NVH_RANK, GDN_NVH_RANK), st)?,
+                            in_b: upload_u16(&slice_rows_u16(&b_full, H, r * GDN_NVH_RANK, GDN_NVH_RANK), st)?,
+                            conv1d: upload_u16(&conv_sh, st)?,
+                            a_log: upload_f32(&al_full[r * GDN_NVH_RANK..(r + 1) * GDN_NVH_RANK], st)?,
+                            dt_bias: upload_f32(&db_full[r * GDN_NVH_RANK..(r + 1) * GDN_NVH_RANK], st)?,
+                            norm_w: upload_u16(&read_f16_u16_vec(&map, &format!("{}.linear_attn.norm.weight", p))?, st)?,
+                            out_proj: upload_w8a16(&slice_cols_u16(&op_full, H, 32 * 128, r * GDN_Z_RANK, GDN_Z_RANK), H, GDN_Z_RANK, st)?,
+                        })
+                    };
+                    let sh_g_full = read_linear_f16(&map, &format!("{}.mlp.shared_expert.gate_proj", p))?;
+                    let sh_u_full = read_linear_f16(&map, &format!("{}.mlp.shared_expert.up_proj", p))?;
+                    let sh_d_full = read_linear_f16(&map, &format!("{}.mlp.shared_expert.down_proj", p))?;
+                    let use_w4a8_g128 = true;
+                    let ep = format!("{}.mlp.experts", p);
+                    let (gate_qw, gate_sc) = pack_ct_experts_w4a8(&map, &ep, e_start, "gate_proj", H, MOE_INTER, st)?;
+                    let (up_qw, up_sc) = pack_ct_experts_w4a8(&map, &ep, e_start, "up_proj", H, MOE_INTER, st)?;
+                    let (down_qw, down_sc) = pack_ct_experts_w4a8(&map, &ep, e_start, "down_proj", MOE_INTER, H, st)?;
+                    let gate_qz: *mut u32 = std::ptr::null_mut();
+                    let up_qz: *mut u32 = std::ptr::null_mut();
+                    let down_qz: *mut u32 = std::ptr::null_mut();
+                    let moe = SrvW8Moe {
+                        router: upload_w8a16(&read_linear_f16(&map, &format!("{}.mlp.gate", p))?, NUM_EXPERTS, H, st)?,
+                        sh_gate: upload_w8a16(&slice_rows_u16(&sh_g_full, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,
+                        sh_up: upload_w8a16(&slice_rows_u16(&sh_u_full, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,
+                        sh_down: upload_w8a16(&slice_cols_u16(&sh_d_full, H, SHARED_INTER, r * SHARED_INTER_RANK, SHARED_INTER_RANK), H, SHARED_INTER_RANK, st)?,
+                        sh_gate_scalar: upload_u16(&read_f16_u16_vec(&map, &format!("{}.mlp.shared_expert_gate.weight", p))?, st)?,
+                        gate_qw, gate_qz, gate_sc, up_qw, up_qz, up_sc, down_qw, down_qz, down_sc,
+                        is_w4a8_g128: use_w4a8_g128,
+                    };
+                    layers.push(SrvW8Layer { ple, attn_hc, attn, mlp_hc, moe });
+                }
+                let final_hc = load_hc_w8_srv(&map, "model.language_model.hyper_connection_mixer", false, st)?;
+                let vocab_rank = VOCAB / 4;
+                let lm_full = read_f16_u16_vec(&map, "lm_head.weight")?;
+                let mut lm_sh = slice_rows_u16(&lm_full, H, r * vocab_rank, vocab_rank);
+                maybe_merge_lm_head_lora_shard(&mut lm_sh, r * vocab_rank, vocab_rank, H)?;
+                let lm_head = upload_w8a16(&lm_sh, vocab_rank, H, st)?;
+                struct SrvMtpWeights {
+                    norm_emb: *mut c_void, norm_hid: *mut c_void, fc_emb: *mut c_void, fc_hid: *mut c_void,
+                    attn_hc: SrvW8Hc, mlp_hc: SrvW8Hc, final_hc: SrvW8Hc,
+                    gqa: GqaWeights, router: *mut c_void,
+                    sh_g: *mut c_void, sh_u: *mut c_void, sh_d: *mut c_void, sh_gs: *mut c_void,
+                    gate_qw: *mut u32, gate_sc: *mut c_void, up_qw: *mut u32, up_sc: *mut c_void, down_qw: *mut u32, down_sc: *mut c_void,
+                    d_e: *mut c_void, d_en: *mut c_void, d_ef: *mut c_void, d_hn: *mut c_void, d_hf: *mut c_void,
+                    d_k: *mut c_void, d_v: *mut c_void, max_kv: usize,
+                    d_verify_hyper: *mut c_void, d_ple_conv: *mut c_void,
+                    gdn_conv: Vec<*mut c_void>, gdn_rec: Vec<*mut f32>,
+                    saved_qkv: Vec<*mut c_void>, saved_dec: Vec<*mut f32>, saved_beta: Vec<*mut f32>,
+                }
+                let srv_mtp_k: usize = std::env::var("LUCY_SERVE_MTP_K").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3).min(7);
+                let srv_mtp: Option<SrvMtpWeights> = if srv_mtp_k > 0 {
+                    let mtp_vm_alloc = 1 + srv_mtp_k;
+                    let mq = read_linear_f16(&map, "mtp.layers.0.self_attn.q_proj")?;
+                    let mk = read_linear_f16(&map, "mtp.layers.0.self_attn.k_proj")?;
+                    let mv = read_linear_f16(&map, "mtp.layers.0.self_attn.v_proj")?;
+                    let mo = read_linear_f16(&map, "mtp.layers.0.self_attn.o_proj")?;
+                    let kv_idx_m = r / 2;
+                    let mtp_gqa = GqaWeights {
+                        q_proj: upload_u16(&slice_rows_u16(&mq, H, r * (GQA_NQH_RANK * GQA_HD * 2), GQA_NQH_RANK * GQA_HD * 2), st)?,
+                        k_proj: upload_u16(&slice_rows_u16(&mk, H, kv_idx_m * GQA_HD, GQA_HD), st)?,
+                        v_proj: upload_u16(&slice_rows_u16(&mv, H, kv_idx_m * GQA_HD, GQA_HD), st)?,
+                        o_proj: upload_u16(&slice_cols_u16(&mo, H, 16 * GQA_HD, r * (GQA_NQH_RANK * GQA_HD), GQA_NQH_RANK * GQA_HD), st)?,
+                        q_norm: upload_u16(&read_f16_u16_vec(&map, "mtp.layers.0.self_attn.q_norm.weight")?, st)?,
+                        k_norm: upload_u16(&read_f16_u16_vec(&map, "mtp.layers.0.self_attn.k_norm.weight")?, st)?,
+                    };
+                    let mshg = read_linear_f16(&map, "mtp.layers.0.mlp.shared_expert.gate_proj")?;
+                    let mshu = read_linear_f16(&map, "mtp.layers.0.mlp.shared_expert.up_proj")?;
+                    let mshd = read_linear_f16(&map, "mtp.layers.0.mlp.shared_expert.down_proj")?;
+                    let max_kv = max_seq.min(16384);
+                    let d_k = dev_alloc(max_kv * GQA_NKVH_RANK * GQA_HD * 2)?;
+                    let d_v = dev_alloc(max_kv * GQA_NKVH_RANK * GQA_HD * 2)?;
+                    unsafe {
+                        v100_sm70_memset_zero(d_k, max_kv * GQA_NKVH_RANK * GQA_HD * 2, st);
+                        v100_sm70_memset_zero(d_v, max_kv * GQA_NKVH_RANK * GQA_HD * 2, st);
+                    }
+                    let mut gdn_conv = Vec::with_capacity(30);
+                    let mut gdn_rec = Vec::with_capacity(30);
+                    let mut saved_qkv = Vec::with_capacity(30);
+                    let mut saved_dec = Vec::with_capacity(30);
+                    let mut saved_beta = Vec::with_capacity(30);
+                    for _ in 0..30 {
+                        gdn_conv.push(dev_alloc(3 * GDN_CONV_CH_RANK * 2)?);
+                        gdn_rec.push(dev_alloc(GDN_NVH_RANK * 128 * 128 * 4)? as *mut f32);
+                        saved_qkv.push(dev_alloc(mtp_vm_alloc * GDN_CONV_CH_RANK * 2)?);
+                        saved_dec.push(dev_alloc(mtp_vm_alloc * GDN_NVH_RANK * 4)? as *mut f32);
+                        saved_beta.push(dev_alloc(mtp_vm_alloc * GDN_NVH_RANK * 4)? as *mut f32);
+                    }
+                    let (mgqw, mgsc) = pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "gate_proj", H, MOE_INTER, st)?;
+                    let (muqw, musc) = pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "up_proj", H, MOE_INTER, st)?;
+                    let (mdqw, mdsc) = pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "down_proj", MOE_INTER, H, st)?;
+                    Some(SrvMtpWeights {
+                        norm_emb: upload_u16(&read_f16_u16_vec(&map, "mtp.pre_fc_norm_embedding.weight")?, st)?,
+                        norm_hid: upload_u16(&read_f16_u16_vec(&map, "mtp.pre_fc_norm_hidden.weight")?, st)?,
+                        fc_emb: upload_u16(&read_linear_f16(&map, "mtp.fc_embedding")?, st)?,
+                        fc_hid: upload_u16(&read_linear_f16(&map, "mtp.fc_hidden")?, st)?,
+                        attn_hc: load_hc_w8_srv(&map, "mtp.layers.0.attn_hyper_connection", true, st)?,
+                        mlp_hc: load_hc_w8_srv(&map, "mtp.layers.0.mlp_hyper_connection", true, st)?,
+                        final_hc: load_hc_w8_srv(&map, "mtp.hyper_connection_mixer", false, st)?,
+                        gqa: mtp_gqa,
+                        router: upload_u16(&read_linear_f16(&map, "mtp.layers.0.mlp.gate")?, st)?,
+                        sh_g: upload_u16(&slice_rows_u16(&mshg, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), st)?,
+                        sh_u: upload_u16(&slice_rows_u16(&mshu, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), st)?,
+                        sh_d: upload_u16(&slice_cols_u16(&mshd, H, SHARED_INTER, r * SHARED_INTER_RANK, SHARED_INTER_RANK), st)?,
+                        sh_gs: upload_u16(&read_f16_u16_vec(&map, "mtp.layers.0.mlp.shared_expert_gate.weight")?, st)?,
+                        gate_qw: mgqw, gate_sc: mgsc, up_qw: muqw, up_sc: musc, down_qw: mdqw, down_sc: mdsc,
+                        d_e: dev_alloc(H * 2)?, d_en: dev_alloc(H * 2)?, d_ef: dev_alloc(H * 2)?,
+                        d_hn: dev_alloc(HC_H * 2)?, d_hf: dev_alloc(HC_H * 2)?,
+                        d_k, d_v, max_kv,
+                        d_verify_hyper: dev_alloc(mtp_vm_alloc * HC_H * 2)?,
+                        d_ple_conv: dev_alloc(9 * HC_H * 2)?,
+                        gdn_conv, gdn_rec, saved_qkv, saved_dec, saved_beta,
+                    })
+                } else {
+                    None
+                };
+                let d_last_hyper_slots = dev_alloc(max_slots * HC_H * 2)?;
+                let mut mtp_kv_owner: Option<usize> = None;
+                let mut mtp_kv_pos: usize = 0;
+                let mut mtp_verify_graphs: std::collections::HashMap<(usize, i32), Option<*mut c_void>> = std::collections::HashMap::new();
+                let mut mtp_verify_warmed: std::collections::HashSet<(usize, i32)> = std::collections::HashSet::new();
+                let mut mtp_draft_graphs: std::collections::HashMap<(bool, i32), Option<*mut c_void>> = std::collections::HashMap::new();
+                let mut mtp_draft_warmed: std::collections::HashSet<(bool, i32)> = std::collections::HashSet::new();
+                let d_mtp_in_h = dev_alloc(HC_H * 2)?;
+                let d_mtp_pos = dev_alloc(4)? as *mut i32;
+                unsafe { v100_sm70_stream_sync(st); }
+
+                let d_x_in = dev_alloc(chunk_cap * H * 2)?;
+                let d_hyper = dev_alloc(chunk_cap * HC_H * 2)?;
+                let d_hnorm = dev_alloc(chunk_cap * HC_H * 2)?;
+                let d_hc_lr = dev_alloc(chunk_cap * HC_LR * 2)?;
+                let d_hc_ml = dev_alloc(chunk_cap * HC_H * 2)?;
+                let d_hc_inj = dev_alloc(chunk_cap * HC * 2)?;
+                let d_mixed = dev_alloc(chunk_cap * H * 2)?;
+                let d_ar_out = dev_alloc(chunk_cap * H * 2)?;
+                let d_ple_emb = dev_alloc(chunk_cap * H * 2)?;
+                let d_ple_k = dev_alloc(chunk_cap * HC_H * 2)?;
+                let d_ple_kn = dev_alloc(chunk_cap * HC_H * 2)?;
+                let d_ple_qn = dev_alloc(chunk_cap * HC_H * 2)?;
+                let d_ple_v = dev_alloc(chunk_cap * H * 2)?;
+                let d_ple_gv = dev_alloc(chunk_cap * HC_H * 2)?;
+                let d_ple_gn = dev_alloc(chunk_cap * HC_H * 2)?;
+                let d_ple_conv_st = dev_alloc(max_slots * 9 * HC_H * 2)?;
+                let d_qkv = dev_alloc(chunk_cap * GDN_CONV_CH_RANK * 2)?;
+                let d_qkv_out = dev_alloc(chunk_cap * GDN_CONV_CH_RANK * 2)?;
+                let d_z = dev_alloc(chunk_cap * GDN_Z_RANK * 2)?;
+                let d_gdn_out = dev_alloc(chunk_cap * GDN_Z_RANK * 2)?;
+                let d_dec = dev_alloc(chunk_cap * GDN_NVH_RANK * 4)? as *mut f32;
+                let d_beta = dev_alloc(chunk_cap * GDN_NVH_RANK * 4)? as *mut f32;
+                let d_gqa_qproj = dev_alloc(chunk_cap * GQA_NQH_RANK * GQA_HD * 2 * 2)?;
+                let d_gqa_kproj = dev_alloc(chunk_cap * GQA_NKVH_RANK * GQA_HD * 2)?;
+                let d_gqa_vproj = dev_alloc(chunk_cap * GQA_NKVH_RANK * GQA_HD * 2)?;
+                let d_gqa_q = dev_alloc(chunk_cap * GQA_NQH_RANK * GQA_HD * 2)?;
+                let d_gqa_gate = dev_alloc(chunk_cap * GQA_NQH_RANK * GQA_HD * 2)?;
+                let d_gqa_out = dev_alloc(chunk_cap * GQA_NQH_RANK * GQA_HD * 2)?;
+                let d_router = dev_alloc(chunk_cap * NUM_EXPERTS * 2)?;
+                let d_topk_ids = dev_alloc(chunk_cap * TOP_K * 4)? as *mut i32;
+                let d_topk_w = dev_alloc(chunk_cap * TOP_K * 4)? as *mut f32;
+                let d_moe_mid = dev_alloc(max_slots.max(512) * TOP_K * MOE_INTER * 2)?;
+                let d_sh_g = dev_alloc(chunk_cap * SHARED_INTER_RANK * 2)?;
+                let d_sh_u = dev_alloc(chunk_cap * SHARED_INTER_RANK * 2)?;
+                let d_sh_o = dev_alloc(chunk_cap * H * 2)?;
+                let d_sh_gs = dev_alloc(chunk_cap * 2)?;
+                let d_w_deq = dev_alloc(H * MOE_INTER * 2)?;
+                let d_x_gath = dev_alloc(chunk_cap * H * 2)?;
+                let d_e_g = dev_alloc(chunk_cap * MOE_INTER * 2)?;
+                let d_e_u = dev_alloc(chunk_cap * MOE_INTER * 2)?;
+                let d_e_o = dev_alloc(chunk_cap * H * 2)?;
+                let d_y_f32 = dev_alloc(chunk_cap * H * 4)? as *mut f32;
+                let d_gath_idx = dev_alloc(chunk_cap * TOP_K * 4)? as *mut i32;
+                let d_gath_w = dev_alloc(chunk_cap * TOP_K * 4)? as *mut f32;
+                let d_logits = dev_alloc(max_slots * vocab_rank * 2)?;
+                let d_arg_id = dev_alloc(max_slots * 4)? as *mut i32;
+                let d_arg_val = dev_alloc(max_slots * 4)? as *mut f32;
+                let d_topk_id = dev_alloc(max_slots * 16 * 4)? as *mut i32;
+                let d_topk_val = dev_alloc(max_slots * 16 * 4)? as *mut f32;
+                let d_ar_seq = dev_alloc(4)? as *mut u32;
+                const GQA_SPLITK_MAX_M: usize = 8;
+                const GQA_SPLITK_SPLITS: usize = 8;
+                let d_gqa_part_o = dev_alloc(GQA_SPLITK_MAX_M * GQA_NQH_RANK * GQA_SPLITK_SPLITS * GQA_HD * 4)?;
+                let d_gqa_part_m = dev_alloc(GQA_SPLITK_MAX_M * GQA_NQH_RANK * GQA_SPLITK_SPLITS * 4)?;
+                let d_gqa_part_l = dev_alloc(GQA_SPLITK_MAX_M * GQA_NQH_RANK * GQA_SPLITK_SPLITS * 4)?;
+                let use_legacy_moe = std::env::var("LUCY_MOE_LEGACY").map(|v| v == "1").unwrap_or(false);
+                let force_dp4a_m1 = std::env::var("LUCY_MOE_DP4A_M1").map(|v| v == "1").unwrap_or(false);
+                let use_gqa_splitk = std::env::var("LUCY_GQA_SPLITK").map(|v| v != "0").unwrap_or(true);
+                let use_serve_graph = std::env::var("LUCY_SERVE_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
+                let mtp_k: usize = std::env::var("LUCY_SERVE_MTP_K").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3).min(7);
+                let mtp_relax: f32 = std::env::var("LUCY_SERVE_MTP_RELAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0f32).max(0.0f32);
+                let mtp_use_relax = mtp_relax > 0.0;
+                let mtp_relax_cfg = if mtp_use_relax {
+                    RelaxConfig { max_logit_margin: mtp_relax, min_prob_ratio: (-mtp_relax).exp(), top_k: 8, strict_greedy: false }
+                } else {
+                    RelaxConfig::strict()
+                };
+                let mtp_k_max: usize = mtp_k;
+                let use_adaptive_k: bool = std::env::var("LUCY_SERVE_ADAPTIVE_K").map(|v| v != "0").unwrap_or(true);
+                let mut adaptive_k = crate::speculative::AdaptiveSpecController::new(2, mtp_k_max.max(2), mtp_k_max.max(2));
+                let mtp_vm: usize = 1 + mtp_k;
+                let mtp_vmi: i32 = mtp_vm as i32;
+                let mut decode_graph_warmed: std::collections::HashSet<(usize, i32, bool)> = std::collections::HashSet::new();
+                let mut decode_graphs: HashMap<(usize, i32, bool), Option<*mut c_void>> = HashMap::new();
+                let d_slot_ids = dev_alloc(max_slots * 4)? as *mut i32;
+                let d_pos_arr = dev_alloc(max_slots * 4)? as *mut i32;
+
+                let mut gdn_conv_st = Vec::with_capacity(30);
+                let mut gdn_rec_st = Vec::with_capacity(30);
+                let mut gqa_k_cache = Vec::with_capacity(10);
+                let mut gqa_v_cache = Vec::with_capacity(10);
+                let mut gqa_k_scale = Vec::with_capacity(10);
+                let mut gqa_v_scale = Vec::with_capacity(10);
+                let d_page_table = dev_alloc(max_slots * max_pages_per_slot * 4)? as *mut i32;
+                let mut local_page_table = vec![-1i32; max_slots * max_pages_per_slot];
+                for l in 0..NUM_LAYERS {
+                    if l % 4 == 3 {
+                        let kc = dev_alloc(num_kv_pages * KV_PAGE_SIZE * GQA_NKVH_RANK * GQA_HD)?;
+                        let vc = dev_alloc(num_kv_pages * KV_PAGE_SIZE * GQA_NKVH_RANK * GQA_HD)?;
+                        let ks = dev_alloc(num_kv_pages * KV_PAGE_SIZE * GQA_NKVH_RANK * 2)?;
+                        let vs = dev_alloc(num_kv_pages * KV_PAGE_SIZE * GQA_NKVH_RANK * 2)?;
+                        gqa_k_cache.push(kc);
+                        gqa_v_cache.push(vc);
+                        gqa_k_scale.push(ks);
+                        gqa_v_scale.push(vs);
+                    } else {
+                        let cs = dev_alloc(max_slots * 3 * GDN_CONV_CH_RANK * 2)?;
+                        let rs = dev_alloc(max_slots * GDN_NVH_RANK * 128 * 128 * 4)?;
+                        gdn_conv_st.push(cs);
+                        gdn_rec_st.push(rs as *mut f32);
+                    }
+                }
+                unsafe { v100_sm70_stream_sync(st); }
+                bar.wait();
+
+                if r == 0 {
+                    println!(
+                        "[Lucy v1.5 Serve GPU {:?}] 48층 로드 완료 ({:.2}s) | max_slots={} max_seq={} | kv=paged_q8 ({:.1}GiB, {} pages, {} tok) | ram_prefix_gb={} min_prefix_tok={} stride={} | http://{} (model={})",
+                        devs, t_load.elapsed().as_secs_f64(), max_slots, max_seq,
+                        kv_pool_gb, num_kv_pages, num_kv_pages * KV_PAGE_SIZE,
+                        prefix_cfg.capacity_gb(), prefix_cfg.min_prefix_tokens, prefix_cfg.stride_tokens,
+                        bind_s, model_s
+                    );
+                    let q_http = Arc::clone(&req_queue);
+                    let tok_http = Arc::clone(&tok);
+                    let act_http = Arc::clone(&active_count);
+                    let qcnt_http = Arc::clone(&queued_count);
+                    let tot_http = Arc::clone(&total_reqs);
+                    let pm_http = Arc::clone(&prefix_metrics);
+                    let km_http = Arc::clone(&kv_metrics);
+                    let mname_http = model_s.clone();
+                    std::thread::spawn(move || {
+                        let listener = TcpListener::bind(&bind_s).expect("TcpListener bind failed");
+                        for conn in listener.incoming() {
+                            if let Ok(stream) = conn {
+                                let q_c = Arc::clone(&q_http);
+                                let tok_c = Arc::clone(&tok_http);
+                                let act_c = Arc::clone(&act_http);
+                                let qcnt_c = Arc::clone(&qcnt_http);
+                                let tot_c = Arc::clone(&tot_http);
+                                let pm_c = Arc::clone(&pm_http);
+                                let km_c = Arc::clone(&km_http);
+                                let mname_c = mname_http.clone();
+                                std::thread::spawn(move || {
+                                    let _ = handle_openai_conn(stream, q_c, tok_c, act_c, qcnt_c, tot_c, pm_c, km_c, &mname_c, max_slots, max_seq);
+                                });
+                            }
+                        }
+                    });
+                }
+
+                let cur_ar_src = |step: u32| -> *mut c_void {
+                    if (step & 1) == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void }
+                };
+                let do_allreduce = |m: i32, step: u32| unsafe {
+                    v100_sm70_nvlink_allreduce_p2p128_f16(
+                        cur_ar_src(step), d_ar_out,
+                        d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                        pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32,
+                        step, m * H as i32, r as i32, 4, st,
+                    );
+                };
+                let (d_gdn_conv_ptrs, d_mtp_conv_ptrs, d_gdn_rec_ptrs, d_mtp_rec_ptrs) = if let Some(ref mtp) = srv_mtp {
+                    let ng = 30usize;
+                    let dc = dev_alloc(ng * 8)? as *mut *mut c_void;
+                    let mc = dev_alloc(ng * 8)? as *mut *mut c_void;
+                    let dr = dev_alloc(ng * 8)? as *mut *mut c_void;
+                    let mr = dev_alloc(ng * 8)? as *mut *mut c_void;
+                    let h_dc: Vec<*mut c_void> = gdn_conv_st.iter().copied().collect();
+                    let h_mc: Vec<*mut c_void> = mtp.gdn_conv.iter().copied().collect();
+                    let h_dr: Vec<*mut c_void> = gdn_rec_st.iter().map(|&x| x as *mut c_void).collect();
+                    let h_mr: Vec<*mut c_void> = mtp.gdn_rec.iter().map(|&x| x as *mut c_void).collect();
+                    unsafe {
+                        v100_sm70_memcpy_h2d(dc as *mut c_void, h_dc.as_ptr() as *const c_void, ng * 8, st);
+                        v100_sm70_memcpy_h2d(mc as *mut c_void, h_mc.as_ptr() as *const c_void, ng * 8, st);
+                        v100_sm70_memcpy_h2d(dr as *mut c_void, h_dr.as_ptr() as *const c_void, ng * 8, st);
+                        v100_sm70_memcpy_h2d(mr as *mut c_void, h_mr.as_ptr() as *const c_void, ng * 8, st);
+                    }
+                    (dc, mc, dr, mr)
+                } else {
+                    (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+                };
+                let run_hc_mix = |hc: &SrvW8Hc, m: i32, need_inj: bool| unsafe {
+                    v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, hc.hc_norm, d_hnorm, m, HC as i32, H as i32, RMS_EPS, st);
+                    let (ii, isc) = if need_inj { if let Some(inj) = hc.inject { (inj.i8p as *const c_void, inj.sc as *const c_void) } else { (std::ptr::null(), std::ptr::null()) } } else { (std::ptr::null(), std::ptr::null()) };
+                    v100_sm70_w8a16_hc_down_silu_inj_f16(d_hnorm, hc.down.i8p, hc.down.sc, d_hc_lr, ii, isc, d_hc_inj, m, HC_LR as i32, HC as i32, HC_H as i32, st);
+                    if m <= 8 {
+                        v100_sm70_w8a16_hc_up_mix_2048_multim_f16(d_hnorm, d_hc_lr, hc.up.i8p, hc.up.sc, d_mixed, m, st);
+                    } else {
+                        v100_sm70_w8a16_linear_f16(d_hc_lr, hc.up.i8p, hc.up.sc, d_hc_ml, m, HC_H as i32, HC_LR as i32, st);
+                        v100_sm70_qwen4_hc_mix_f16(d_hnorm, d_hc_ml, d_mixed, m, HC as i32, H as i32, st);
+                    }
+                };
+                let run_moe = |moe: &SrvW8Moe, m: usize, out_buf: *mut c_void| unsafe {
+                    let mi = m as i32;
+                    v100_sm70_w8a16_linear_f16(d_mixed, moe.router.i8p, moe.router.sc, d_router, mi, NUM_EXPERTS as i32, H as i32, st);
+                    v100_sm70_qwen4_router_topk_f16(d_router, d_topk_ids, d_topk_w, mi, NUM_EXPERTS as i32, TOP_K as i32, st);
+                    if moe.is_w4a8_g128 {
+                        let mut off = 0usize;
+                        while off < m {
+                            let sub = (m - off).min(512);
+                            v100_sm70_w4a8_g128_moe_ep4_f16(
+                                (d_mixed as *const u8).add(off * H * 2) as *const c_void,
+                                moe.gate_qw, moe.gate_sc,
+                                moe.up_qw, moe.up_sc,
+                                moe.down_qw, moe.down_sc,
+                                d_topk_ids.add(off * TOP_K),
+                                d_topk_w.add(off * TOP_K),
+                                (out_buf as *mut u8).add(off * H * 2) as *mut c_void,
+                                sub as i32, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                            );
+                            off += sub;
+                        }
+                    } else if moe.gate_qz.is_null() {
+                        let mut off = 0usize;
+                        while off < m {
+                            let sub = (m - off).min(512);
+                            v100_sm70_w4a8_g128_moe_ep4_f16(
+                                (d_mixed as *const u8).add(off * H * 2) as *const c_void,
+                                moe.gate_qw, moe.gate_sc, moe.up_qw, moe.up_sc, moe.down_qw, moe.down_sc,
+                                d_topk_ids.add(off * TOP_K), d_topk_w.add(off * TOP_K),
+                                (out_buf as *mut u8).add(off * H * 2) as *mut c_void,
+                                sub as i32, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                            );
+                            off += sub;
+                        }
+                    } else if !use_legacy_moe && ((m >= 2 && m <= 512) || force_dp4a_m1) {
+                        v100_sm70_qwen4_moe_ep4_grouped_dp4a_f16(
+                            d_mixed,
+                            moe.gate_qw, moe.gate_qz, moe.gate_sc,
+                            moe.up_qw, moe.up_qz, moe.up_sc,
+                            moe.down_qw, moe.down_qz, moe.down_sc,
+                            d_topk_ids, d_topk_w, out_buf,
+                            mi, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                        );
+                    } else if m <= 512 {
+                        v100_sm70_qwen4_moe_ep4_decode_f16(
+                            d_mixed,
+                            moe.gate_qw, moe.gate_qz, moe.gate_sc,
+                            moe.up_qw, moe.up_qz, moe.up_sc,
+                            moe.down_qw, moe.down_qz, moe.down_sc,
+                            d_topk_ids, d_topk_w, d_moe_mid, out_buf,
+                            mi, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                        );
+                    } else {
+                        let mut h_ids = vec![0i32; m * TOP_K];
+                        let mut h_w = vec![0f32; m * TOP_K];
+                        v100_sm70_memcpy_d2h(h_ids.as_mut_ptr() as *mut c_void, d_topk_ids as *const c_void, m * TOP_K * 4, st);
+                        v100_sm70_memcpy_d2h(h_w.as_mut_ptr() as *mut c_void, d_topk_w as *const c_void, m * TOP_K * 4, st);
+                        v100_sm70_stream_sync(st);
+                        let mut buckets: Vec<(Vec<i32>, Vec<f32>)> = (0..EXPERTS_PER_RANK).map(|_| (Vec::new(), Vec::new())).collect();
+                        for tok_i in 0..m {
+                            for tk in 0..TOP_K {
+                                let eid = h_ids[tok_i * TOP_K + tk] as usize;
+                                if eid >= e_start && eid < e_start + EXPERTS_PER_RANK {
+                                    let le = eid - e_start;
+                                    buckets[le].0.push(tok_i as i32);
+                                    buckets[le].1.push(h_w[tok_i * TOP_K + tk]);
+                                }
+                            }
+                        }
+                        let mut flat_idx = Vec::with_capacity(m * TOP_K / 3);
+                        let mut flat_w = Vec::with_capacity(m * TOP_K / 3);
+                        let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(EXPERTS_PER_RANK);
+                        for (le, (tids, tws)) in buckets.iter().enumerate() {
+                            if !tids.is_empty() {
+                                let off = flat_idx.len();
+                                flat_idx.extend_from_slice(tids);
+                                flat_w.extend_from_slice(tws);
+                                ranges.push((le, off, tids.len()));
+                            }
+                        }
+                        v100_sm70_memset_zero(d_y_f32 as *mut c_void, m * H * 4, st);
+                        if !flat_idx.is_empty() {
+                            v100_sm70_memcpy_h2d(d_gath_idx as *mut c_void, flat_idx.as_ptr() as *const c_void, flat_idx.len() * 4, st);
+                            v100_sm70_memcpy_h2d(d_gath_w as *mut c_void, flat_w.as_ptr() as *const c_void, flat_w.len() * 4, st);
+                        }
+                        let qw_gu_st = H * (MOE_INTER / 8);
+                        let qz_gu_st = (H / 32) * (MOE_INTER / 8);
+                        let sc_gu_st = (H / 32) * MOE_INTER;
+                        let qw_dn_st = MOE_INTER * (H / 8);
+                        let qz_dn_st = (MOE_INTER / 32) * (H / 8);
+                        let sc_dn_st = (MOE_INTER / 32) * H;
+                        for &(le, off, cnt) in &ranges {
+                            let me = cnt as i32;
+                            let p_idx = d_gath_idx.add(off);
+                            let p_w = d_gath_w.add(off);
+                            v100_sm70_gather_rows_vec_f16(d_mixed, p_idx, d_x_gath, me, H as i32, st);
+                            v100_sm70_awq_g32_dequant_fast_nk_f16(moe.gate_qw.add(le * qw_gu_st), moe.gate_qz.add(le * qz_gu_st), (moe.gate_sc as *const u16).add(le * sc_gu_st) as *const c_void, d_w_deq, H as i32, MOE_INTER as i32, st);
+                            v100_sm70_f16_linear_f16(d_x_gath, d_w_deq, d_e_g, me, MOE_INTER as i32, H as i32, st);
+                            v100_sm70_awq_g32_dequant_fast_nk_f16(moe.up_qw.add(le * qw_gu_st), moe.up_qz.add(le * qz_gu_st), (moe.up_sc as *const u16).add(le * sc_gu_st) as *const c_void, d_w_deq, H as i32, MOE_INTER as i32, st);
+                            v100_sm70_f16_linear_f16(d_x_gath, d_w_deq, d_e_u, me, MOE_INTER as i32, H as i32, st);
+                            v100_sm70_swiglu_f16(d_e_g, d_e_u, d_e_g, me * MOE_INTER as i32, st);
+                            v100_sm70_awq_g32_dequant_fast_nk_f16(moe.down_qw.add(le * qw_dn_st), moe.down_qz.add(le * qz_dn_st), (moe.down_sc as *const u16).add(le * sc_dn_st) as *const c_void, d_w_deq, MOE_INTER as i32, H as i32, st);
+                            v100_sm70_f16_linear_f16(d_e_g, d_w_deq, d_e_o, me, H as i32, MOE_INTER as i32, st);
+                            v100_sm70_scatter_add_weighted_f32(d_e_o, p_idx, p_w, d_y_f32, me, H as i32, st);
+                        }
+                        v100_sm70_f32_to_f16(d_y_f32, out_buf, mi * H as i32, st);
+                    }
+                    if m <= 8 {
+                        v100_sm70_w8a16_shared_gate_up_swiglu_multim_f16(d_mixed, moe.sh_gate.i8p, moe.sh_gate.sc, moe.sh_up.i8p, moe.sh_up.sc, d_sh_g, mi, SHARED_INTER_RANK as i32, H as i32, st);
+                    } else {
+                        v100_sm70_w8a16_linear_f16(d_mixed, moe.sh_gate.i8p, moe.sh_gate.sc, d_sh_g, mi, SHARED_INTER_RANK as i32, H as i32, st);
+                        v100_sm70_w8a16_linear_f16(d_mixed, moe.sh_up.i8p, moe.sh_up.sc, d_sh_u, mi, SHARED_INTER_RANK as i32, H as i32, st);
+                        v100_sm70_swiglu_f16(d_sh_g, d_sh_u, d_sh_g, mi * SHARED_INTER_RANK as i32, st);
+                    }
+                    v100_sm70_f16_linear_f16(d_mixed, moe.sh_gate_scalar, d_sh_gs, mi, 1, H as i32, st);
+                    if mi <= 8 {
+                        v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, moe.sh_down.i8p, moe.sh_down.sc, d_sh_gs, out_buf, mi, H as i32, SHARED_INTER_RANK as i32, st);
+                    } else {
+                        v100_sm70_w8a16_linear_f16(d_sh_g, moe.sh_down.i8p, moe.sh_down.sc, d_sh_o, mi, H as i32, SHARED_INTER_RANK as i32, st);
+                        v100_sm70_qwen4_shared_gate_add_f16(out_buf, d_sh_o, d_sh_gs, mi, H as i32, st);
+                    }
+                };
+
+                struct ActiveSlot {
+                    tx: mpsc::Sender<TokEvent>,
+                    ple_prev2: [i64; 2],
+                    pos: usize,
+                    cur_tok: i64,
+                    prompt_tokens: usize,
+                    generated: Vec<i32>,
+                    max_new: usize,
+                    stop_strs: Vec<String>,
+                    emitted_bytes: usize,
+                    sampling: SamplingParams,
+                    rng_state: u64,
+                    has_last_hyper: bool,
+                }
+                let init_rng_state = |seed: u64, salt: u64| -> u64 {
+                    let x = if seed != 0 { seed } else { 0x9E37_79B9_7F4A_7C15u64 ^ salt.wrapping_mul(0xBF58_476D_1CE4_E5B9) };
+                    if x == 0 { 1 } else { x }
+                };
+                struct PendingPrefill {
+                    slot: usize,
+                    req: ServeReq,
+                    ple_prev2: [i64; 2],
+                    offset: usize,
+                    restore_cache_id: Option<u64>,
+                    full_hit_first_tok: Option<i32>,
+                    save_points: Vec<usize>,
+                    save_cursor: usize,
+                    last_save_id: Option<u64>,
+                }
+                let restore_slot_from_snapshot = |slot: usize, snap: &RankSnapshot, pt: &[i32]| unsafe {
+                    let ple_slot = (d_ple_conv_st as *mut u8).add(slot * PLE_CONV_BYTES_PER_RANK) as *mut c_void;
+                    v100_sm70_memcpy_h2d(ple_slot, snap.ple_conv_st.as_ptr() as *const c_void, PLE_CONV_BYTES_PER_RANK, st);
+                    for gi in 0..GDN_NUM_LAYERS {
+                        let cs_slot = (gdn_conv_st[gi] as *mut u8).add(slot * GDN_CONV_BYTES_PER_LAYER) as *mut c_void;
+                        let rs_slot = (gdn_rec_st[gi] as *mut u8).add(slot * GDN_REC_BYTES_PER_LAYER) as *mut c_void;
+                        v100_sm70_memcpy_h2d(
+                            cs_slot,
+                            snap.gdn_conv_st[gi * GDN_CONV_BYTES_PER_LAYER..].as_ptr() as *const c_void,
+                            GDN_CONV_BYTES_PER_LAYER,
+                            st,
+                        );
+                        v100_sm70_memcpy_h2d(
+                            rs_slot,
+                            snap.gdn_rec_st[gi * GDN_REC_BYTES_PER_LAYER..].as_ptr() as *const c_void,
+                            GDN_REC_BYTES_PER_LAYER,
+                            st,
+                        );
+                    }
+                    let plen = snap.prefix_len;
+                    if plen > 0 {
+                        let n_pages = (plen + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+                        let kv_layer = plen * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
+                        let sc_layer = plen * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
+                        let pt_base = slot * max_pages_per_slot;
+                        for qi in 0..GQA_NUM_LAYERS {
+                            for pi in 0..n_pages {
+                                let phys = pt[pt_base + pi] as usize;
+                                let tok_start = pi * KV_PAGE_SIZE;
+                                let tok_cnt = (plen - tok_start).min(KV_PAGE_SIZE);
+                                let kv_bytes = tok_cnt * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
+                                let sc_bytes = tok_cnt * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
+                                let gpu_kv_off = phys * KV_PAGE_SIZE * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
+                                let gpu_sc_off = phys * KV_PAGE_SIZE * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
+                                let host_kv_off = qi * kv_layer + tok_start * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
+                                let host_sc_off = qi * sc_layer + tok_start * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
+                                v100_sm70_memcpy_h2d(
+                                    (gqa_k_cache[qi] as *mut u8).add(gpu_kv_off) as *mut c_void,
+                                    snap.gqa_k_cache[host_kv_off..].as_ptr() as *const c_void,
+                                    kv_bytes,
+                                    st,
+                                );
+                                v100_sm70_memcpy_h2d(
+                                    (gqa_v_cache[qi] as *mut u8).add(gpu_kv_off) as *mut c_void,
+                                    snap.gqa_v_cache[host_kv_off..].as_ptr() as *const c_void,
+                                    kv_bytes,
+                                    st,
+                                );
+                                v100_sm70_memcpy_h2d(
+                                    (gqa_k_scale[qi] as *mut u8).add(gpu_sc_off) as *mut c_void,
+                                    snap.gqa_k_scale[host_sc_off..].as_ptr() as *const c_void,
+                                    sc_bytes,
+                                    st,
+                                );
+                                v100_sm70_memcpy_h2d(
+                                    (gqa_v_scale[qi] as *mut u8).add(gpu_sc_off) as *mut c_void,
+                                    snap.gqa_v_scale[host_sc_off..].as_ptr() as *const c_void,
+                                    sc_bytes,
+                                    st,
+                                );
+                            }
+                        }
+                    }
+                };
+                let capture_slot_to_snapshot = |slot: usize, prefix_len: usize, pt: &[i32]| -> RankSnapshot {
+                    let mut snap = RankSnapshot::allocate(prefix_len);
+                    unsafe {
+                        let ple_slot = (d_ple_conv_st as *const u8).add(slot * PLE_CONV_BYTES_PER_RANK) as *const c_void;
+                        v100_sm70_memcpy_d2h(snap.ple_conv_st.as_mut_ptr() as *mut c_void, ple_slot, PLE_CONV_BYTES_PER_RANK, st);
+                        for gi in 0..GDN_NUM_LAYERS {
+                            let cs_slot = (gdn_conv_st[gi] as *const u8).add(slot * GDN_CONV_BYTES_PER_LAYER) as *const c_void;
+                            let rs_slot = (gdn_rec_st[gi] as *const u8).add(slot * GDN_REC_BYTES_PER_LAYER) as *const c_void;
+                            v100_sm70_memcpy_d2h(
+                                snap.gdn_conv_st[gi * GDN_CONV_BYTES_PER_LAYER..].as_mut_ptr() as *mut c_void,
+                                cs_slot,
+                                GDN_CONV_BYTES_PER_LAYER,
+                                st,
+                            );
+                            v100_sm70_memcpy_d2h(
+                                snap.gdn_rec_st[gi * GDN_REC_BYTES_PER_LAYER..].as_mut_ptr() as *mut c_void,
+                                rs_slot,
+                                GDN_REC_BYTES_PER_LAYER,
+                                st,
+                            );
+                        }
+                        if prefix_len > 0 {
+                            let n_pages = (prefix_len + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+                            let kv_layer = prefix_len * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
+                            let sc_layer = prefix_len * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
+                            let pt_base = slot * max_pages_per_slot;
+                            for qi in 0..GQA_NUM_LAYERS {
+                                for pi in 0..n_pages {
+                                    let phys = pt[pt_base + pi] as usize;
+                                    let tok_start = pi * KV_PAGE_SIZE;
+                                    let tok_cnt = (prefix_len - tok_start).min(KV_PAGE_SIZE);
+                                    let kv_bytes = tok_cnt * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
+                                    let sc_bytes = tok_cnt * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
+                                    let gpu_kv_off = phys * KV_PAGE_SIZE * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
+                                    let gpu_sc_off = phys * KV_PAGE_SIZE * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
+                                    let host_kv_off = qi * kv_layer + tok_start * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
+                                    let host_sc_off = qi * sc_layer + tok_start * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
+                                    v100_sm70_memcpy_d2h(
+                                        snap.gqa_k_cache[host_kv_off..].as_mut_ptr() as *mut c_void,
+                                        (gqa_k_cache[qi] as *const u8).add(gpu_kv_off) as *const c_void,
+                                        kv_bytes,
+                                        st,
+                                    );
+                                    v100_sm70_memcpy_d2h(
+                                        snap.gqa_v_cache[host_kv_off..].as_mut_ptr() as *mut c_void,
+                                        (gqa_v_cache[qi] as *const u8).add(gpu_kv_off) as *const c_void,
+                                        kv_bytes,
+                                        st,
+                                    );
+                                    v100_sm70_memcpy_d2h(
+                                        snap.gqa_k_scale[host_sc_off..].as_mut_ptr() as *mut c_void,
+                                        (gqa_k_scale[qi] as *const u8).add(gpu_sc_off) as *const c_void,
+                                        sc_bytes,
+                                        st,
+                                    );
+                                    v100_sm70_memcpy_d2h(
+                                        snap.gqa_v_scale[host_sc_off..].as_mut_ptr() as *mut c_void,
+                                        (gqa_v_scale[qi] as *const u8).add(gpu_sc_off) as *const c_void,
+                                        sc_bytes,
+                                        st,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    snap
+                };
+                let mut active_slots: Vec<Option<ActiveSlot>> = (0..max_slots).map(|_| None).collect();
+                let mut pending_prefill: Option<PendingPrefill> = None;
+                let mut prefix_index = HostPrefixIndex::new(prefix_cfg, Arc::clone(&prefix_metrics));
+                let mut rank_snapshots: HashMap<u64, RankSnapshot> = HashMap::new();
+                let mut kv_pool = KvPagePool::new(max_slots, max_pages_per_slot, num_kv_pages);
+                let mark_pt_dirty = || {
+                    for k in 0..4 {
+                        pt_dirty[k].store(true, Ordering::Release);
+                    }
+                };
+                let mut ar_step: u32 = 1;
+                let mut decode_round: usize = 0;
+
+                loop {
+
+                    if r == 0 {
+                        let mut cmd = StepCmd::Idle;
+
+                        if pending_prefill.is_none() {
+
+                            let n_act = active_slots.iter().filter(|s| s.is_some()).count();
+                            let should_admit = n_act < max_slots && (n_act == 0 || (decode_round % 2 == 0));
+                            if should_admit {
+                                let maybe_req = {
+                                    let mut q = req_queue.lock().unwrap();
+                                    let can_pop = match q.front() {
+                                        Some(front) => kv_pool.can_admit((front.prompt_ids.len() + 64).min(max_seq)),
+                                        None => false,
+                                    };
+                                    let v = if can_pop { q.pop_front() } else { None };
+                                    queued_count.store(q.len(), Ordering::Relaxed);
+                                    v
+                                };
+                                if let Some(req) = maybe_req {
+                                    if let Some(free_idx) = active_slots.iter().position(|s| s.is_none()) {
+                                        {
+                                            let mut pt = shared_page_table.lock().unwrap();
+                                            let need_toks = (req.prompt_ids.len() + 1).min(max_seq);
+                                            let _ = kv_pool.ensure_pages(free_idx, need_toks, &mut pt);
+                                            kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
+                                            mark_pt_dirty();
+                                        }
+                                        let lookup_slice = if req.sampling.is_greedy() || req.prompt_ids.len() <= 1 {
+                                            &req.prompt_ids[..]
+                                        } else {
+                                            &req.prompt_ids[..req.prompt_ids.len() - 1]
+                                        };
+                                        let hit = prefix_index.lookup_longest(lookup_slice);
+                                        let (offset, ple_prev2, restore_cache_id, full_hit_first_tok, save_points) = match hit {
+                                            Some(h) if h.is_full_exact && h.first_tok.is_some() => {
+                                                (req.prompt_ids.len(), h.ple_prev2, Some(h.id), h.first_tok, Vec::new())
+                                            }
+                                            Some(h) => {
+                                                let pts = prefix_index.plan_save_points(&req.prompt_ids, h.prefix_len, chunk_cap);
+                                                (h.prefix_len, h.ple_prev2, Some(h.id), None, pts)
+                                            }
+                                            None => {
+                                                let pts = prefix_index.plan_save_points(&req.prompt_ids, 0, chunk_cap);
+                                                (0, [EOS_ID, EOS_ID], None, None, pts)
+                                            }
+                                        };
+                                        pending_prefill = Some(PendingPrefill {
+                                            slot: free_idx,
+                                            req,
+                                            ple_prev2,
+                                            offset,
+                                            restore_cache_id,
+                                            full_hit_first_tok,
+                                            save_points,
+                                            save_cursor: 0,
+                                            last_save_id: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref mut pf) = pending_prefill {
+                            if pf.full_hit_first_tok.is_some() {
+                                let cid = pf.restore_cache_id.take().unwrap();
+                                cmd = StepCmd::RestoreFull {
+                                    slot: pf.slot,
+                                    restore_cache_id: cid,
+                                };
+                            } else {
+                                let total_p = pf.req.prompt_ids.len();
+                                let mut end = (pf.offset + chunk_cap).min(total_p);
+                                while pf.save_cursor < pf.save_points.len() && pf.save_points[pf.save_cursor] <= pf.offset {
+                                    pf.save_cursor += 1;
+                                }
+                                let mut want_save = false;
+                                if pf.save_cursor < pf.save_points.len() && pf.save_points[pf.save_cursor] <= end {
+                                    end = pf.save_points[pf.save_cursor];
+                                    pf.save_cursor += 1;
+                                    want_save = true;
+                                }
+                                let start_pos = pf.offset;
+                                let slice = pf.req.prompt_ids[start_pos..end].to_vec();
+                                let ple_flat = ple_host.lookup_sequence(&mut pf.ple_prev2, &slice).unwrap_or_else(|_| vec![0u16; slice.len() * H]);
+                                let restore_id = pf.restore_cache_id.take();
+                                let (save_cache_id, evict_cache_ids) = if want_save {
+                                    match prefix_index.reserve_insert(
+                                        pf.req.prompt_ids[..end].to_vec(),
+                                        pf.ple_prev2,
+                                        None,
+                                        restore_id,
+                                    ) {
+                                        Some((sid, evs)) => (Some(sid), evs),
+                                        None => (None, Vec::new()),
+                                    }
+                                } else {
+                                    (None, Vec::new())
+                                };
+                                if end == total_p {
+                                    pf.last_save_id = save_cache_id;
+                                }
+                                cmd = StepCmd::PrefillChunk {
+                                    slot: pf.slot,
+                                    start_pos,
+                                    is_first: start_pos == 0,
+                                    is_last: end == total_p,
+                                    tokens: slice,
+                                    ple_flat,
+                                    restore_cache_id: restore_id,
+                                    save_cache_id,
+                                    evict_cache_ids,
+                                    use_topk: !pf.req.sampling.is_greedy(),
+                                };
+                                pf.offset = end;
+                            }
+                        } else {
+
+                            let mut slots = Vec::new();
+                            let mut pos = Vec::new();
+                            let mut tokens = Vec::new();
+                            let mut ple_flat = Vec::new();
+                            let mut pt_changed = false;
+                            let mut oom_slots: Vec<usize> = Vec::new();
+                            {
+                                let mut pt = shared_page_table.lock().unwrap();
+                                for (si, opt) in active_slots.iter_mut().enumerate() {
+                                    if let Some(st_s) = opt {
+                                        match kv_pool.ensure_pages(si, st_s.pos + 1, &mut pt) {
+                                            Ok(added) => {
+                                                if added { pt_changed = true; }
+                                                slots.push(si as i32);
+                                                pos.push(st_s.pos as i32);
+                                                tokens.push(st_s.cur_tok);
+                                                let one_ple = ple_host.lookup_sequence(&mut st_s.ple_prev2, &[st_s.cur_tok]).unwrap_or_else(|_| vec![0u16; H]);
+                                                ple_flat.extend_from_slice(&one_ple);
+                                            }
+                                            Err(()) => {
+                                                let _ = st_s.tx.send(TokEvent::Done {
+                                                    finish_reason: "length",
+                                                    prompt_tokens: st_s.prompt_tokens,
+                                                    completion_tokens: st_s.generated.len(),
+                                                });
+                                                kv_pool.free_slot(si, &mut pt);
+                                                pt_changed = true;
+                                                oom_slots.push(si);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for si in oom_slots {
+                                active_slots[si] = None;
+                            }
+                            if pt_changed {
+                                kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
+                                active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
+                                mark_pt_dirty();
+                            }
+                            if !slots.is_empty() {
+                                decode_round = decode_round.wrapping_add(1);
+                                let mut dispatched_mtp = false;
+                                if mtp_k > 0 && slots.len() == 1 {
+                                    let si = slots[0] as usize;
+                                    if let Some(st_s) = active_slots[si].as_ref() {
+                                        if st_s.has_last_hyper && st_s.sampling.is_greedy() && st_s.pos + mtp_vm < max_seq && st_s.generated.len() + mtp_vm <= st_s.max_new {
+                                            let mut pt = shared_page_table.lock().unwrap();
+                                            if let Ok(added) = kv_pool.ensure_pages(si, st_s.pos + mtp_vm, &mut pt) {
+                                                if added {
+                                                    kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
+                                                    mark_pt_dirty();
+                                                }
+                                                let p2_before = if st_s.generated.len() >= 3 {
+                                                    [st_s.generated[st_s.generated.len() - 3] as i64, st_s.generated[st_s.generated.len() - 2] as i64]
+                                                } else {
+                                                    st_s.ple_prev2
+                                                };
+                                                cmd = StepCmd::DecodeMtp { slot: si, pos: st_s.pos, cur_tok: st_s.cur_tok, ple_prev2: p2_before };
+                                                dispatched_mtp = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !dispatched_mtp {
+                                    let use_topk = slots.iter().any(|&si| active_slots[si as usize].as_ref().map(|a| !a.sampling.is_greedy()).unwrap_or(false));
+                                    cmd = StepCmd::Decode { slots, pos, tokens, ple_flat, use_topk };
+                                }
+                            }
+                        }
+                        *shared_cmd.lock().unwrap() = cmd;
+                    }
+                    bar.wait();
+                    let cmd = shared_cmd.lock().unwrap().clone();
+                    if pt_dirty[r].swap(false, Ordering::AcqRel) {
+                        let src = shared_page_table.lock().unwrap();
+                        local_page_table.copy_from_slice(&src);
+                        drop(src);
+                        unsafe {
+                            v100_sm70_memcpy_h2d(
+                                d_page_table as *mut c_void,
+                                local_page_table.as_ptr() as *const c_void,
+                                local_page_table.len() * 4,
+                                st,
+                            );
+                        }
+                    }
+                    bar.wait();
+
+                    match cmd {
+                        StepCmd::Idle => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        StepCmd::RestoreFull { slot, restore_cache_id } => {
+                            if let Some(snap) = rank_snapshots.get(&restore_cache_id) {
+                                restore_slot_from_snapshot(slot, snap, &local_page_table);
+                            }
+                            unsafe { v100_sm70_stream_sync(st); }
+                            bar.wait();
+                            if r == 0 {
+                                let pf = pending_prefill.take().unwrap();
+                                let nt = pf.full_hit_first_tok.unwrap();
+                                let p_len = pf.req.prompt_ids.len();
+                                let is_eos = nt as i64 == EOS_ID || nt == 248046;
+                                let mut generated = Vec::with_capacity(pf.req.max_new.min(1024));
+                                let mut done_reason: Option<&'static str> = None;
+                                let mut emitted_bytes = 0usize;
+                                if is_eos {
+                                    done_reason = Some("stop");
+                                } else {
+                                    generated.push(nt);
+                                    let full_txt = tok.decode(&generated, false);
+                                    let mut hit_stop = false;
+                                    let mut out_txt = full_txt.clone();
+                                    for stp in &pf.req.stop_strs {
+                                        if !stp.is_empty() {
+                                            if let Some(idx) = out_txt.find(stp) {
+                                                out_txt.truncate(idx);
+                                                hit_stop = true;
+                                            }
+                                        }
+                                    }
+                                    if out_txt.len() > emitted_bytes {
+                                        let _ = pf.req.tx.send(TokEvent::Delta(out_txt[emitted_bytes..].to_string()));
+                                        emitted_bytes = out_txt.len();
+                                    }
+                                    if hit_stop { done_reason = Some("stop"); }
+                                    else if generated.len() >= pf.req.max_new || p_len + 1 >= max_seq { done_reason = Some("length"); }
+                                }
+                                if let Some(fr) = done_reason {
+                                    let _ = pf.req.tx.send(TokEvent::Done { finish_reason: fr, prompt_tokens: p_len, completion_tokens: generated.len() });
+                                    let mut pt = shared_page_table.lock().unwrap();
+                                    kv_pool.free_slot(pf.slot, &mut pt);
+                                    kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
+                                    mark_pt_dirty();
+                                } else {
+                                    let rng_state = init_rng_state(pf.req.sampling.seed, (pf.slot as u64).wrapping_add(p_len as u64).wrapping_add(total_reqs.load(Ordering::Relaxed) as u64));
+                                    active_slots[pf.slot] = Some(ActiveSlot {
+                                        tx: pf.req.tx,
+                                        ple_prev2: pf.ple_prev2,
+                                        pos: p_len,
+                                        cur_tok: nt as i64,
+                                        prompt_tokens: p_len,
+                                        generated,
+                                        max_new: pf.req.max_new,
+                                        stop_strs: pf.req.stop_strs,
+                                        emitted_bytes,
+                                        sampling: pf.req.sampling,
+                                        rng_state,
+                                     has_last_hyper: false, });
+                                    active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        StepCmd::PrefillChunk { slot, start_pos, is_first, is_last, tokens, ple_flat, restore_cache_id, save_cache_id, evict_cache_ids, use_topk } => {
+                            let clen = tokens.len();
+                            let ci = clen as i32;
+                            let mut h_emb = Vec::with_capacity(clen * H);
+                            for &tid in &tokens {
+                                let idx = (tid as usize).min(VOCAB - 1);
+                                h_emb.extend_from_slice(&embed_host[idx * H..(idx + 1) * H]);
+                            }
+                            unsafe {
+                                if let Some(cid) = restore_cache_id {
+                                    if let Some(snap) = rank_snapshots.get(&cid) {
+                                        restore_slot_from_snapshot(slot, snap, &local_page_table);
+                                    }
+                                } else if is_first {
+                                    let ple_slot = (d_ple_conv_st as *mut u8).add(slot * 9 * HC_H * 2) as *mut c_void;
+                                    v100_sm70_memset_zero(ple_slot, 9 * HC_H * 2, st);
+                                    for gi in 0..30 {
+                                        let cs_slot = (gdn_conv_st[gi] as *mut u8).add(slot * 3 * GDN_CONV_CH_RANK * 2) as *mut c_void;
+                                        let rs_slot = gdn_rec_st[gi].add(slot * GDN_NVH_RANK * 128 * 128) as *mut c_void;
+                                        v100_sm70_memset_zero(cs_slot, 3 * GDN_CONV_CH_RANK * 2, st);
+                                        v100_sm70_memset_zero(rs_slot, GDN_NVH_RANK * 128 * 128 * 4, st);
+                                    }
+                                }
+                                v100_sm70_memcpy_h2d(d_x_in, h_emb.as_ptr() as *const c_void, clen * H * 2, st);
+                                v100_sm70_memcpy_h2d(d_ple_emb, ple_flat.as_ptr() as *const c_void, clen * H * 2, st);
+                                v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, ci, HC as i32, H as i32, st);
+                            }
+                            let mut gi = 0usize; let mut qi = 0usize;
+                            for l in 0..NUM_LAYERS {
+                                let lg = &layers[l];
+                                if let Some(ple) = &lg.ple {
+                                    unsafe {
+                                        let ple_slot = (d_ple_conv_st as *mut u8).add(slot * 9 * HC_H * 2) as *mut c_void;
+                                        v100_sm70_f16_linear_f16(d_ple_emb, ple.key_proj, d_ple_k, ci, HC_H as i32, H as i32, st);
+                                        v100_sm70_f16_linear_f16(d_ple_emb, ple.value_proj, d_ple_v, ci, H as i32, H as i32, st);
+                                        v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_k, ple.norm_key, d_ple_kn, ci, HC as i32, H as i32, RMS_EPS, st);
+                                        v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, ple.norm_query, d_ple_qn, ci, HC as i32, H as i32, RMS_EPS, st);
+                                        v100_sm70_qwen4_ple_gate_f16(d_ple_kn, d_ple_qn, d_ple_v, d_ple_gv, ci, HC as i32, H as i32, st);
+                                        v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_gv, ple.norm_conv, d_ple_gn, ci, HC as i32, H as i32, RMS_EPS, st);
+                                        v100_sm70_qwen4_ple_dilated_conv_add_f16(d_ple_gv, d_ple_gn, ple_slot, ple.conv1d, d_hyper, ci, HC_H as i32, 1, st);
+                                    }
+                                }
+                                run_hc_mix(&lg.attn_hc, ci, true);
+                                let ar_in = cur_ar_src(ar_step);
+                                match &lg.attn {
+                                    SrvW8Attn::Gdn(g) => {
+                                        unsafe {
+                                            let cs_slot = (gdn_conv_st[gi] as *mut u8).add(slot * 3 * GDN_CONV_CH_RANK * 2) as *mut c_void;
+                                            let rs_slot = gdn_rec_st[gi].add(slot * GDN_NVH_RANK * 128 * 128);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, ci, GDN_CONV_CH_RANK as i32, H as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, g.in_z.i8p, g.in_z.sc, d_z, ci, GDN_Z_RANK as i32, H as i32, st);
+                                            v100_sm70_gdn_conv1d_silu_prefill_2d_f16(d_qkv, cs_slot, g.conv1d, d_qkv_out, ci, GDN_CONV_CH_RANK as i32, st);
+                                            v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, ci, GDN_NVH_RANK as i32, H as i32, st);
+                                            v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, rs_slot, d_gdn_out, ci, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, ci, H as i32, GDN_Z_RANK as i32, st);
+                                        }
+                                        gi += 1;
+                                    }
+                                    SrvW8Attn::Gqa(a) => {
+                                        unsafe {
+                                            v100_sm70_w8a16_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, ci, (GQA_NQH_RANK * GQA_HD * 2) as i32, H as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, ci, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, ci, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
+                                            v100_sm70_qwen35_gqa_prep_kv_prefill_paged_q8(
+                                                d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
+                                                d_gqa_q, d_gqa_gate,
+                                                gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                d_page_table, slot as i32, max_pages_per_slot as i32,
+                                                ci, start_pos as i32, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                            );
+                                            v100_sm70_qwen35_gqa_prefill_causal_gated_paged_q8(
+                                                d_gqa_q, d_gqa_gate,
+                                                gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                d_page_table, slot as i32, max_pages_per_slot as i32,
+                                                d_gqa_out, ci, start_pos as i32, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                            );
+                                            v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, ci, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                        }
+                                        qi += 1;
+                                    }
+                                }
+                                do_allreduce(ci, ar_step); ar_step = ar_step.wrapping_add(1);
+                                unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, ci, HC as i32, H as i32, st); }
+                                run_hc_mix(&lg.mlp_hc, ci, true);
+                                let moe_in = cur_ar_src(ar_step);
+                                run_moe(&lg.moe, clen, moe_in);
+                                do_allreduce(ci, ar_step); ar_step = ar_step.wrapping_add(1);
+                                unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, ci, HC as i32, H as i32, st); }
+                            }
+                            let pending_snap = save_cache_id.map(|sid| (sid, capture_slot_to_snapshot(slot, start_pos + clen, &local_page_table)));
+                            if is_last {
+                                let mut loc_id: i32 = 0;
+                                let mut loc_val: f32 = -1e30;
+                                unsafe {
+                                    let last_h = (d_hyper as *const u8).add((clen - 1) * HC_H * 2) as *const c_void;
+                                    v100_sm70_memcpy_d2d((d_last_hyper_slots as *mut u8).add(slot * HC_H * 2) as *mut c_void, last_h, HC_H * 2, st);
+                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(last_h, final_hc.hc_norm, d_hnorm, 1, HC as i32, H as i32, RMS_EPS, st);
+                                    v100_sm70_w8a16_linear_f16(d_hnorm, final_hc.down.i8p, final_hc.down.sc, d_hc_lr, 1, HC_LR as i32, HC_H as i32, st);
+                                    v100_sm70_scale_silu_inplace_f16(d_hc_lr, 1.0 / (HC as f32), HC_LR as i32, st);
+                                    v100_sm70_w8a16_hc_up_mix_2048_multim_f16(d_hnorm, d_hc_lr, final_hc.up.i8p, final_hc.up.sc, d_mixed, 1, st);
+                                    v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, 1, vocab_rank as i32, H as i32, st);
+                                    if !use_topk {
+                                        v100_sm70_argmax_batch_f16(d_logits, 1, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                                        v100_sm70_memcpy_d2h(&mut loc_id as *mut i32 as *mut c_void, d_arg_id as *const c_void, 4, st);
+                                        v100_sm70_memcpy_d2h(&mut loc_val as *mut f32 as *mut c_void, d_arg_val as *const c_void, 4, st);
+                                        v100_sm70_stream_sync(st);
+                                    }
+                                }
+                                let mut loc_topk_ids = [0i32; 16];
+                                let mut loc_topk_vals = [-1e30f32; 16];
+                                if use_topk {
+                                    unsafe {
+                                        v100_sm70_topk16_batch_f16(d_logits, 1, vocab_rank as i32, d_topk_id, d_topk_val, st);
+                                        v100_sm70_memcpy_d2h(loc_topk_ids.as_mut_ptr() as *mut c_void, d_topk_id as *const c_void, 16 * 4, st);
+                                        v100_sm70_memcpy_d2h(loc_topk_vals.as_mut_ptr() as *mut c_void, d_topk_val as *const c_void, 16 * 4, st);
+                                        v100_sm70_stream_sync(st);
+                                    }
+                                }
+                                if let Some((sid, snap)) = pending_snap {
+                                    rank_snapshots.insert(sid, snap);
+                                }
+                                for eid in &evict_cache_ids {
+                                    rank_snapshots.remove(eid);
+                                }
+                                if use_topk {
+                                    for tk in 0..16 {
+                                        let gid = (r * vocab_rank) as u32 + (loc_topk_ids[tk] as u32);
+                                        topk_slots[0][r][tk].store(((loc_topk_vals[tk].to_bits() as u64) << 32) | (gid as u64), Ordering::Release);
+                                    }
+                                } else {
+                                    let gid = (r * vocab_rank) as u32 + (loc_id as u32);
+                                    argmax_slots[0][r].store(((loc_val.to_bits() as u64) << 32) | (gid as u64), Ordering::Release);
+                                }
+                                bar.wait();
+                                if r == 0 {
+                                    let pf = pending_prefill.take().unwrap();
+                                    let mut rng_state = init_rng_state(pf.req.sampling.seed, (pf.slot as u64).wrapping_add(pf.req.prompt_ids.len() as u64).wrapping_add(total_reqs.load(Ordering::Relaxed) as u64));
+                                    let nt = if use_topk {
+                                        let mut cands = Vec::with_capacity(64);
+                                        for kr in 0..4 {
+                                            for tk in 0..16 {
+                                                let p = topk_slots[0][kr][tk].load(Ordering::Acquire);
+                                                let v = f32::from_bits((p >> 32) as u32);
+                                                let id = (p & 0xFFFF_FFFF) as i32;
+                                                cands.push((id, v));
+                                            }
+                                        }
+                                        sample_from_candidates(&cands, &pf.req.sampling, &mut rng_state)
+                                    } else {
+                                        let mut bv = -1e30f32; let mut best = 0i32;
+                                        for k in 0..4 {
+                                            let p = argmax_slots[0][k].load(Ordering::Acquire);
+                                            let v = f32::from_bits((p >> 32) as u32);
+                                            let id = (p & 0xFFFF_FFFF) as i32;
+                                            if v > bv { bv = v; best = id; }
+                                        }
+                                        best
+                                    };
+                                    if let Some(sid) = pf.last_save_id {
+                                        prefix_index.set_first_tok(sid, nt);
+                                    }
+                                    let p_len = pf.req.prompt_ids.len();
+                                    let is_eos = nt as i64 == EOS_ID || nt == 248046;
+                                    let mut generated = Vec::with_capacity(pf.req.max_new.min(1024));
+                                    let mut done_reason: Option<&'static str> = None;
+                                    let mut emitted_bytes = 0usize;
+                                    if is_eos {
+                                        done_reason = Some("stop");
+                                    } else {
+                                        generated.push(nt);
+                                        let full_txt = tok.decode(&generated, false);
+                                        let mut hit_stop = false;
+                                        let mut out_txt = full_txt.clone();
+                                        for stp in &pf.req.stop_strs {
+                                            if !stp.is_empty() {
+                                                if let Some(idx) = out_txt.find(stp) {
+                                                    out_txt.truncate(idx);
+                                                    hit_stop = true;
+                                                }
+                                            }
+                                        }
+                                        if out_txt.len() > emitted_bytes {
+                                            let _ = pf.req.tx.send(TokEvent::Delta(out_txt[emitted_bytes..].to_string()));
+                                            emitted_bytes = out_txt.len();
+                                        }
+                                        if hit_stop { done_reason = Some("stop"); }
+                                        else if generated.len() >= pf.req.max_new || p_len + 1 >= max_seq { done_reason = Some("length"); }
+                                    }
+                                    if let Some(fr) = done_reason {
+                                        let _ = pf.req.tx.send(TokEvent::Done { finish_reason: fr, prompt_tokens: p_len, completion_tokens: generated.len() });
+                                        let mut pt = shared_page_table.lock().unwrap();
+                                        kv_pool.free_slot(pf.slot, &mut pt);
+                                        kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
+                                        mark_pt_dirty();
+                                    } else {
+                                        active_slots[pf.slot] = Some(ActiveSlot {
+                                            tx: pf.req.tx,
+                                            ple_prev2: pf.ple_prev2,
+                                            pos: p_len,
+                                            cur_tok: nt as i64,
+                                            prompt_tokens: p_len,
+                                            generated,
+                                            max_new: pf.req.max_new,
+                                            stop_strs: pf.req.stop_strs,
+                                            emitted_bytes,
+                                            sampling: pf.req.sampling,
+                                            rng_state,
+                                            has_last_hyper: true,
+                                        });
+                                        active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
+                                    }
+                                }
+                            } else {
+                                unsafe { v100_sm70_stream_sync(st); }
+                                if let Some((sid, snap)) = pending_snap {
+                                    rank_snapshots.insert(sid, snap);
+                                }
+                                for eid in &evict_cache_ids {
+                                    rank_snapshots.remove(eid);
+                                }
+                                bar.wait();
+                            }
+                        }
+                        StepCmd::Decode { slots, pos, tokens, ple_flat, use_topk } => {
+                            let m = slots.len();
+                            let mi = m as i32;
+                            let mut h_emb = Vec::with_capacity(m * H);
+                            for &tid in &tokens {
+                                let idx = (tid as usize).min(VOCAB - 1);
+                                h_emb.extend_from_slice(&embed_host[idx * H..(idx + 1) * H]);
+                            }
+                            unsafe {
+                                v100_sm70_memcpy_h2d(d_slot_ids as *mut c_void, slots.as_ptr() as *const c_void, m * 4, st);
+                                v100_sm70_memcpy_h2d(d_pos_arr as *mut c_void, pos.as_ptr() as *const c_void, m * 4, st);
+                                v100_sm70_memcpy_h2d(d_x_in, h_emb.as_ptr() as *const c_void, m * H * 2, st);
+                                v100_sm70_memcpy_h2d(d_ple_emb, ple_flat.as_ptr() as *const c_void, m * H * 2, st);
+                            }
+                            let bank0 = (ar_step & 1) as i32;
+                            let bank1 = bank0 ^ 1;
+                            let gkey = (m, bank0, use_topk);
+                            let mut ran_graph = false;
+                            if use_serve_graph && m <= GQA_SPLITK_MAX_M && decode_graph_warmed.contains(&gkey) {
+                                if !decode_graphs.contains_key(&gkey) {
+                                    let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                    let ar_buf1 = if bank1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                    let mut exec: *mut c_void = std::ptr::null_mut();
+                                    let cap_ok = unsafe {
+                                        if v100_sm70_q4_graph_begin_capture(st) == 0 {
+                                            v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, mi, HC as i32, H as i32, st);
+                                            let mut gi = 0usize; let mut qi = 0usize;
+                                            for l in 0..NUM_LAYERS {
+                                                let lg = &layers[l];
+                                                if let Some(ple) = &lg.ple {
+                                                    v100_sm70_f16_linear_f16(d_ple_emb, ple.key_proj, d_ple_k, mi, HC_H as i32, H as i32, st);
+                                                    v100_sm70_f16_linear_f16(d_ple_emb, ple.value_proj, d_ple_v, mi, H as i32, H as i32, st);
+                                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_k, ple.norm_key, d_ple_kn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, ple.norm_query, d_ple_qn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                                    v100_sm70_qwen4_ple_gate_f16(d_ple_kn, d_ple_qn, d_ple_v, d_ple_gv, mi, HC as i32, H as i32, st);
+                                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_gv, ple.norm_conv, d_ple_gn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                                    v100_sm70_qwen4_ple_dilated_conv_add_slots_f16(d_ple_gv, d_ple_gn, d_ple_conv_st, ple.conv1d, d_hyper, d_slot_ids, mi, HC_H as i32, st);
+                                                }
+                                                run_hc_mix(&lg.attn_hc, mi, true);
+                                                match &lg.attn {
+                                                    SrvW8Attn::Gdn(g) => {
+                                                        v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mi, H as i32, st);
+                                                        v100_sm70_gdn_conv1d_silu_slots_f16(d_qkv, gdn_conv_st[gi], g.conv1d, d_qkv_out, d_slot_ids, mi, GDN_CONV_CH_RANK as i32, st);
+                                                        v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, mi, GDN_NVH_RANK as i32, H as i32, st);
+                                                        v100_sm70_gdn_delta_rule_gated_norm_sigmoid_slots_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, gdn_rec_st[gi], d_gdn_out, d_slot_ids, mi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                        v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_buf0, mi, H as i32, GDN_Z_RANK as i32, st);
+                                                        gi += 1;
+                                                    }
+                                                    SrvW8Attn::Gqa(a) => {
+                                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mi, H as i32, st);
+                                                        v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(
+                                                            d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
+                                                            d_gqa_q, d_gqa_gate,
+                                                            gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                            d_page_table, d_slot_ids, d_pos_arr, mi, max_pages_per_slot as i32,
+                                                            GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                            GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                                        );
+                                                        if use_gqa_splitk {
+                                                            v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8_splitk(
+                                                                d_gqa_q, d_gqa_gate,
+                                                                gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                                d_page_table, d_slot_ids, d_pos_arr,
+                                                                d_gqa_part_o, d_gqa_part_m, d_gqa_part_l,
+                                                                d_gqa_out, mi, max_pages_per_slot as i32,
+                                                                GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                                GQA_HD as i32, GQA_SPLITK_SPLITS as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                            );
+                                                        } else {
+                                                            v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8(
+                                                                d_gqa_q, d_gqa_gate,
+                                                                gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                                d_page_table, d_slot_ids, d_pos_arr, d_gqa_out, mi, max_pages_per_slot as i32,
+                                                                GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                                GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                            );
+                                                        }
+                                                        v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_buf0, mi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                                        qi += 1;
+                                                    }
+                                                }
+                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
+                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank0, r as i32, 4, st,
+                                                );
+                                                run_hc_mix(&lg.mlp_hc, mi, true);
+                                                run_moe(&lg.moe, m, ar_buf1);
+                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
+                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank1, r as i32, 4, st,
+                                                );
+                                            }
+                                            run_hc_mix(&final_hc, mi, false);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, mi, vocab_rank as i32, H as i32, st);
+                                            if use_topk {
+                                                v100_sm70_topk16_batch_f16(d_logits, mi, vocab_rank as i32, d_topk_id, d_topk_val, st);
+                                            } else {
+                                                v100_sm70_argmax_batch_f16(d_logits, mi, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                                            }
+                                            v100_sm70_q4_graph_end_instantiate(st, &mut exec) == 0 && !exec.is_null()
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    decode_graphs.insert(gkey, if cap_ok { Some(exec) } else { None });
+                                }
+                                if let Some(Some(exec)) = decode_graphs.get(&gkey).copied() {
+                                    unsafe {
+                                        v100_sm70_memcpy_h2d(d_ar_seq as *mut c_void, &ar_step as *const u32 as *const c_void, 4, st);
+                                        v100_sm70_q4_graph_launch(exec, st);
+                                    }
+                                    ar_step = ar_step.wrapping_add((NUM_LAYERS * 2) as u32);
+                                    ran_graph = true;
+                                }
+                            }
+                            if !ran_graph {
+                                if use_serve_graph && m <= GQA_SPLITK_MAX_M {
+                                    decode_graph_warmed.insert(gkey);
+                                }
+                                unsafe {
+                                    v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, mi, HC as i32, H as i32, st);
+                                }
+                                let mut gi = 0usize; let mut qi = 0usize;
+                                for l in 0..NUM_LAYERS {
+                                    let lg = &layers[l];
+                                    if let Some(ple) = &lg.ple {
+                                        unsafe {
+                                            v100_sm70_f16_linear_f16(d_ple_emb, ple.key_proj, d_ple_k, mi, HC_H as i32, H as i32, st);
+                                            v100_sm70_f16_linear_f16(d_ple_emb, ple.value_proj, d_ple_v, mi, H as i32, H as i32, st);
+                                            v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_k, ple.norm_key, d_ple_kn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                            v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, ple.norm_query, d_ple_qn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                            v100_sm70_qwen4_ple_gate_f16(d_ple_kn, d_ple_qn, d_ple_v, d_ple_gv, mi, HC as i32, H as i32, st);
+                                            v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_gv, ple.norm_conv, d_ple_gn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                            v100_sm70_qwen4_ple_dilated_conv_add_slots_f16(d_ple_gv, d_ple_gn, d_ple_conv_st, ple.conv1d, d_hyper, d_slot_ids, mi, HC_H as i32, st);
+                                        }
+                                    }
+                                    run_hc_mix(&lg.attn_hc, mi, true);
+                                    let ar_in = cur_ar_src(ar_step);
+                                    match &lg.attn {
+                                        SrvW8Attn::Gdn(g) => {
+                                            unsafe {
+                                                v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mi, H as i32, st);
+                                                v100_sm70_gdn_conv1d_silu_slots_f16(d_qkv, gdn_conv_st[gi], g.conv1d, d_qkv_out, d_slot_ids, mi, GDN_CONV_CH_RANK as i32, st);
+                                                v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, mi, GDN_NVH_RANK as i32, H as i32, st);
+                                                v100_sm70_gdn_delta_rule_gated_norm_sigmoid_slots_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, gdn_rec_st[gi], d_gdn_out, d_slot_ids, mi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, mi, H as i32, GDN_Z_RANK as i32, st);
+                                            }
+                                            gi += 1;
+                                        }
+                                        SrvW8Attn::Gqa(a) => {
+                                            unsafe {
+                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mi, H as i32, st);
+                                                v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(
+                                                    d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
+                                                    d_gqa_q, d_gqa_gate,
+                                                    gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                    d_page_table, d_slot_ids, d_pos_arr, mi, max_pages_per_slot as i32,
+                                                    GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                    GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                                );
+                                                if use_gqa_splitk && m <= GQA_SPLITK_MAX_M {
+                                                    v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8_splitk(
+                                                        d_gqa_q, d_gqa_gate,
+                                                        gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                        d_page_table, d_slot_ids, d_pos_arr,
+                                                        d_gqa_part_o, d_gqa_part_m, d_gqa_part_l,
+                                                        d_gqa_out, mi, max_pages_per_slot as i32,
+                                                        GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                        GQA_HD as i32, GQA_SPLITK_SPLITS as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                    );
+                                                } else {
+                                                    v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8(
+                                                        d_gqa_q, d_gqa_gate,
+                                                        gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                        d_page_table, d_slot_ids, d_pos_arr, d_gqa_out, mi, max_pages_per_slot as i32,
+                                                        GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                        GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                    );
+                                                }
+                                                v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, mi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                            }
+                                            qi += 1;
+                                        }
+                                    }
+                                    do_allreduce(mi, ar_step); ar_step = ar_step.wrapping_add(1);
+                                    unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
+                                    run_hc_mix(&lg.mlp_hc, mi, true);
+                                    let moe_in = cur_ar_src(ar_step);
+                                    run_moe(&lg.moe, m, moe_in);
+                                    do_allreduce(mi, ar_step); ar_step = ar_step.wrapping_add(1);
+                                    unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
+                                }
+                                run_hc_mix(&final_hc, mi, false);
+                                unsafe {
+                                    v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, mi, vocab_rank as i32, H as i32, st);
+                                    if use_topk {
+                                        v100_sm70_topk16_batch_f16(d_logits, mi, vocab_rank as i32, d_topk_id, d_topk_val, st);
+                                    } else {
+                                        v100_sm70_argmax_batch_f16(d_logits, mi, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                                    }
+                                }
+                            }
+                            if srv_mtp.is_some() {
+                                unsafe {
+                                    for bi in 0..m {
+                                        let sidx = slots[bi] as usize;
+                                        v100_sm70_memcpy_d2d(
+                                            (d_last_hyper_slots as *mut u8).add(sidx * HC_H * 2) as *mut c_void,
+                                            (d_hyper as *const u8).add(bi * HC_H * 2) as *const c_void,
+                                            HC_H * 2, st,
+                                        );
+                                    }
+                                }
+                            }
+                            if use_topk {
+                                let mut loc_tids = vec![0i32; m * 16];
+                                let mut loc_tvals = vec![-1e30f32; m * 16];
+                                unsafe {
+                                    v100_sm70_memcpy_d2h(loc_tids.as_mut_ptr() as *mut c_void, d_topk_id as *const c_void, m * 16 * 4, st);
+                                    v100_sm70_memcpy_d2h(loc_tvals.as_mut_ptr() as *mut c_void, d_topk_val as *const c_void, m * 16 * 4, st);
+                                    v100_sm70_stream_sync(st);
+                                }
+                                for bi in 0..m {
+                                    for tk in 0..16 {
+                                        let gid = (r * vocab_rank) as u32 + (loc_tids[bi * 16 + tk] as u32);
+                                        topk_slots[bi][r][tk].store(((loc_tvals[bi * 16 + tk].to_bits() as u64) << 32) | (gid as u64), Ordering::Release);
+                                    }
+                                }
+                            } else {
+                                let mut loc_ids = vec![0i32; m];
+                                let mut loc_vals = vec![-1e30f32; m];
+                                unsafe {
+                                    v100_sm70_memcpy_d2h(loc_ids.as_mut_ptr() as *mut c_void, d_arg_id as *const c_void, m * 4, st);
+                                    v100_sm70_memcpy_d2h(loc_vals.as_mut_ptr() as *mut c_void, d_arg_val as *const c_void, m * 4, st);
+                                    v100_sm70_stream_sync(st);
+                                }
+                                for bi in 0..m {
+                                    let gid = (r * vocab_rank) as u32 + (loc_ids[bi] as u32);
+                                    argmax_slots[bi][r].store(((loc_vals[bi].to_bits() as u64) << 32) | (gid as u64), Ordering::Release);
+                                }
+                            }
+                            bar.wait();
+                            if r == 0 {
+                                for bi in 0..m {
+                                    let si = slots[bi] as usize;
+                                    let mut remove_slot = false;
+                                    if let Some(st_s) = active_slots[si].as_mut() {
+                                        let nt = if use_topk && !st_s.sampling.is_greedy() {
+                                            let mut cands = Vec::with_capacity(64);
+                                            for kr in 0..4 {
+                                                for tk in 0..16 {
+                                                    let p = topk_slots[bi][kr][tk].load(Ordering::Acquire);
+                                                    let v = f32::from_bits((p >> 32) as u32);
+                                                    let id = (p & 0xFFFF_FFFF) as i32;
+                                                    cands.push((id, v));
+                                                }
+                                            }
+                                            sample_from_candidates(&cands, &st_s.sampling, &mut st_s.rng_state)
+                                        } else if use_topk {
+                                            let mut bv = -1e30f32; let mut best = 0i32;
+                                            for kr in 0..4 {
+                                                let p = topk_slots[bi][kr][0].load(Ordering::Acquire);
+                                                let v = f32::from_bits((p >> 32) as u32);
+                                                let id = (p & 0xFFFF_FFFF) as i32;
+                                                if v > bv { bv = v; best = id; }
+                                            }
+                                            best
+                                        } else {
+                                            let mut bv = -1e30f32; let mut best = 0i32;
+                                            for k in 0..4 {
+                                                let p = argmax_slots[bi][k].load(Ordering::Acquire);
+                                                let v = f32::from_bits((p >> 32) as u32);
+                                                let id = (p & 0xFFFF_FFFF) as i32;
+                                                if v > bv { bv = v; best = id; }
+                                            }
+                                            best
+                                        };
+                                        st_s.pos += 1;
+                                        st_s.has_last_hyper = true;
+                                        let is_eos = nt as i64 == EOS_ID || nt == 248046;
+                                        if is_eos {
+                                            let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                            remove_slot = true;
+                                        } else {
+                                            st_s.generated.push(nt);
+                                            st_s.cur_tok = nt as i64;
+                                            let full_txt = tok.decode(&st_s.generated, false);
+                                            let mut hit_stop = false;
+                                            let mut out_txt = full_txt;
+                                            for stp in &st_s.stop_strs {
+                                                if !stp.is_empty() {
+                                                    if let Some(idx) = out_txt.find(stp) {
+                                                        out_txt.truncate(idx);
+                                                        hit_stop = true;
+                                                    }
+                                                }
+                                            }
+                                            let safe_end = if out_txt.ends_with('\u{FFFD}') { st_s.emitted_bytes } else { out_txt.len() };
+                                            if safe_end > st_s.emitted_bytes {
+                                                if st_s.tx.send(TokEvent::Delta(out_txt[st_s.emitted_bytes..safe_end].to_string())).is_err() {
+                                                    remove_slot = true;
+                                                }
+                                                st_s.emitted_bytes = safe_end;
+                                            }
+                                            if !remove_slot && hit_stop {
+                                                let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                                remove_slot = true;
+                                            } else if !remove_slot && (st_s.generated.len() >= st_s.max_new || st_s.pos + 1 >= max_seq) {
+                                                let _ = st_s.tx.send(TokEvent::Done { finish_reason: "length", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                                remove_slot = true;
+                                            }
+                                        }
+                                    }
+                                    if remove_slot {
+                                        active_slots[si] = None;
+                                        let mut pt = shared_page_table.lock().unwrap();
+                                        kv_pool.free_slot(si, &mut pt);
+                                        kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
+                                        mark_pt_dirty();
+                                    }
+                                }
+                                active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
+                            }
+                        }
+                        StepCmd::DecodeMtp { slot, pos, cur_tok, ple_prev2 } => {
+                            let mtp = srv_mtp.as_ref().unwrap();
+                            let mtp_k: usize = if use_adaptive_k && mtp_k_max >= 2 { adaptive_k.current_k.min(mtp_k_max) } else { mtp_k_max };
+                            let mtp_vm: usize = 1 + mtp_k;
+                            let mtp_vmi: i32 = mtp_vm as i32;
+                            if mtp_kv_owner != Some(slot) || mtp_kv_pos + mtp_vm >= mtp.max_kv {
+                                mtp_kv_owner = Some(slot);
+                                mtp_kv_pos = 0;
+                            }
+                            let mut run_mtp_step_srv = |tok_id: i64, d_in_h: *const c_void, mpos: usize, do_sample: bool, ar_s: &mut u32| -> i32 {
+                                let idx = (tok_id as usize).min(VOCAB - 1);
+                                let emb = &embed_host[idx * H..(idx + 1) * H];
+                                let b0 = (*ar_s & 1) as i32;
+                                let b1 = b0 ^ 1;
+                                let gkey = (do_sample, b0);
+                                let mpos_i = mpos as i32;
+                                unsafe {
+                                    v100_sm70_memcpy_h2d(mtp.d_e, emb.as_ptr() as *const c_void, H * 2, st);
+                                    v100_sm70_memcpy_d2d(d_mtp_in_h, d_in_h, HC_H * 2, st);
+                                    v100_sm70_memcpy_h2d(d_mtp_pos as *mut c_void, &mpos_i as *const i32 as *const c_void, 4, st);
+                                }
+                                let mut ran_dg = false;
+                                if use_serve_graph && mtp_draft_warmed.contains(&gkey) {
+                                    if !mtp_draft_graphs.contains_key(&gkey) {
+                                        let ar_b0 = if b0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                        let ar_b1 = if b1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                        let mut exec: *mut c_void = std::ptr::null_mut();
+                                        let cap_ok = unsafe {
+                                            if v100_sm70_q4_graph_begin_capture(st) == 0 {
+                                                v100_sm70_qwen4_hc_group_rmsnorm_f16(mtp.d_e, mtp.norm_emb, mtp.d_en, 1, 1, H as i32, RMS_EPS, st);
+                                                v100_sm70_f16_linear_f16(mtp.d_en, mtp.fc_emb, mtp.d_ef, 1, H as i32, H as i32, st);
+                                                v100_sm70_qwen4_hc_group_rmsnorm_f16(d_mtp_in_h, mtp.norm_hid, mtp.d_hn, 1, HC as i32, H as i32, RMS_EPS, st);
+                                                v100_sm70_f16_linear_f16(mtp.d_hn, mtp.fc_hid, mtp.d_hf, HC as i32, H as i32, H as i32, st);
+                                                v100_sm70_qwen4_mtp_add_embed_f16(mtp.d_hf, mtp.d_ef, d_hyper, H as i32, st);
+                                                run_hc_mix(&mtp.attn_hc, 1, true);
+                                                v100_sm70_f16_linear_f16(d_mixed, mtp.gqa.q_proj, d_gqa_qproj, 1, (GQA_NQH_RANK * GQA_HD * 2) as i32, H as i32, st);
+                                                v100_sm70_f16_linear_f16(d_mixed, mtp.gqa.k_proj, d_gqa_kproj, 1, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
+                                                v100_sm70_f16_linear_f16(d_mixed, mtp.gqa.v_proj, d_gqa_vproj, 1, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
+                                                v100_sm70_qwen35_gqa_prep_kv_prefill_indirect(
+                                                    d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, mtp.gqa.q_norm, mtp.gqa.k_norm,
+                                                    d_gqa_q, d_gqa_gate, mtp.d_k, mtp.d_v, 1, d_mtp_pos,
+                                                    GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                                );
+                                                v100_sm70_qwen35_gqa_verify_causal_gated_indirect(
+                                                    d_gqa_q, d_gqa_gate, mtp.d_k, mtp.d_v, d_gqa_out,
+                                                    1, d_mtp_pos, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                    GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                );
+                                                v100_sm70_f16_linear_f16(d_gqa_out, mtp.gqa.o_proj, ar_b0, 1, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
+                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, 1, b0, r as i32, 4, st,
+                                                );
+                                                run_hc_mix(&mtp.mlp_hc, 1, true);
+                                                v100_sm70_f16_linear_f16(d_mixed, mtp.router, d_router, 1, NUM_EXPERTS as i32, H as i32, st);
+                                                v100_sm70_qwen4_router_topk_f16(d_router, d_topk_ids, d_topk_w, 1, NUM_EXPERTS as i32, TOP_K as i32, st);
+                                        v100_sm70_w4a8_g128_moe_ep4_f16(d_mixed, mtp.gate_qw, mtp.gate_sc, mtp.up_qw, mtp.up_sc, mtp.down_qw, mtp.down_sc, d_topk_ids, d_topk_w, ar_b1, 1, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st);
+                                                v100_sm70_f16_linear_f16(d_mixed, mtp.sh_g, d_sh_g, 1, SHARED_INTER_RANK as i32, H as i32, st);
+                                                v100_sm70_f16_linear_f16(d_mixed, mtp.sh_u, d_sh_u, 1, SHARED_INTER_RANK as i32, H as i32, st);
+                                                v100_sm70_swiglu_f16(d_sh_g, d_sh_u, d_sh_g, SHARED_INTER_RANK as i32, st);
+                                                v100_sm70_f16_linear_f16(d_sh_g, mtp.sh_d, d_sh_o, 1, H as i32, SHARED_INTER_RANK as i32, st);
+                                                v100_sm70_f16_linear_f16(d_mixed, mtp.sh_gs, d_sh_gs, 1, 1, H as i32, st);
+                                                v100_sm70_qwen4_shared_gate_add_f16(ar_b1, d_sh_o, d_sh_gs, 1, H as i32, st);
+                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
+                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, 1, b1, r as i32, 4, st,
+                                                );
+                                                if do_sample {
+                                                    run_hc_mix(&mtp.final_hc, 1, false);
+                                                    v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, 1, vocab_rank as i32, H as i32, st);
+                                                    v100_sm70_argmax_batch_f16(d_logits, 1, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                                                }
+                                                v100_sm70_q4_graph_end_instantiate(st, &mut exec) == 0 && !exec.is_null()
+                                            } else { false }
+                                        };
+                                        mtp_draft_graphs.insert(gkey, if cap_ok { Some(exec) } else { None });
+                                    }
+                                    if let Some(Some(exec)) = mtp_draft_graphs.get(&gkey).copied() {
+                                        unsafe {
+                                            v100_sm70_memcpy_h2d(d_ar_seq as *mut c_void, ar_s as *const u32 as *const c_void, 4, st);
+                                            v100_sm70_q4_graph_launch(exec, st);
+                                        }
+                                        *ar_s = (*ar_s).wrapping_add(2);
+                                        ran_dg = true;
+                                    }
+                                }
+                                if !ran_dg {
+                                    unsafe {
+                                        v100_sm70_qwen4_hc_group_rmsnorm_f16(mtp.d_e, mtp.norm_emb, mtp.d_en, 1, 1, H as i32, RMS_EPS, st);
+                                        v100_sm70_f16_linear_f16(mtp.d_en, mtp.fc_emb, mtp.d_ef, 1, H as i32, H as i32, st);
+                                        v100_sm70_qwen4_hc_group_rmsnorm_f16(d_mtp_in_h, mtp.norm_hid, mtp.d_hn, 1, HC as i32, H as i32, RMS_EPS, st);
+                                        v100_sm70_f16_linear_f16(mtp.d_hn, mtp.fc_hid, mtp.d_hf, HC as i32, H as i32, H as i32, st);
+                                        v100_sm70_qwen4_mtp_add_embed_f16(mtp.d_hf, mtp.d_ef, d_hyper, H as i32, st);
+                                        run_hc_mix(&mtp.attn_hc, 1, true);
+                                        let ar_in = cur_ar_src(*ar_s);
+                                        v100_sm70_f16_linear_f16(d_mixed, mtp.gqa.q_proj, d_gqa_qproj, 1, (GQA_NQH_RANK * GQA_HD * 2) as i32, H as i32, st);
+                                        v100_sm70_f16_linear_f16(d_mixed, mtp.gqa.k_proj, d_gqa_kproj, 1, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
+                                        v100_sm70_f16_linear_f16(d_mixed, mtp.gqa.v_proj, d_gqa_vproj, 1, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
+                                        v100_sm70_qwen35_gqa_prep_kv_prefill_f16(
+                                            d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, mtp.gqa.q_norm, mtp.gqa.k_norm,
+                                            d_gqa_q, d_gqa_gate, mtp.d_k, mtp.d_v, 1, mpos_i,
+                                            GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                        );
+                                        v100_sm70_qwen35_gqa_prefill_causal_gated_f16(
+                                            d_gqa_q, d_gqa_gate, mtp.d_k, mtp.d_v, d_gqa_out,
+                                            1, mpos_i, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                            GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                        );
+                                        v100_sm70_f16_linear_f16(d_gqa_out, mtp.gqa.o_proj, ar_in, 1, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                        do_allreduce(1, *ar_s); *ar_s = (*ar_s).wrapping_add(1);
+                                        v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, 1, HC as i32, H as i32, st);
+                                        run_hc_mix(&mtp.mlp_hc, 1, true);
+                                        let ar_b1 = cur_ar_src(*ar_s);
+                                        v100_sm70_f16_linear_f16(d_mixed, mtp.router, d_router, 1, NUM_EXPERTS as i32, H as i32, st);
+                                        v100_sm70_qwen4_router_topk_f16(d_router, d_topk_ids, d_topk_w, 1, NUM_EXPERTS as i32, TOP_K as i32, st);
+                                        v100_sm70_w4a8_g128_moe_ep4_f16(d_mixed, mtp.gate_qw, mtp.gate_sc, mtp.up_qw, mtp.up_sc, mtp.down_qw, mtp.down_sc, d_topk_ids, d_topk_w, ar_b1, 1, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st);
+                                        v100_sm70_f16_linear_f16(d_mixed, mtp.sh_g, d_sh_g, 1, SHARED_INTER_RANK as i32, H as i32, st);
+                                        v100_sm70_f16_linear_f16(d_mixed, mtp.sh_u, d_sh_u, 1, SHARED_INTER_RANK as i32, H as i32, st);
+                                        v100_sm70_swiglu_f16(d_sh_g, d_sh_u, d_sh_g, SHARED_INTER_RANK as i32, st);
+                                        v100_sm70_f16_linear_f16(d_sh_g, mtp.sh_d, d_sh_o, 1, H as i32, SHARED_INTER_RANK as i32, st);
+                                        v100_sm70_f16_linear_f16(d_mixed, mtp.sh_gs, d_sh_gs, 1, 1, H as i32, st);
+                                        v100_sm70_qwen4_shared_gate_add_f16(ar_b1, d_sh_o, d_sh_gs, 1, H as i32, st);
+                                        do_allreduce(1, *ar_s); *ar_s = (*ar_s).wrapping_add(1);
+                                        v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, 1, HC as i32, H as i32, st);
+                                        if do_sample {
+                                            run_hc_mix(&mtp.final_hc, 1, false);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, 1, vocab_rank as i32, H as i32, st);
+                                            v100_sm70_argmax_batch_f16(d_logits, 1, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                                        }
+                                    }
+                                    mtp_draft_warmed.insert(gkey);
+                                }
+                                if do_sample {
+                                    let mut loc_id: i32 = 0;
+                                    let mut loc_val: f32 = -1e30;
+                                    unsafe {
+                                        v100_sm70_memcpy_d2h(&mut loc_id as *mut i32 as *mut c_void, d_arg_id as *const c_void, 4, st);
+                                        v100_sm70_memcpy_d2h(&mut loc_val as *mut f32 as *mut c_void, d_arg_val as *const c_void, 4, st);
+                                        v100_sm70_stream_sync(st);
+                                    }
+                                    let gid = (r * vocab_rank) as u32 + (loc_id as u32);
+                                    argmax_slots[0][r].store(((loc_val.to_bits() as u64) << 32) | (gid as u64), Ordering::Release);
+                                    bar.wait();
+                                    let mut bv = -1e30f32; let mut best = 0i32;
+                                    for k in 0..4 {
+                                        let pv = argmax_slots[0][k].load(Ordering::Acquire);
+                                        let v = f32::from_bits((pv >> 32) as u32);
+                                        let id = (pv & 0xFFFF_FFFF) as i32;
+                                        if v > bv { bv = v; best = id; }
+                                    }
+                                    best
+                                } else { 0 }
+                            };
+                            let mut drafts = Vec::with_capacity(mtp_k);
+                            let mut d_tok = cur_tok;
+                            let slot_last_h = unsafe { (d_last_hyper_slots as *const u8).add(slot * HC_H * 2) as *const c_void };
+                            for k in 0..mtp_k {
+                                let in_h = if k == 0 { slot_last_h } else { d_hyper as *const c_void };
+                                let dt = run_mtp_step_srv(d_tok, in_h, mtp_kv_pos + k, true, &mut ar_step);
+                                drafts.push(dt as i64);
+                                d_tok = dt as i64;
+                            }
+                            let ple_st_bytes = 9 * HC_H * 2;
+                            let gdn_c_bytes = 3 * GDN_CONV_CH_RANK * 2;
+                            let gdn_r_bytes = GDN_NVH_RANK * 128 * 128 * 4;
+                            let slot_ple_ptr = unsafe { (d_ple_conv_st as *mut u8).add(slot * ple_st_bytes) as *mut c_void };
+                            unsafe {
+                                v100_sm70_memcpy_d2d(mtp.d_ple_conv, slot_ple_ptr, ple_st_bytes, st);
+                                v100_sm70_batch_copy_slot_u4(d_mtp_conv_ptrs as *const *mut c_void, d_gdn_conv_ptrs as *const *mut c_void, 30, gdn_c_bytes as i32, 0, slot as i32, st);
+                                v100_sm70_batch_copy_slot_u4(d_mtp_rec_ptrs as *const *mut c_void, d_gdn_rec_ptrs as *const *mut c_void, 30, gdn_r_bytes as i32, 0, slot as i32, st);
+                            }
+                            let mut cand = Vec::with_capacity(mtp_vm);
+                            cand.push(cur_tok);
+                            cand.extend_from_slice(&drafts);
+                            let mut h_emb = Vec::with_capacity(mtp_vm * H);
+                            for &tid in &cand {
+                                let idx = (tid as usize).min(VOCAB - 1);
+                                h_emb.extend_from_slice(&embed_host[idx * H..(idx + 1) * H]);
+                            }
+                            let mut ple_p2_work = ple_prev2;
+                            let h_ple = ple_host.lookup_sequence(&mut ple_p2_work, &cand).unwrap_or_else(|_| vec![0u16; mtp_vm * H]);
+                            let slots_v: Vec<i32> = vec![slot as i32; mtp_vm];
+                            let pos_v: Vec<i32> = (0..mtp_vm).map(|k| (pos + k) as i32).collect();
+                            unsafe {
+                                v100_sm70_memcpy_h2d(d_slot_ids as *mut c_void, slots_v.as_ptr() as *const c_void, mtp_vm * 4, st);
+                                v100_sm70_memcpy_h2d(d_pos_arr as *mut c_void, pos_v.as_ptr() as *const c_void, mtp_vm * 4, st);
+                                v100_sm70_memcpy_h2d(d_x_in, h_emb.as_ptr() as *const c_void, mtp_vm * H * 2, st);
+                                v100_sm70_memcpy_h2d(d_ple_emb, h_ple.as_ptr() as *const c_void, mtp_vm * H * 2, st);
+                            }
+                            let bank0 = (ar_step & 1) as i32;
+                            let bank1 = bank0 ^ 1;
+                            let mut ran_vg = false;
+                            let vg_key = (mtp_k, bank0); if use_serve_graph && mtp_vm <= GQA_SPLITK_MAX_M && mtp_verify_warmed.contains(&vg_key) {
+                                if !mtp_verify_graphs.contains_key(&vg_key) {
+                                    let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                    let ar_buf1 = if bank1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                    let mut exec: *mut c_void = std::ptr::null_mut();
+                                    let cap_ok = unsafe {
+                                        if v100_sm70_q4_graph_begin_capture(st) == 0 {
+                                            v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, mtp_vmi, HC as i32, H as i32, st);
+                                            let mut gi = 0usize; let mut qi = 0usize;
+                                            for l in 0..NUM_LAYERS {
+                                                let lg = &layers[l];
+                                                if let Some(ple) = &lg.ple {
+                                                    v100_sm70_f16_linear_f16(d_ple_emb, ple.key_proj, d_ple_k, mtp_vmi, HC_H as i32, H as i32, st);
+                                                    v100_sm70_f16_linear_f16(d_ple_emb, ple.value_proj, d_ple_v, mtp_vmi, H as i32, H as i32, st);
+                                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_k, ple.norm_key, d_ple_kn, mtp_vmi, HC as i32, H as i32, RMS_EPS, st);
+                                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, ple.norm_query, d_ple_qn, mtp_vmi, HC as i32, H as i32, RMS_EPS, st);
+                                                    v100_sm70_qwen4_ple_gate_f16(d_ple_kn, d_ple_qn, d_ple_v, d_ple_gv, mtp_vmi, HC as i32, H as i32, st);
+                                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_gv, ple.norm_conv, d_ple_gn, mtp_vmi, HC as i32, H as i32, RMS_EPS, st);
+                                                    v100_sm70_qwen4_ple_dilated_conv_add_f16(d_ple_gv, d_ple_gn, mtp.d_ple_conv, ple.conv1d, d_hyper, mtp_vmi, HC_H as i32, 1, st);
+                                                }
+                                                run_hc_mix(&lg.attn_hc, mtp_vmi, true);
+                                                match &lg.attn {
+                                                    SrvW8Attn::Gdn(g) => {
+                                                        v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mtp_vmi, H as i32, st);
+                                                        v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, mtp_vmi, GDN_NVH_RANK as i32, H as i32, st);
+                                                        v100_sm70_memcpy_d2d(mtp.saved_qkv[gi], d_qkv, mtp_vm * GDN_CONV_CH_RANK * 2, st);
+                                                        v100_sm70_memcpy_d2d(mtp.saved_dec[gi] as *mut c_void, d_dec as *const c_void, mtp_vm * GDN_NVH_RANK * 4, st);
+                                                        v100_sm70_memcpy_d2d(mtp.saved_beta[gi] as *mut c_void, d_beta as *const c_void, mtp_vm * GDN_NVH_RANK * 4, st);
+                                                        v100_sm70_gdn_conv1d_silu_prefill_f16(d_qkv, mtp.gdn_conv[gi], g.conv1d, d_qkv_out, mtp_vmi, GDN_CONV_CH_RANK as i32, st);
+                                                        v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, mtp.gdn_rec[gi], d_gdn_out, mtp_vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                        v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_buf0, mtp_vmi, H as i32, GDN_Z_RANK as i32, st);
+                                                        gi += 1;
+                                                    }
+                                                    SrvW8Attn::Gqa(a) => {
+                                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mtp_vmi, H as i32, st);
+                                                        v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(
+                                                            d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
+                                                            d_gqa_q, d_gqa_gate,
+                                                            gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                            d_page_table, d_slot_ids, d_pos_arr, mtp_vmi, max_pages_per_slot as i32,
+                                                            GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                            GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                                        );
+                                                        if use_gqa_splitk {
+                                                            v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8_splitk(
+                                                                d_gqa_q, d_gqa_gate,
+                                                                gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                                d_page_table, d_slot_ids, d_pos_arr,
+                                                                d_gqa_part_o, d_gqa_part_m, d_gqa_part_l,
+                                                                d_gqa_out, mtp_vmi, max_pages_per_slot as i32,
+                                                                GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                                GQA_HD as i32, GQA_SPLITK_SPLITS as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                            );
+                                                        } else {
+                                                            v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8(
+                                                                d_gqa_q, d_gqa_gate,
+                                                                gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                                d_page_table, d_slot_ids, d_pos_arr, d_gqa_out, mtp_vmi, max_pages_per_slot as i32,
+                                                                GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                                GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                            );
+                                                        }
+                                                        v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_buf0, mtp_vmi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                                        qi += 1;
+                                                    }
+                                                }
+                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
+                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mtp_vmi, bank0, r as i32, 4, st,
+                                                );
+                                                run_hc_mix(&lg.mlp_hc, mtp_vmi, true);
+                                                run_moe(&lg.moe, mtp_vm, ar_buf1);
+                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
+                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mtp_vmi, bank1, r as i32, 4, st,
+                                                );
+                                            }
+                                            v100_sm70_memcpy_d2d(mtp.d_verify_hyper, d_hyper, mtp_vm * HC_H * 2, st);
+                                            run_hc_mix(&final_hc, mtp_vmi, false);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, mtp_vmi, vocab_rank as i32, H as i32, st);
+                                            if mtp_use_relax {
+                                                v100_sm70_topk16_batch_f16(d_logits, mtp_vmi, vocab_rank as i32, d_topk_id, d_topk_val, st);
+                                            } else {
+                                                v100_sm70_argmax_batch_f16(d_logits, mtp_vmi, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                                            }
+                                            v100_sm70_q4_graph_end_instantiate(st, &mut exec) == 0 && !exec.is_null()
+                                        } else { false }
+                                    };
+                                    mtp_verify_graphs.insert(vg_key, if cap_ok { Some(exec) } else { None });
+                                }
+                                if let Some(Some(exec)) = mtp_verify_graphs.get(&vg_key).copied() {
+                                    unsafe {
+                                        v100_sm70_memcpy_h2d(d_ar_seq as *mut c_void, &ar_step as *const u32 as *const c_void, 4, st);
+                                        v100_sm70_q4_graph_launch(exec, st);
+                                    }
+                                    ar_step = ar_step.wrapping_add((NUM_LAYERS * 2) as u32);
+                                    ran_vg = true;
+                                }
+                            }
+                            if !ran_vg {
+                                if use_serve_graph && mtp_vm <= GQA_SPLITK_MAX_M {
+                                    mtp_verify_warmed.insert((mtp_k, bank0));
+                                }
+                                unsafe { v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, mtp_vmi, HC as i32, H as i32, st); }
+                                let mut gi = 0usize; let mut qi = 0usize;
+                                for l in 0..NUM_LAYERS {
+                                    let lg = &layers[l];
+                                    if let Some(ple) = &lg.ple {
+                                        unsafe {
+                                            v100_sm70_f16_linear_f16(d_ple_emb, ple.key_proj, d_ple_k, mtp_vmi, HC_H as i32, H as i32, st);
+                                            v100_sm70_f16_linear_f16(d_ple_emb, ple.value_proj, d_ple_v, mtp_vmi, H as i32, H as i32, st);
+                                            v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_k, ple.norm_key, d_ple_kn, mtp_vmi, HC as i32, H as i32, RMS_EPS, st);
+                                            v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, ple.norm_query, d_ple_qn, mtp_vmi, HC as i32, H as i32, RMS_EPS, st);
+                                            v100_sm70_qwen4_ple_gate_f16(d_ple_kn, d_ple_qn, d_ple_v, d_ple_gv, mtp_vmi, HC as i32, H as i32, st);
+                                            v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_gv, ple.norm_conv, d_ple_gn, mtp_vmi, HC as i32, H as i32, RMS_EPS, st);
+                                            v100_sm70_qwen4_ple_dilated_conv_add_f16(d_ple_gv, d_ple_gn, mtp.d_ple_conv, ple.conv1d, d_hyper, mtp_vmi, HC_H as i32, 1, st);
+                                        }
+                                    }
+                                    run_hc_mix(&lg.attn_hc, mtp_vmi, true);
+                                    let ar_in = cur_ar_src(ar_step);
+                                    match &lg.attn {
+                                        SrvW8Attn::Gdn(g) => {
+                                            unsafe {
+                                                v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mtp_vmi, H as i32, st);
+                                                v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, mtp_vmi, GDN_NVH_RANK as i32, H as i32, st);
+                                                v100_sm70_memcpy_d2d(mtp.saved_qkv[gi], d_qkv, mtp_vm * GDN_CONV_CH_RANK * 2, st);
+                                                v100_sm70_memcpy_d2d(mtp.saved_dec[gi] as *mut c_void, d_dec as *const c_void, mtp_vm * GDN_NVH_RANK * 4, st);
+                                                v100_sm70_memcpy_d2d(mtp.saved_beta[gi] as *mut c_void, d_beta as *const c_void, mtp_vm * GDN_NVH_RANK * 4, st);
+                                                v100_sm70_gdn_conv1d_silu_prefill_f16(d_qkv, mtp.gdn_conv[gi], g.conv1d, d_qkv_out, mtp_vmi, GDN_CONV_CH_RANK as i32, st);
+                                                v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, mtp.gdn_rec[gi], d_gdn_out, mtp_vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, mtp_vmi, H as i32, GDN_Z_RANK as i32, st);
+                                            }
+                                            gi += 1;
+                                        }
+                                        SrvW8Attn::Gqa(a) => {
+                                            unsafe {
+                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mtp_vmi, H as i32, st);
+                                                v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(
+                                                    d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
+                                                    d_gqa_q, d_gqa_gate,
+                                                    gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                    d_page_table, d_slot_ids, d_pos_arr, mtp_vmi, max_pages_per_slot as i32,
+                                                    GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                    GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                                );
+                                                if use_gqa_splitk {
+                                                    v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8_splitk(
+                                                        d_gqa_q, d_gqa_gate,
+                                                        gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                        d_page_table, d_slot_ids, d_pos_arr,
+                                                        d_gqa_part_o, d_gqa_part_m, d_gqa_part_l,
+                                                        d_gqa_out, mtp_vmi, max_pages_per_slot as i32,
+                                                        GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                        GQA_HD as i32, GQA_SPLITK_SPLITS as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                    );
+                                                } else {
+                                                    v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8(
+                                                        d_gqa_q, d_gqa_gate,
+                                                        gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                        d_page_table, d_slot_ids, d_pos_arr, d_gqa_out, mtp_vmi, max_pages_per_slot as i32,
+                                                        GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                        GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                    );
+                                                }
+                                                v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, mtp_vmi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                            }
+                                            qi += 1;
+                                        }
+                                    }
+                                    do_allreduce(mtp_vmi, ar_step); ar_step = ar_step.wrapping_add(1);
+                                    unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mtp_vmi, HC as i32, H as i32, st); }
+                                    run_hc_mix(&lg.mlp_hc, mtp_vmi, true);
+                                    let moe_in = cur_ar_src(ar_step);
+                                    run_moe(&lg.moe, mtp_vm, moe_in);
+                                    do_allreduce(mtp_vmi, ar_step); ar_step = ar_step.wrapping_add(1);
+                                    unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mtp_vmi, HC as i32, H as i32, st); }
+                                }
+                                unsafe { v100_sm70_memcpy_d2d(mtp.d_verify_hyper, d_hyper, mtp_vm * HC_H * 2, st); }
+                                run_hc_mix(&final_hc, mtp_vmi, false);
+                                unsafe {
+                                    v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, mtp_vmi, vocab_rank as i32, H as i32, st);
+                                    if mtp_use_relax {
+                                        v100_sm70_topk16_batch_f16(d_logits, mtp_vmi, vocab_rank as i32, d_topk_id, d_topk_val, st);
+                                    } else {
+                                        v100_sm70_argmax_batch_f16(d_logits, mtp_vmi, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                                    }
+                                }
+                            }
+                            let (n_accept, bonus): (usize, i32) = if mtp_use_relax {
+                                let mut loc_tids = vec![0i32; mtp_vm * 16];
+                                let mut loc_tvals = vec![-1e30f32; mtp_vm * 16];
+                                unsafe {
+                                    v100_sm70_memcpy_d2h(loc_tids.as_mut_ptr() as *mut c_void, d_topk_id as *const c_void, mtp_vm * 16 * 4, st);
+                                    v100_sm70_memcpy_d2h(loc_tvals.as_mut_ptr() as *mut c_void, d_topk_val as *const c_void, mtp_vm * 16 * 4, st);
+                                    v100_sm70_stream_sync(st);
+                                }
+                                for bi in 0..mtp_vm {
+                                    for tk in 0..16 {
+                                        let gid = (r * vocab_rank) as u32 + (loc_tids[bi * 16 + tk] as u32);
+                                        topk_slots[bi][r][tk].store(((loc_tvals[bi * 16 + tk].to_bits() as u64) << 32) | (gid as u64), Ordering::Release);
+                                    }
+                                }
+                                bar.wait();
+                                let mut all_ids: Vec<Vec<i32>> = Vec::with_capacity(mtp_vm);
+                                let mut all_lgs: Vec<Vec<f32>> = Vec::with_capacity(mtp_vm);
+                                for bi in 0..mtp_vm {
+                                    let mut cands: Vec<(i32, f32)> = Vec::with_capacity(64);
+                                    for kr in 0..4 {
+                                        for tk in 0..16 {
+                                            let pv = topk_slots[bi][kr][tk].load(Ordering::Acquire);
+                                            cands.push(((pv & 0xFFFF_FFFF) as i32, f32::from_bits((pv >> 32) as u32)));
+                                        }
+                                    }
+                                    cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                                    all_ids.push(cands.iter().take(16).map(|x| x.0).collect());
+                                    all_lgs.push(cands.iter().take(16).map(|x| x.1).collect());
+                                }
+                                let id_refs: Vec<&[i32]> = all_ids.iter().map(|v| v.as_slice()).collect();
+                                let lg_refs: Vec<&[f32]> = all_lgs.iter().map(|v| v.as_slice()).collect();
+                                let d_i32: Vec<i32> = drafts.iter().map(|&x| x as i32).collect();
+                                let vres = verify_topk_sequence(&d_i32, &id_refs, &lg_refs, mtp_relax_cfg);
+                                (vres.accepted_draft_count, *vres.emitted_tokens.last().unwrap())
+                            } else {
+                                let mut loc_ids = vec![0i32; mtp_vm];
+                                let mut loc_vals = vec![-1e30f32; mtp_vm];
+                                unsafe {
+                                    v100_sm70_memcpy_d2h(loc_ids.as_mut_ptr() as *mut c_void, d_arg_id as *const c_void, mtp_vm * 4, st);
+                                    v100_sm70_memcpy_d2h(loc_vals.as_mut_ptr() as *mut c_void, d_arg_val as *const c_void, mtp_vm * 4, st);
+                                    v100_sm70_stream_sync(st);
+                                }
+                                for bi in 0..mtp_vm {
+                                    let gid = (r * vocab_rank) as u32 + (loc_ids[bi] as u32);
+                                    argmax_slots[bi][r].store(((loc_vals[bi].to_bits() as u64) << 32) | (gid as u64), Ordering::Release);
+                                }
+                                bar.wait();
+                                let mut target_outs = vec![0i32; mtp_vm];
+                                for bi in 0..mtp_vm {
+                                    let mut bv = -1e30f32; let mut best = 0i32;
+                                    for k in 0..4 {
+                                        let pv = argmax_slots[bi][k].load(Ordering::Acquire);
+                                        let v = f32::from_bits((pv >> 32) as u32);
+                                        let id = (pv & 0xFFFF_FFFF) as i32;
+                                        if v > bv { bv = v; best = id; }
+                                    }
+                                    target_outs[bi] = best;
+                                }
+                                let mut na = 0usize;
+                                while na < mtp_k && target_outs[na] as i64 == drafts[na] { na += 1; }
+                                (na, target_outs[na])
+                            };
+                            unsafe {
+                                v100_sm70_memcpy_d2d(
+                                    (d_last_hyper_slots as *mut u8).add(slot * HC_H * 2) as *mut c_void,
+                                    (mtp.d_verify_hyper as *const u8).add(n_accept * HC_H * 2) as *const c_void,
+                                    HC_H * 2, st,
+                                );
+                                if n_accept == mtp_k {
+                                    v100_sm70_memcpy_d2d(slot_ple_ptr, mtp.d_ple_conv, ple_st_bytes, st);
+                                    v100_sm70_batch_copy_slot_u4(d_gdn_conv_ptrs as *const *mut c_void, d_mtp_conv_ptrs as *const *mut c_void, 30, gdn_c_bytes as i32, slot as i32, 0, st);
+                                    v100_sm70_batch_copy_slot_u4(d_gdn_rec_ptrs as *const *mut c_void, d_mtp_rec_ptrs as *const *mut c_void, 30, gdn_r_bytes as i32, slot as i32, 0, st);
+                                } else {
+                                    let keep_m = (n_accept + 1) as i32;
+                                    if let Some(ple) = &layers[PLE_LAYER].ple {
+                                        v100_sm70_qwen4_ple_dilated_conv_add_f16(d_ple_gv, d_ple_gn, slot_ple_ptr, ple.conv1d, d_hyper, keep_m, HC_H as i32, 1, st);
+                                    }
+                                    let mut gi = 0usize;
+                                    for l in 0..NUM_LAYERS {
+                                        if let SrvW8Attn::Gdn(g) = &layers[l].attn {
+                                            let dc = (gdn_conv_st[gi] as *mut u8).add(slot * gdn_c_bytes) as *mut c_void;
+                                            let dr = (gdn_rec_st[gi] as *mut u8).add(slot * gdn_r_bytes) as *mut f32;
+                                            v100_sm70_gdn_conv1d_silu_prefill_f16(mtp.saved_qkv[gi], dc, g.conv1d, d_qkv_out, keep_m, GDN_CONV_CH_RANK as i32, st);
+                                            v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, mtp.saved_dec[gi], mtp.saved_beta[gi], g.norm_w, dr, d_gdn_out, keep_m, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                            gi += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            for aj in 0..n_accept {
+                                let h_ptr = unsafe { (mtp.d_verify_hyper as *const u8).add(aj * HC_H * 2) as *const c_void };
+                                run_mtp_step_srv(drafts[aj], h_ptr, mtp_kv_pos + aj, false, &mut ar_step);
+                            }
+                            unsafe { v100_sm70_stream_sync(st); }
+                            if use_adaptive_k && mtp_k_max >= 2 { adaptive_k.observe_step(mtp_k, n_accept, 1); }
+                            mtp_kv_pos += n_accept + 1;
+                            if r == 0 {
+                                let mut remove_slot = false;
+                                if let Some(st_s) = active_slots[slot].as_mut() {
+                                    let mut emitted_list: Vec<i32> = Vec::with_capacity(n_accept + 1);
+                                    for k in 0..n_accept { emitted_list.push(drafts[k] as i32); }
+                                    emitted_list.push(bonus);
+                                    let mut p2_new = ple_prev2;
+                                    let _ = ple_host.lookup_sequence(&mut p2_new, &cand[0..=n_accept]);
+                                    st_s.ple_prev2 = p2_new;
+                                    st_s.pos += n_accept + 1;
+                                    st_s.has_last_hyper = true;
+                                    for &nt in &emitted_list {
+                                        let is_eos = nt as i64 == EOS_ID || nt == 248046;
+                                        if is_eos {
+                                            let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                            remove_slot = true;
+                                            break;
+                                        }
+                                        st_s.generated.push(nt);
+                                        st_s.cur_tok = nt as i64;
+                                        let full_txt = tok.decode(&st_s.generated, false);
+                                        let mut hit_stop = false;
+                                        let mut out_txt = full_txt;
+                                        for stp in &st_s.stop_strs {
+                                            if !stp.is_empty() {
+                                                if let Some(idx) = out_txt.find(stp) {
+                                                    out_txt.truncate(idx);
+                                                    hit_stop = true;
+                                                }
+                                            }
+                                        }
+                                        let safe_end = if out_txt.ends_with('\u{FFFD}') { st_s.emitted_bytes } else { out_txt.len() };
+                                        if safe_end > st_s.emitted_bytes {
+                                            if st_s.tx.send(TokEvent::Delta(out_txt[st_s.emitted_bytes..safe_end].to_string())).is_err() {
+                                                remove_slot = true;
+                                                break;
+                                            }
+                                            st_s.emitted_bytes = safe_end;
+                                        }
+                                        if hit_stop {
+                                            let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                            remove_slot = true;
+                                            break;
+                                        }
+                                        if st_s.generated.len() >= st_s.max_new || st_s.pos + 1 >= max_seq {
+                                            let _ = st_s.tx.send(TokEvent::Done { finish_reason: "length", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                            remove_slot = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if remove_slot {
+                                    active_slots[slot] = None;
+                                    let mut pt = shared_page_table.lock().unwrap();
+                                    kv_pool.free_slot(slot, &mut pt);
+                                    kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
+                                    mark_pt_dirty();
+                                }
+                                active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
+                            }
+                            bar.wait();
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles { h.join().map_err(|_| "thread panic".to_string())??; }
+        Ok(())
+    }
+
+
+}
+
+#[cfg(feature = "cuda")]
+pub use cuda_impl::{run_q35_tp4_mtp_generate, run_q35_tp4_serve};
