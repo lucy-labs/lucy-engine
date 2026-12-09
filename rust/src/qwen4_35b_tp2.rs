@@ -1518,7 +1518,7 @@ mod cuda_impl {
                 }
                 let srv_mtp_k: usize = std::env::var("LUCY_SERVE_MTP_K").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3).min(7);
                 let srv_mtp: Option<SrvMtpWeights> = if srv_mtp_k > 0 {
-                    let mtp_vm_alloc = 1 + srv_mtp_k;
+                    let mtp_vm_alloc = (1 + srv_mtp_k).max(9);
                     let mq = read_linear_f16(&map, "mtp.layers.0.self_attn.q_proj")?;
                     let mk = read_linear_f16(&map, "mtp.layers.0.self_attn.k_proj")?;
                     let mv = read_linear_f16(&map, "mtp.layers.0.self_attn.v_proj")?;
@@ -1643,7 +1643,7 @@ mod cuda_impl {
                 let d_topk_id = dev_alloc(max_slots * 16 * 4)? as *mut i32;
                 let d_topk_val = dev_alloc(max_slots * 16 * 4)? as *mut f32;
                 let d_ar_seq = dev_alloc(4)? as *mut u32;
-                const GQA_SPLITK_MAX_M: usize = 8;
+                const GQA_SPLITK_MAX_M: usize = 16;
                 const GQA_SPLITK_SPLITS: usize = 8;
                 let d_gqa_part_o = dev_alloc(GQA_SPLITK_MAX_M * GQA_NQH_RANK * GQA_SPLITK_SPLITS * GQA_HD * 4)?;
                 let d_gqa_part_m = dev_alloc(GQA_SPLITK_MAX_M * GQA_NQH_RANK * GQA_SPLITK_SPLITS * 4)?;
@@ -1661,6 +1661,8 @@ mod cuda_impl {
                     RelaxConfig::strict()
                 };
                 let mtp_k_max: usize = mtp_k;
+                let mtp_vm_cap: usize = (1 + mtp_k_max).max(9).min(max_slots);
+                let srv_suf_max_k: usize = std::env::var("LUCY_SUFFIX_MAX_K").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).min(mtp_vm_cap.saturating_sub(1));
                 let use_adaptive_k: bool = std::env::var("LUCY_SERVE_ADAPTIVE_K").map(|v| v != "0").unwrap_or(true);
                 let mut adaptive_k = crate::speculative::AdaptiveSpecController::new(2, mtp_k_max.max(2), mtp_k_max.max(2));
                 let mtp_vm: usize = 1 + mtp_k;
@@ -2252,8 +2254,35 @@ mod cuda_impl {
                                     let si = slots[0] as usize;
                                     if let Some(st_s) = active_slots[si].as_ref() {
                                         if st_s.has_last_hyper && st_s.sampling.is_greedy() && st_s.pos + mtp_vm < max_seq && st_s.generated.len() + mtp_vm <= st_s.max_new {
+                                            let mut suf_drafts: Option<Vec<i64>> = None;
+                                            if srv_use_suffix && srv_suf_max_k >= 2 && st_s.suffix_hist.len() >= 6 {
+                                                let sh = &st_s.suffix_hist;
+                                                let hlen = sh.len();
+                                                let max_n = 8usize.min(hlen - 2);
+                                                let max_by_seq = max_seq.saturating_sub(st_s.pos + 2);
+                                                let max_by_new = st_s.max_new.saturating_sub(st_s.generated.len() + 1);
+                                                let suf_cap = srv_suf_max_k.min(max_by_seq).min(max_by_new);
+                                                if suf_cap >= 2 {
+                                                    'suf_q35: for n in (3..=max_n).rev() {
+                                                        let pat = &sh[hlen - n..hlen];
+                                                        for spos in (0..hlen - n - 1).rev() {
+                                                            if &sh[spos..spos + n] == pat {
+                                                                let avail = (hlen - 1) - (spos + n);
+                                                                if avail >= 2 {
+                                                                    let take = avail.min(suf_cap);
+                                                                    let mut sv = Vec::with_capacity(take);
+                                                                    sv.extend_from_slice(&sh[spos + n..spos + n + take]);
+                                                                    suf_drafts = Some(sv);
+                                                                    break 'suf_q35;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            let need_vm = suf_drafts.as_ref().map(|v| 1 + v.len()).unwrap_or(mtp_vm);
                                             let mut pt = shared_page_table.lock().unwrap();
-                                            if let Ok(added) = kv_pool.ensure_pages(si, st_s.pos + mtp_vm, &mut pt) {
+                                            if let Ok(added) = kv_pool.ensure_pages(si, st_s.pos + need_vm, &mut pt) {
                                                 if added {
                                                     kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
                                                     mark_pt_dirty();
@@ -2263,28 +2292,6 @@ mod cuda_impl {
                                                 } else {
                                                     st_s.ple_prev2
                                                 };
-                                                let mut suf_drafts: Option<Vec<i64>> = None;
-                                                if srv_use_suffix && st_s.suffix_hist.len() >= 6 {
-                                                    let sh = &st_s.suffix_hist;
-                                                    let hlen = sh.len();
-                                                    let max_n = 8usize.min(hlen - 2);
-                                                    'suf_q35: for n in (3..=max_n).rev() {
-                                                        let pat = &sh[hlen - n..hlen];
-                                                        for spos in (0..hlen - n - 1).rev() {
-                                                            if &sh[spos..spos + n] == pat {
-                                                                let avail = (hlen - 1) - (spos + n);
-                                                                if avail >= 2 {
-                                                                    let take = avail.min(mtp_k);
-                                                                    let mut sv = Vec::with_capacity(mtp_k);
-                                                                    sv.extend_from_slice(&sh[spos + n..spos + n + take]);
-                                                                    while sv.len() < mtp_k { sv.push(EOS_ID); }
-                                                                    suf_drafts = Some(sv);
-                                                                    break 'suf_q35;
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
                                                 cmd = StepCmd::DecodeMtp { slot: si, pos: st_s.pos, cur_tok: st_s.cur_tok, ple_prev2: p2_before, suf_drafts };
                                                 dispatched_mtp = true;
                                             }
@@ -2936,7 +2943,7 @@ mod cuda_impl {
                         }
                         StepCmd::DecodeMtp { slot, pos, cur_tok, ple_prev2, suf_drafts } => {
                             let mtp = srv_mtp.as_ref().unwrap();
-                            let mtp_k: usize = if use_adaptive_k && mtp_k_max >= 2 { adaptive_k.current_k.min(mtp_k_max) } else { mtp_k_max };
+                            let mtp_k: usize = if let Some(ref sv) = suf_drafts { sv.len().max(1).min(mtp_vm_cap.saturating_sub(1)) } else if use_adaptive_k && mtp_k_max >= 2 { adaptive_k.current_k.min(mtp_k_max) } else { mtp_k_max };
                             let mtp_vm: usize = 1 + mtp_k;
                             let mtp_vmi: i32 = mtp_vm as i32;
                             if mtp_kv_owner != Some(slot) || mtp_kv_pos + mtp_vm >= mtp.max_kv {
