@@ -178,6 +178,22 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+pub fn strip_json_code_fence(s: &str) -> String {
+    let t = s.trim();
+    if !t.starts_with("```") {
+        return t.to_string();
+    }
+    let after_open = match t.find('\n') {
+        Some(nl) => &t[nl + 1..],
+        None => return t.to_string(),
+    };
+    let body = match after_open.rfind("```") {
+        Some(end) => &after_open[..end],
+        None => after_open,
+    };
+    body.trim().to_string()
+}
+
 pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 16);
     for ch in s.chars() {
@@ -535,6 +551,15 @@ pub fn format_qwen3_chat_with_tools(
     tools: &[JsonVal],
     enable_thinking: bool,
 ) -> String {
+    format_qwen3_chat_with_options(messages, tools, enable_thinking, &[])
+}
+
+pub fn format_qwen3_chat_with_options(
+    messages: &[JsonVal],
+    tools: &[JsonVal],
+    enable_thinking: bool,
+    extra_sys: &[String],
+) -> String {
     let mut out = String::new();
     let mut sys_parts: Vec<String> = Vec::new();
     let mut start_idx = 0usize;
@@ -549,6 +574,11 @@ pub fn format_qwen3_chat_with_tools(
     }
     if !tools.is_empty() {
         sys_parts.push(format_tool_defs_block(tools));
+    }
+    for ex in extra_sys {
+        if !ex.is_empty() {
+            sys_parts.push(ex.clone());
+        }
     }
     if !sys_parts.is_empty() {
         out.push_str("<|im_start|>system\n");
@@ -832,8 +862,51 @@ pub fn handle_openai_conn(
         .and_then(|v| v.as_bool())
         .or_else(|| root.get("enable_thinking").and_then(|v| v.as_bool()))
         .unwrap_or(true);
-    let tools_slice: &[JsonVal] = root.get("tools").and_then(|v| v.as_arr()).unwrap_or(&[]);
+    let raw_tools_slice: &[JsonVal] = root.get("tools").and_then(|v| v.as_arr()).unwrap_or(&[]);
+    let mut extra_sys: Vec<String> = Vec::new();
+    let mut tool_choice_none = false;
+    if let Some(tc) = root.get("tool_choice") {
+        if let Some(s) = tc.as_str() {
+            if s == "none" {
+                tool_choice_none = true;
+            } else if s == "required" && !raw_tools_slice.is_empty() {
+                extra_sys.push("You MUST call one of the provided tools in your response.".to_string());
+            }
+        } else if let Some(fn_name) = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) {
+            if !fn_name.is_empty() && !raw_tools_slice.is_empty() {
+                extra_sys.push(format!("You MUST call the function `{}` in your response.", fn_name));
+            }
+        }
+    }
+    let tools_slice: &[JsonVal] = if tool_choice_none { &[] } else { raw_tools_slice };
     let has_tools = is_chat && !tools_slice.is_empty();
+    let mut json_mode = false;
+    if is_chat {
+        if let Some(rf) = root.get("response_format") {
+            match rf.get("type").and_then(|v| v.as_str()) {
+                Some("json_object") => {
+                    json_mode = true;
+                    extra_sys.push(
+                        "You MUST respond with a single valid JSON object only. Do NOT include markdown code fences, prose, or extra text outside the JSON.".to_string()
+                    );
+                }
+                Some("json_schema") => {
+                    json_mode = true;
+                    if let Some(sch) = rf.get("json_schema").and_then(|j| j.get("schema")) {
+                        extra_sys.push(format!(
+                            "You MUST respond with a single valid JSON value strictly conforming to this JSON Schema. Do NOT include markdown code fences or extra text:\n{}",
+                            sch.to_json_string()
+                        ));
+                    } else {
+                        extra_sys.push(
+                            "You MUST respond with a single valid JSON value only. Do NOT include markdown code fences or extra text.".to_string()
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let prompt_text = if is_chat {
         let msgs = match root.get("messages").and_then(|v| v.as_arr()) {
             Some(a) => a,
@@ -842,7 +915,7 @@ pub fn handle_openai_conn(
                 return Ok(());
             }
         };
-        format_qwen3_chat_with_tools(msgs, tools_slice, enable_thinking)
+        format_qwen3_chat_with_options(msgs, tools_slice, enable_thinking, &extra_sys)
     } else {
         match root.get("prompt").and_then(|v| v.as_str()) {
             Some(s) => s.to_string(),
@@ -973,6 +1046,9 @@ pub fn handle_openai_conn(
                     break;
                 }
             }
+        }
+        if is_chat && json_mode && tool_calls_acc.is_empty() && !content_acc.is_empty() {
+            content_acc = strip_json_code_fence(&content_acc);
         }
         let eff_fr = if is_chat && !tool_calls_acc.is_empty() && fr == "stop" {
             "tool_calls"
@@ -1129,5 +1205,24 @@ mod tests {
             seq2.push(t2);
         }
         assert_eq!(seq1, seq2);
+    }
+
+    #[test]
+    fn json_mode_fence_strip_and_schema_prompt() {
+        assert_eq!(strip_json_code_fence("```json\n{\"a\": 1}\n```"), "{\"a\": 1}");
+        assert_eq!(strip_json_code_fence("```\n[1, 2]\n```"), "[1, 2]");
+        assert_eq!(strip_json_code_fence("  {\"ok\":true}  "), "{\"ok\":true}");
+        let raw = br#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"t","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}}"#;
+        let v = JsonParser { s: raw, i: 0 }.parse_val().unwrap();
+        let sch = v.get("response_format").unwrap().get("json_schema").unwrap().get("schema").unwrap();
+        let js = sch.to_json_string();
+        assert!(js.contains("\"type\":\"object\"") && js.contains("\"boolean\""));
+        let pr = format_qwen3_chat_with_options(
+            v.get("messages").unwrap().as_arr().unwrap(),
+            &[],
+            false,
+            &[format!("JSON_SCHEMA: {}", js)],
+        );
+        assert!(pr.contains("JSON_SCHEMA:") && pr.contains("<|im_start|>system"));
     }
 }
