@@ -200,6 +200,44 @@ __device__ __forceinline__ void fitq_t5_dot_row_grp(
         acc[0] = a0;
         return;
     }
+    if (cnt == 2) {
+        const sm70_fitq_act128_blk* x0 = x_act + (size_t)idx_arr[0] * nb;
+        const sm70_fitq_act128_blk* x1 = x_act + (size_t)idx_arr[1] * nb;
+        float a0 = 0.0f, a1 = 0.0f;
+        for (int b0 = 0; b0 < nb; b0 += 4) {
+            int rem = min(4, nb - b0);
+            int lead = fitq_stage_bytes_warp(wrow + (size_t)b0 * kFitqT5BlockBytes, rem * kFitqT5BlockBytes, lane, sm_warp);
+            __syncwarp();
+            float sc = 0.0f;
+            int32_t s0 = 0, s1 = 0;
+            if (bi < rem) {
+                int boff = lead + bi * kFitqT5BlockBytes;
+                int bw = boff >> 2; bool odd = (boff & 2) != 0;
+                sc = fitq_t5_smem_d(sm_warp, bw, odd);
+                uint32_t q[4];
+                fitq_decode_4steps_t5(sm_warp, bw, odd, sub, q);
+                int4 xq0 = __ldg(reinterpret_cast<const int4*>(x0[b0 + bi].qs) + sub);
+                int4 xq1 = __ldg(reinterpret_cast<const int4*>(x1[b0 + bi].qs) + sub);
+                s0 = fitq_dp4a_u8s8(q[0], xq0.x, s0); s0 = fitq_dp4a_u8s8(q[1], xq0.y, s0);
+                s0 = fitq_dp4a_u8s8(q[2], xq0.z, s0); s0 = fitq_dp4a_u8s8(q[3], xq0.w, s0);
+                s1 = fitq_dp4a_u8s8(q[0], xq1.x, s1); s1 = fitq_dp4a_u8s8(q[1], xq1.y, s1);
+                s1 = fitq_dp4a_u8s8(q[2], xq1.z, s1); s1 = fitq_dp4a_u8s8(q[3], xq1.w, s1);
+            }
+            __syncwarp();
+            s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 1); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 2); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 4);
+            s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 1); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 2); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 4);
+            float v0 = 0.0f, v1 = 0.0f;
+            if (bi < rem && sub == 0) {
+                v0 = __fmaf_rn(-kFitqT5Centre, __ldg(&x0[b0 + bi].sum_a), (float)s0) * (sc * __ldg(&x0[b0 + bi].scale));
+                v1 = __fmaf_rn(-kFitqT5Centre, __ldg(&x1[b0 + bi].sum_a), (float)s1) * (sc * __ldg(&x1[b0 + bi].scale));
+            }
+            v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, 8); v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, 16);
+            v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, 8); v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, 16);
+            a0 += v0; a1 += v1;
+        }
+        acc[0] = a0; acc[1] = a1;
+        return;
+    }
     for (int b0 = 0; b0 < nb; b0 += 4) {
         int rem = min(4, nb - b0);
         int lead = fitq_stage_bytes_warp(wrow + (size_t)b0 * kFitqT5BlockBytes, rem * kFitqT5BlockBytes, lane, sm_warp);

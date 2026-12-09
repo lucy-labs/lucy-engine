@@ -1637,6 +1637,8 @@ mod cuda_rt {
         let use_dflash2 = dflash2_dir.is_some() && k_draft > 0;
         let hybrid_df = use_dflash2 && std::env::var("LUCY_HYBRID_DFLASH2").ok().as_deref() == Some("1");
         let k_mtp: usize = std::env::var("LUCY_HYBRID_KMTP").ok().and_then(|v| v.parse().ok()).unwrap_or(3usize).min(k_draft.max(1));
+        let hybrid_promote_k: usize = std::env::var("LUCY_HYBRID_PROMOTE_K").ok().and_then(|v| v.parse().ok()).unwrap_or(k_mtp);
+        let use_suffix_draft: bool = std::env::var("LUCY_SUFFIX_DRAFT").ok().as_deref() != Some("0") && (hybrid_df || !use_dflash2) && k_draft > 0;
         let df_map: Option<Arc<HashMap<String, TensorLoc>>> = if let Some(ref dd) = dflash2_dir {
             Some(Arc::new(index_model_dir(Path::new(dd))?))
         } else { None };
@@ -2312,6 +2314,8 @@ mod cuda_rt {
                 }
                 let mut cur_pos = prompt_ids.len();
                 let mut generated: Vec<i32> = vec![cur_tok as i32];
+                let mut suffix_hist: Vec<i64> = prompt_ids.clone();
+                suffix_hist.push(cur_tok);
 
                 let d_vpos = dev_alloc(4)? as *mut i32;
                 let d_var_seq = dev_alloc(4)? as *mut u32;
@@ -2452,12 +2456,36 @@ mod cuda_rt {
                 let mut df_cooldown: usize = 0;
                 let mut n_df_steps: usize = 0;
                 let mut n_mtp_steps: usize = 0;
+                let mut n_suf_steps: usize = 0;
                 while generated.len() < max_new_tokens {
-                    let step_use_df = if hybrid_df { df_active } else { use_dflash2 };
-                    let step_k = if step_use_df { k_draft } else if hybrid_df { k_mtp } else { k_draft };
+                    let mut suf_drafts: Option<Vec<i64>> = None;
+                    if use_suffix_draft && suffix_hist.len() >= 6 {
+                        let hlen = suffix_hist.len();
+                        let max_n = 8usize.min(hlen - 2);
+                        'suf_outer: for n in (3..=max_n).rev() {
+                            let pat = &suffix_hist[hlen - n..hlen];
+                            for pos in (0..hlen - n - 1).rev() {
+                                if &suffix_hist[pos..pos + n] == pat {
+                                    let avail = (hlen - 1) - (pos + n);
+                                    if avail >= 2 {
+                                        let want = if hybrid_df && avail >= k_mtp + 1 { k_draft } else if hybrid_df { k_mtp } else { k_draft };
+                                        let take = avail.min(want);
+                                        let mut sv = Vec::with_capacity(want);
+                                        sv.extend_from_slice(&suffix_hist[pos + n..pos + n + take]);
+                                        while sv.len() < want { sv.push(EOS_ID); }
+                                        suf_drafts = Some(sv);
+                                        break 'suf_outer;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let step_use_suf = suf_drafts.is_some();
+                    let step_use_df = if step_use_suf { false } else if hybrid_df { df_active } else { use_dflash2 };
+                    let step_k = if let Some(ref sv) = suf_drafts { sv.len() } else if step_use_df { k_draft } else if hybrid_df { k_mtp } else { k_draft };
                     let step_vm = 1 + step_k;
                     let td0 = Instant::now();
-                    let drafts: Vec<i64> = if step_use_df {
+                    let drafts: Vec<i64> = if let Some(sv) = suf_drafts { sv } else if step_use_df {
                         let b = 1 + k_draft;
                         let bi = b as i32;
                         if let Some(ref df) = df_state {
@@ -2627,7 +2655,7 @@ mod cuda_rt {
                     }
                     if hit_eos { break; }
 
-                    if hybrid_df && step_use_df {
+                    if (hybrid_df || !use_dflash2) && (step_use_df || step_use_suf) {
                         run_mtp_step(cur_tok, d_last_hyper, cur_pos - 1, false, &mut ar_step);
                     }
                     unsafe {
@@ -2666,7 +2694,9 @@ mod cuda_rt {
                             run_mtp_step(drafts[aj], h_ptr, cur_pos + aj, false, &mut ar_step);
                         }
                     }
-                    if hybrid_df {
+                    if step_use_suf {
+                        n_suf_steps += 1;
+                    } else if hybrid_df {
                         if step_use_df {
                             n_df_steps += 1;
                             if n_accept < 3 {
@@ -2677,13 +2707,15 @@ mod cuda_rt {
                             n_mtp_steps += 1;
                             if df_cooldown > 0 {
                                 df_cooldown -= 1;
-                            } else if n_accept >= 2 {
+                            } else if n_accept >= hybrid_promote_k {
                                 df_active = true;
                             }
                         }
                     }
                     unsafe { v100_sm70_stream_sync(st); }
                     t_msync += tms0.elapsed().as_secs_f64();
+                    for k in 0..n_accept { suffix_hist.push(drafts[k]); }
+                    suffix_hist.push(bonus as i64);
                     cur_pos += n_accept + 1;
                     cur_tok = bonus as i64;
                 }
@@ -2696,8 +2728,8 @@ mod cuda_rt {
                     let dtag = if hybrid_df { "Hybrid-MTP+DFlash2" } else if use_dflash2 { "DFlash2" } else { "MTP" };
                     println!("[Lucy Qwen4-Exp + {}-{} GPU {:?}] 단일 E2E: {}토큰 / {:.2}s = {:.2} tok/s ({:.2} ms/tok) | 평균 {:.2} tok/step (수락률 {:.1}%)",
                         dtag, k_draft, devs, generated.len(), dt, tps, 1000.0 / tps.max(1e-6), avg_tok, acc_rate);
-                    println!("  [MTP PROF] per-k acc={:?}/{:.0} | draft={:.2}ms snap={:.2}ms verify={:.2}ms rb={:.2}ms msync={:.2}ms / step | hybrid mtp={} df={}",
-                        acc_per_k, ns, t_draft*1e3/ns, t_snap*1e3/ns, t_verify*1e3/ns, t_rb*1e3/ns, t_msync*1e3/ns, n_mtp_steps, n_df_steps);
+                    println!("  [MTP PROF] per-k acc={:?}/{:.0} | draft={:.2}ms snap={:.2}ms verify={:.2}ms rb={:.2}ms msync={:.2}ms / step | hybrid mtp={} df={} suf={}",
+                        acc_per_k, ns, t_draft*1e3/ns, t_snap*1e3/ns, t_verify*1e3/ns, t_rb*1e3/ns, t_msync*1e3/ns, n_mtp_steps, n_df_steps, n_suf_steps);
                     println!("  출력: {}", tok.decode(&generated, false));
                 }
                 unsafe { v100_sm70_stream_destroy(st); }
