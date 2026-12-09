@@ -88,19 +88,33 @@ CUDA_MODULE_LOADING=EAGER LUCY_SM60_NO_FAST_MOE=1 LUCY_SERVE_MTP_K=0 ./rust/targ
   --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18091 64 131072 lucy-qwen4-35b-a3b
 ```
 
-### 125B FITQ 5.1bpw (`FITQ_T5`) 및 MTP + DFlash2-64K 하이브리드 (V100 4×32GB)
+### FITQ 5.1bpw (`FITQ_T5`), Suffix 및 MTP/DFlash2-64K 하이브리드 (V100)
 
-GGUF 디렉터리의 5.125bpw `FITQ_T5` MoE 가중치를 125B 기본 체크포인트에 오버레이하면 V100 1섬(4장 128GB) 안에 Q6~Q8에 근접한 정밀도로 수납할 수 있습니다(`0 NaN`, No-MTP `91.3 tok/s`, MTP-4 서빙 한국어 `85.3` / 코드 `115.3 tok/s`):
+GGUF 디렉터리의 5.125bpw `FITQ_T5` MoE 가중치(`cnt==2` 다중 토큰 가중치 재사용 커널 포함)를 기본 체크포인트에 오버레이하면 V100 환경에서 Q6~Q8에 근접한 정밀도(`0 NaN`)로 125B TP4와 35B TP2를 모두 서빙할 수 있습니다.
+
+**125B TP4 HTTP 서빙 (`--serve-fn`) — FITQ 5.1bpw + Suffix + MTP-3/DFlash2-64K 하이브리드** (V100 4×32GB 실측: 한국어 산문 비사고 `81.82 tok/s` / 사고 `109.40 tok/s`, 파이썬 코드 `105.03 tok/s`, 한국어 JSON `108.66 tok/s`, 다중 슬롯 연속 배칭 자동 폴백):
 ```bash
-LUCY_FITQ_GGUF_DIR=./models/fn-fitq-5.1bpw LUCY_SERVE_MTP_K=4 ./rust/target/release/lucy-engine \
-  --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
+LUCY_FITQ_GGUF_DIR=./models/fn-fitq-5.1bpw \
+LUCY_KV_POOL_GB=5.0 LUCY_SERVE_MTP_K=7 \
+LUCY_DFLASH2_DIR=./models/vx-p6-ko-dflash2-gen3 \
+LUCY_HYBRID_DFLASH2=1 LUCY_HYBRID_KMTP=3 LUCY_HYBRID_PROMOTE_K=3 \
+LUCY_SUFFIX_DRAFT=1 \
+  ./rust/target/release/lucy-engine --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
 ```
 
-CLI 생성에서 이중 CUDA Graph 기반 **MTP-3 + DFlash2-64K** 하이브리드 핸드오프를 함께 켜면 V100 4장 기준으로 파이썬 코드 `140.9 tok/s`, 한국어 JSON `126.3 tok/s`, 한국어 산문 `77.4 tok/s`까지 가속됩니다:
+**35B TP2 HTTP 서빙 (`--serve-q35-tp2`) — KO-FITQ 5.1bpw + MTP-4 + Suffix** (V100 2×32GB 실측: 한국어 산문 `115.74 tok/s`, 파이썬 코드 `127.90 tok/s`, 한국어 JSON `120.55 tok/s`, Paged Q8 KV 풀 `1.04M tok`):
+```bash
+LUCY_FITQ_GGUF_DIR=./models/qwen4-35b-ko-fitq-5.1bpw \
+LUCY_KV_POOL_GB=5 LUCY_SERVE_MTP_K=4 LUCY_SUFFIX_DRAFT=1 \
+  ./rust/target/release/lucy-engine --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18090 32 32768 lucy-qwen4-35b-a3b-tp2
+```
+
+**125B CLI 생성 (`--gen-fn-mtp`) — 이중 CUDA Graph 하이브리드** (V100 4×32GB 실측: 파이썬 코드 `135.5 tok/s`, 한국어 JSON `115.4 tok/s`, 한국어 산문 `83.6 tok/s`):
 ```bash
 LUCY_FITQ_GGUF_DIR=./models/fn-fitq-5.1bpw \
 LUCY_DFLASH2_DIR=./models/vx-p6-ko-dflash2-gen3 \
-LUCY_HYBRID_DFLASH2=1 LUCY_HYBRID_KMTP=3 \
+LUCY_HYBRID_DFLASH2=1 LUCY_HYBRID_KMTP=3 LUCY_HYBRID_PROMOTE_K=3 \
+LUCY_SUFFIX_DRAFT=1 \
   ./rust/target/release/lucy-engine --gen-fn-mtp ./models/qwen38-flash-next-awq 7 128
 ```
 

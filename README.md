@@ -90,19 +90,33 @@ CUDA_MODULE_LOADING=EAGER LUCY_SM60_NO_FAST_MOE=1 LUCY_SERVE_MTP_K=0 ./rust/targ
   --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18091 64 131072 lucy-qwen4-35b-a3b
 ```
 
-### 125B FITQ 5.1bpw (`FITQ_T5`) & MTP + DFlash2-64K Hybrid (V100 4×32GB)
+### FITQ 5.1bpw (`FITQ_T5`), Suffix & MTP/DFlash2-64K Hybrid (V100)
 
-Overlay 5.125bpw `FITQ_T5` MoE experts from a GGUF directory onto the 125B base checkpoint to fit near-Q6/Q8 precision inside a single 4×32GB V100 island (`0 NaN`, `91.3 tok/s` No-MTP, `85.3`–`115.3 tok/s` live HTTP with MTP-4):
+Overlay 5.125bpw `FITQ_T5` MoE experts (with `cnt==2` multi-token weight reuse) from a GGUF directory onto the base checkpoint for near-Q6/Q8 precision (`0 NaN`) on both 125B TP4 and 35B TP2.
+
+**125B TP4 Live HTTP Serving (`--serve-fn`) — FITQ 5.1bpw + Suffix + MTP-3/DFlash2-64K Hybrid** (`81.82 tok/s` non-thinking / `109.40 tok/s` thinking Korean prose, `105.03 tok/s` Python code, `108.66 tok/s` Korean JSON on 4× V100-32GB, with automatic multi-slot continuous-batching fallback):
 ```bash
-LUCY_FITQ_GGUF_DIR=./models/fn-fitq-5.1bpw LUCY_SERVE_MTP_K=4 ./rust/target/release/lucy-engine \
-  --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
+LUCY_FITQ_GGUF_DIR=./models/fn-fitq-5.1bpw \
+LUCY_KV_POOL_GB=5.0 LUCY_SERVE_MTP_K=7 \
+LUCY_DFLASH2_DIR=./models/vx-p6-ko-dflash2-gen3 \
+LUCY_HYBRID_DFLASH2=1 LUCY_HYBRID_KMTP=3 LUCY_HYBRID_PROMOTE_K=3 \
+LUCY_SUFFIX_DRAFT=1 \
+  ./rust/target/release/lucy-engine --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
 ```
 
-For CLI generation with dual CUDA-Graph **MTP-3 + DFlash2-64K** hybrid handoff (`140.9 tok/s` Python code, `126.3 tok/s` Korean JSON, `77.4 tok/s` Korean prose on 4× V100-SXM2-32GB):
+**35B TP2 Live HTTP Serving (`--serve-q35-tp2`) — KO-FITQ 5.1bpw + MTP-4 + Suffix** (`115.74 tok/s` Korean prose, `127.90 tok/s` Python code, `120.55 tok/s` Korean JSON on 2× V100-32GB, `1.04M tok` paged Q8 KV pool):
+```bash
+LUCY_FITQ_GGUF_DIR=./models/qwen4-35b-ko-fitq-5.1bpw \
+LUCY_KV_POOL_GB=5 LUCY_SERVE_MTP_K=4 LUCY_SUFFIX_DRAFT=1 \
+  ./rust/target/release/lucy-engine --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18090 32 32768 lucy-qwen4-35b-a3b-tp2
+```
+
+**125B CLI Generation (`--gen-fn-mtp`) — Dual CUDA-Graph Hybrid** (`135.5 tok/s` Python code, `115.4 tok/s` Korean JSON, `83.6 tok/s` Korean prose on 4× V100-32GB):
 ```bash
 LUCY_FITQ_GGUF_DIR=./models/fn-fitq-5.1bpw \
 LUCY_DFLASH2_DIR=./models/vx-p6-ko-dflash2-gen3 \
-LUCY_HYBRID_DFLASH2=1 LUCY_HYBRID_KMTP=3 \
+LUCY_HYBRID_DFLASH2=1 LUCY_HYBRID_KMTP=3 LUCY_HYBRID_PROMOTE_K=3 \
+LUCY_SUFFIX_DRAFT=1 \
   ./rust/target/release/lucy-engine --gen-fn-mtp ./models/qwen38-flash-next-awq 7 128
 ```
 
