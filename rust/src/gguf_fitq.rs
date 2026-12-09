@@ -160,4 +160,46 @@ fn f32_to_f16_bits(v: f32) -> u16 {
             sign | ((exp as u16) << 10) | ((r >> 13) as u16)
         }
     }
+
+}
+
+impl GgufFitqIndex {
+    pub fn read_q8_0_as_f16(&self, name: &str) -> Result<Vec<u16>, String> {
+        let loc = self.tensors.get(name).ok_or_else(|| format!("missing gguf tensor {}", name))?;
+        if loc.ttype != 8 { return Err(format!("{} expected Q8_0(8), got {}", name, loc.ttype)); }
+        let nelem: usize = loc.dims.iter().map(|&d| d as usize).product();
+        let nblk = nelem / 32;
+        let bytes = nblk * 34;
+        let mut f = File::open(&loc.path).map_err(|e| format!("open {}: {}", loc.path.display(), e))?;
+        f.seek(SeekFrom::Start(loc.data_offset)).map_err(|e| format!("seek {}: {}", name, e))?;
+        let mut raw = vec![0u8; bytes];
+        f.read_exact(&mut raw).map_err(|e| format!("read {}: {}", name, e))?;
+        let f16_to_f32 = |h: u16| -> f32 {
+            let s = ((h >> 15) & 1) as u32;
+            let e = ((h >> 10) & 0x1F) as i32;
+            let m = (h & 0x3FF) as u32;
+            if e == 0 { return if m == 0 { f32::from_bits(s << 31) } else { (if s != 0 { -1.0f32 } else { 1.0f32 }) * (m as f32) * 2.0f32.powi(-24) }; }
+            if e == 31 { return f32::from_bits((s << 31) | 0x7F80_0000 | (m << 13)); }
+            f32::from_bits((s << 31) | (((e + 112) as u32) << 23) | (m << 13))
+        };
+        let f32_to_f16 = |x: f32| -> u16 {
+            let b = x.to_bits();
+            let s = ((b >> 16) & 0x8000) as u16;
+            let e = ((b >> 23) & 0xFF) as i32 - 127 + 15;
+            let m = (b >> 13) & 0x3FF;
+            if e <= 0 { s } else if e >= 31 { s | 0x7C00 } else { s | ((e as u16) << 10) | (m as u16) }
+        };
+        let mut out = vec![0u16; nelem];
+        for bi in 0..nblk {
+            let off = bi * 34;
+            let d = f16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
+            let base = bi * 32;
+            for j in 0..32 {
+                let q = raw[off + 2 + j] as i8 as f32;
+                out[base + j] = f32_to_f16(d * q);
+            }
+        }
+        Ok(out)
+    }
+
 }

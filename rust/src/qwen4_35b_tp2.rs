@@ -323,6 +323,7 @@ mod cuda_impl {
             pos: usize,
             cur_tok: i64,
             ple_prev2: [i64; 2],
+            suf_drafts: Option<Vec<i64>>,
         },
     }
 
@@ -356,6 +357,7 @@ mod cuda_impl {
         fn v100_sm70_qwen35_gqa_prep_kv_prefill_f16(qp: *const c_void, kp: *const c_void, vp: *const c_void, qn: *const c_void, kn: *const c_void, qo: *mut c_void, go: *mut c_void, kc: *mut c_void, vc: *mut c_void, s: i32, pos_off: i32, nqh: i32, nkvh: i32, hd: i32, rdim: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
         fn v100_sm70_qwen35_gqa_prefill_causal_gated_f16(q: *const c_void, g: *const c_void, kc: *const c_void, vc: *const c_void, out: *mut c_void, s: i32, pos_off: i32, nqh: i32, nkvh: i32, hd: i32, scale: f32, st: *mut c_void) -> i32;
         fn v100_sm70_repack_ct_awq_g32_to_w4a8_g128(wp: *const u32, wz: *const u32, ws: *const c_void, oqw: *mut u32, osc: *mut c_void, el: i32, k: i32, n: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_fitq_t5_moe_ep4_f16(x: *const c_void, g_t5: *const u8, u_t5: *const u8, d_t5: *const u8, ids: *const i32, ws: *const f32, y: *mut c_void, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, st: *mut c_void) -> i32;
         fn v100_sm70_w4a8_g128_moe_ep4_f16(x_f16: *const c_void, gqw: *const u32, gsc: *const c_void, uqw: *const u32, usc: *const c_void, dqw: *const u32, dsc: *const c_void, ids: *const i32, ws: *const f32, y: *mut c_void, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, st: *mut c_void) -> i32;
         fn v100_sm70_w8a16_hc_down_silu_inj_f16(x: *const c_void, di: *const c_void, ds: *const c_void, lr: *mut c_void, ii: *const c_void, isc: *const c_void, io: *mut c_void, m: i32, hc_lr: i32, hc: i32, k: i32, st: *mut c_void) -> i32;
         fn v100_sm70_w8a16_dual_linear_f16(x: *const c_void, w0: *const c_void, s0: *const c_void, y0: *mut c_void, n0: i32, w1: *const c_void, s1: *const c_void, y1: *mut c_void, n1: i32, m: i32, k: i32, st: *mut c_void) -> i32;
@@ -1378,6 +1380,12 @@ mod cuda_impl {
                 struct SrvW8Gqa { q_proj: W8Mat, k_proj: W8Mat, v_proj: W8Mat, o_proj: W8Mat, q_norm: *mut c_void, k_norm: *mut c_void }
                 enum SrvW8Attn { Gdn(SrvW8Gdn), Gqa(SrvW8Gqa) }
                 struct SrvW8Moe { router: W8Mat, sh_gate: W8Mat, sh_up: W8Mat, sh_down: W8Mat, sh_gate_scalar: *mut c_void, gate_qw: *mut u32, gate_qz: *mut u32, gate_sc: *mut c_void, up_qw: *mut u32, up_qz: *mut u32, up_sc: *mut c_void, down_qw: *mut u32, down_qz: *mut u32, down_sc: *mut c_void, is_w4a8_g128: bool }
+                let fitq_dir = std::env::var("LUCY_FITQ_GGUF_DIR").ok().filter(|v| !v.is_empty());
+                let srv_use_suffix = std::env::var("LUCY_SUFFIX_DRAFT").map(|v| v != "0").unwrap_or(true);
+                let fitq_idx: Option<crate::gguf_fitq::GgufFitqIndex> = if let Some(ref fd) = fitq_dir {
+                    if r == 0 { eprintln!("[Lucy 35B TP2 FITQ_T5] Loading 5.125bpw MoE + KO-merged lm_head from {} (suffix={})", fd, srv_use_suffix); }
+                    Some(crate::gguf_fitq::GgufFitqIndex::open(fd)?)
+                } else { None };
                 struct SrvW8Layer { ple: Option<PleGpu>, attn_hc: SrvW8Hc, attn: SrvW8Attn, mlp_hc: SrvW8Hc, moe: SrvW8Moe }
                 let load_hc_w8 = |map: &_, pref: &str, use_inj: bool, st: *mut c_void| -> Result<SrvW8Hc, String> {
                     let hc_norm = upload_u16(&read_f16_u16_vec(map, &format!("{}.hc_norm.weight", pref))?, st)?;
@@ -1448,11 +1456,23 @@ mod cuda_impl {
                     let sh_g_full = read_linear_f16(&map, &format!("{}.mlp.shared_expert.gate_proj", p))?;
                     let sh_u_full = read_linear_f16(&map, &format!("{}.mlp.shared_expert.up_proj", p))?;
                     let sh_d_full = read_linear_f16(&map, &format!("{}.mlp.shared_expert.down_proj", p))?;
-                    let use_w4a8_g128 = true;
                     let ep = format!("{}.mlp.experts", p);
-                    let (gate_qw, gate_sc) = pack_ct_experts_w4a8(&map, &ep, e_start, "gate_proj", H, MOE_INTER, st)?;
-                    let (up_qw, up_sc) = pack_ct_experts_w4a8(&map, &ep, e_start, "up_proj", H, MOE_INTER, st)?;
-                    let (down_qw, down_sc) = pack_ct_experts_w4a8(&map, &ep, e_start, "down_proj", MOE_INTER, H, st)?;
+                    let (use_w4a8_g128, gate_qw, gate_sc, up_qw, up_sc, down_qw, down_sc) = if let Some(ref fidx) = fitq_idx {
+                        let upload_raw = |raw: &[u8]| -> Result<*mut u32, String> {
+                            let d = dev_alloc(raw.len())?;
+                            unsafe { v100_sm70_memcpy_h2d(d, raw.as_ptr() as *const c_void, raw.len(), st); }
+                            Ok(d as *mut u32)
+                        };
+                        let gb = fidx.read_fitq_t5_experts(&format!("blk.{}.ffn_gate_exps.weight", l), e_start, EXPERTS_PER_RANK, MOE_INTER, H)?;
+                        let ub = fidx.read_fitq_t5_experts(&format!("blk.{}.ffn_up_exps.weight", l), e_start, EXPERTS_PER_RANK, MOE_INTER, H)?;
+                        let db = fidx.read_fitq_t5_experts(&format!("blk.{}.ffn_down_exps.weight", l), e_start, EXPERTS_PER_RANK, H, MOE_INTER)?;
+                        (false, upload_raw(&gb)?, std::ptr::null_mut(), upload_raw(&ub)?, std::ptr::null_mut(), upload_raw(&db)?, std::ptr::null_mut())
+                    } else {
+                        let (gqw, gsc) = pack_ct_experts_w4a8(&map, &ep, e_start, "gate_proj", H, MOE_INTER, st)?;
+                        let (uqw, usc) = pack_ct_experts_w4a8(&map, &ep, e_start, "up_proj", H, MOE_INTER, st)?;
+                        let (dqw, dsc) = pack_ct_experts_w4a8(&map, &ep, e_start, "down_proj", MOE_INTER, H, st)?;
+                        (true, gqw, gsc, uqw, usc, dqw, dsc)
+                    };
                     let gate_qz: *mut u32 = std::ptr::null_mut();
                     let up_qz: *mut u32 = std::ptr::null_mut();
                     let down_qz: *mut u32 = std::ptr::null_mut();
@@ -1469,9 +1489,20 @@ mod cuda_impl {
                 }
                 let final_hc = load_hc_w8_srv(&map, "model.language_model.hyper_connection_mixer", false, st)?;
                 let vocab_rank = VOCAB / 2;
-                let lm_full = read_f16_u16_vec(&map, "lm_head.weight")?;
-                let mut lm_sh = slice_rows_u16(&lm_full, H, r * vocab_rank, vocab_rank);
-                maybe_merge_lm_head_lora_shard(&mut lm_sh, r * vocab_rank, vocab_rank, H)?;
+                let mut lm_sh = if let Some(ref fidx) = fitq_idx {
+                    if fidx.tensors.contains_key("output.weight") {
+                        let lm_full = fidx.read_q8_0_as_f16("output.weight")?;
+                        slice_rows_u16(&lm_full, H, r * vocab_rank, vocab_rank)
+                    } else {
+                        let lm_full = read_f16_u16_vec(&map, "lm_head.weight")?;
+                        slice_rows_u16(&lm_full, H, r * vocab_rank, vocab_rank)
+                    }
+                } else {
+                    let lm_full = read_f16_u16_vec(&map, "lm_head.weight")?;
+                    let mut sh = slice_rows_u16(&lm_full, H, r * vocab_rank, vocab_rank);
+                    maybe_merge_lm_head_lora_shard(&mut sh, r * vocab_rank, vocab_rank, H)?;
+                    sh
+                };
                 let lm_head = upload_w8a16(&lm_sh, vocab_rank, H, st)?;
                 struct SrvMtpWeights {
                     norm_emb: *mut c_void, norm_hid: *mut c_void, fc_emb: *mut c_void, fc_hid: *mut c_void,
@@ -1749,7 +1780,21 @@ mod cuda_impl {
                     let mi = m as i32;
                     v100_sm70_w8a16_linear_f16(d_mixed, moe.router.i8p, moe.router.sc, d_router, mi, NUM_EXPERTS as i32, H as i32, st);
                     v100_sm70_qwen4_router_topk_f16(d_router, d_topk_ids, d_topk_w, mi, NUM_EXPERTS as i32, TOP_K as i32, st);
-                    if moe.is_w4a8_g128 {
+                    if moe.gate_sc.is_null() {
+                        let mut off = 0usize;
+                        while off < m {
+                            let sub = (m - off).min(512);
+                            v100_sm70_fitq_t5_moe_ep4_f16(
+                                (d_mixed as *const u8).add(off * H * 2) as *const c_void,
+                                moe.gate_qw as *const u8, moe.up_qw as *const u8, moe.down_qw as *const u8,
+                                d_topk_ids.add(off * TOP_K),
+                                d_topk_w.add(off * TOP_K),
+                                (out_buf as *mut u8).add(off * H * 2) as *mut c_void,
+                                sub as i32, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                            );
+                            off += sub;
+                        }
+                    } else if moe.is_w4a8_g128 {
                         let mut off = 0usize;
                         while off < m {
                             let sub = (m - off).min(512);
@@ -1880,6 +1925,7 @@ mod cuda_impl {
                     sampling: SamplingParams,
                     rng_state: u64,
                     has_last_hyper: bool,
+                    suffix_hist: Vec<i64>,
                 }
                 let init_rng_state = |seed: u64, salt: u64| -> u64 {
                     let x = if seed != 0 { seed } else { 0x9E37_79B9_7F4A_7C15u64 ^ salt.wrapping_mul(0xBF58_476D_1CE4_E5B9) };
@@ -2217,7 +2263,29 @@ mod cuda_impl {
                                                 } else {
                                                     st_s.ple_prev2
                                                 };
-                                                cmd = StepCmd::DecodeMtp { slot: si, pos: st_s.pos, cur_tok: st_s.cur_tok, ple_prev2: p2_before };
+                                                let mut suf_drafts: Option<Vec<i64>> = None;
+                                                if srv_use_suffix && st_s.suffix_hist.len() >= 6 {
+                                                    let sh = &st_s.suffix_hist;
+                                                    let hlen = sh.len();
+                                                    let max_n = 8usize.min(hlen - 2);
+                                                    'suf_q35: for n in (3..=max_n).rev() {
+                                                        let pat = &sh[hlen - n..hlen];
+                                                        for spos in (0..hlen - n - 1).rev() {
+                                                            if &sh[spos..spos + n] == pat {
+                                                                let avail = (hlen - 1) - (spos + n);
+                                                                if avail >= 2 {
+                                                                    let take = avail.min(mtp_k);
+                                                                    let mut sv = Vec::with_capacity(mtp_k);
+                                                                    sv.extend_from_slice(&sh[spos + n..spos + n + take]);
+                                                                    while sv.len() < mtp_k { sv.push(EOS_ID); }
+                                                                    suf_drafts = Some(sv);
+                                                                    break 'suf_q35;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                cmd = StepCmd::DecodeMtp { slot: si, pos: st_s.pos, cur_tok: st_s.cur_tok, ple_prev2: p2_before, suf_drafts };
                                                 dispatched_mtp = true;
                                             }
                                         }
@@ -2308,7 +2376,9 @@ mod cuda_impl {
                                         emitted_bytes,
                                         sampling: pf.req.sampling,
                                         rng_state,
-                                     has_last_hyper: false, });
+                                        has_last_hyper: false,
+                                        suffix_hist: { let mut sh = pf.req.prompt_ids.clone(); sh.push(nt as i64); sh },
+                                    });
                                     active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
                                 }
                             }
@@ -2523,6 +2593,7 @@ mod cuda_impl {
                                             sampling: pf.req.sampling,
                                             rng_state,
                                             has_last_hyper: true,
+                                            suffix_hist: { let mut sh = pf.req.prompt_ids.clone(); sh.push(nt as i64); sh },
                                         });
                                         active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
                                     }
@@ -2824,6 +2895,7 @@ mod cuda_impl {
                                         } else {
                                             st_s.generated.push(nt);
                                             st_s.cur_tok = nt as i64;
+                                            st_s.suffix_hist.push(nt as i64);
                                             let full_txt = tok.decode(&st_s.generated, false);
                                             let mut hit_stop = false;
                                             let mut out_txt = full_txt;
@@ -2862,7 +2934,7 @@ mod cuda_impl {
                                 active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
                             }
                         }
-                        StepCmd::DecodeMtp { slot, pos, cur_tok, ple_prev2 } => {
+                        StepCmd::DecodeMtp { slot, pos, cur_tok, ple_prev2, suf_drafts } => {
                             let mtp = srv_mtp.as_ref().unwrap();
                             let mtp_k: usize = if use_adaptive_k && mtp_k_max >= 2 { adaptive_k.current_k.min(mtp_k_max) } else { mtp_k_max };
                             let mtp_vm: usize = 1 + mtp_k;
@@ -3015,15 +3087,21 @@ mod cuda_impl {
                                     best
                                 } else { 0 }
                             };
-                            let mut drafts = Vec::with_capacity(mtp_k);
-                            let mut d_tok = cur_tok;
-                            let slot_last_h = unsafe { (d_last_hyper_slots as *const u8).add(slot * HC_H * 2) as *const c_void };
-                            for k in 0..mtp_k {
-                                let in_h = if k == 0 { slot_last_h } else { d_hyper as *const c_void };
-                                let dt = run_mtp_step_srv(d_tok, in_h, mtp_kv_pos + k, true, &mut ar_step);
-                                drafts.push(dt as i64);
-                                d_tok = dt as i64;
-                            }
+                            let used_suf = suf_drafts.is_some();
+                            let drafts: Vec<i64> = if let Some(sv) = suf_drafts {
+                                sv
+                            } else {
+                                let mut dv = Vec::with_capacity(mtp_k);
+                                let mut d_tok = cur_tok;
+                                let slot_last_h = unsafe { (d_last_hyper_slots as *const u8).add(slot * HC_H * 2) as *const c_void };
+                                for k in 0..mtp_k {
+                                    let in_h = if k == 0 { slot_last_h } else { d_hyper as *const c_void };
+                                    let dt = run_mtp_step_srv(d_tok, in_h, mtp_kv_pos + k, true, &mut ar_step);
+                                    dv.push(dt as i64);
+                                    d_tok = dt as i64;
+                                }
+                                dv
+                            };
                             let ple_st_bytes = 9 * HC_H * 2;
                             let gdn_c_bytes = 3 * GDN_CONV_CH_RANK * 2;
                             let gdn_r_bytes = GDN_NVH_RANK * 128 * 128 * 4;
@@ -3331,13 +3409,18 @@ mod cuda_impl {
                                     }
                                 }
                             }
-                            for aj in 0..n_accept {
-                                let h_ptr = unsafe { (mtp.d_verify_hyper as *const u8).add(aj * HC_H * 2) as *const c_void };
-                                run_mtp_step_srv(drafts[aj], h_ptr, mtp_kv_pos + aj, false, &mut ar_step);
+                            if !used_suf {
+                                for aj in 0..n_accept {
+                                    let h_ptr = unsafe { (mtp.d_verify_hyper as *const u8).add(aj * HC_H * 2) as *const c_void };
+                                    run_mtp_step_srv(drafts[aj], h_ptr, mtp_kv_pos + aj, false, &mut ar_step);
+                                }
+                                mtp_kv_pos += n_accept + 1;
+                            } else {
+                                mtp_kv_owner = None;
+                                mtp_kv_pos = 0;
                             }
                             unsafe { v100_sm70_stream_sync(st); }
-                            if use_adaptive_k && mtp_k_max >= 2 { adaptive_k.observe_step(mtp_k, n_accept, 1); }
-                            mtp_kv_pos += n_accept + 1;
+                            if !used_suf && use_adaptive_k && mtp_k_max >= 2 { adaptive_k.observe_step(mtp_k, n_accept, 1); }
                             if r == 0 {
                                 let mut remove_slot = false;
                                 if let Some(st_s) = active_slots[slot].as_mut() {
@@ -3358,6 +3441,7 @@ mod cuda_impl {
                                         }
                                         st_s.generated.push(nt);
                                         st_s.cur_tok = nt as i64;
+                                        st_s.suffix_hist.push(nt as i64);
                                         let full_txt = tok.decode(&st_s.generated, false);
                                         let mut hit_stop = false;
                                         let mut out_txt = full_txt;
