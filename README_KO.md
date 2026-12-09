@@ -29,41 +29,63 @@
 
 ## 빌드 방법
 
-### Tesla V100 SXM2 / NVLink (`sm_70`)
+환경에 맞는 프로필 하나만 지정해 CUDA 라이브러리와 Rust 바이너리를 한 번에 빌드할 수 있습니다.
+
 ```bash
-cd cuda && ./build_sm70.sh
-cd ../rust && cargo build --release --features cuda
+# V100 SXM2 / NVLink (sm_70 — TP4 / TP4×2)
+./build.sh v100-nvlink
+
+# V100 PCIe (NVLink 없음, sm_70 + PCIe DDIO — TP2 / TP2×2 / TP2×4)
+./build.sh v100-pcie
+
+# P100 PCIe (sm_60 + PCIe DDIO — TP2 / TP2×2)
+./build.sh p100
 ```
 
-### Tesla V100 PCIe (`sm_70`, NVLink 없는 2장 구성)
-```bash
-cd cuda && ./build_sm70_pcie.sh
-cd ../rust && cargo build --release --features cuda
-```
+## 하드웨어 구성별 권장 옵션
 
-### Tesla P100 (`sm_60`)
-```bash
-cd cuda && ./build_sm60.sh
-cd ../rust && cargo build --release --features cuda
-```
+| 하드웨어 구성 | 빌드 프로필 | 모델 | 병렬·섬 구성 | 권장 옵션 |
+| --- | --- | --- | --- | --- |
+| **V100 SXM2 8×32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4 × 2` (`0` + `1`) | `--serve-fn`, `LUCY_SERVE_MTP_K=4` |
+| **V100 SXM2 8×32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP4 × 2` (`0` + `1`) | `--serve-q35`, `LUCY_SERVE_MTP_K=3` |
+| **V100 SXM2 4×32GB** | `v100-nvlink` | 125B 또는 35B | `TP4` (`0`) | `--serve-fn` / `--serve-q35` |
+| **V100 PCIe 2×16GB / 2×32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` (`0,1`) | `--serve-q35-tp2`, `LUCY_SERVE_MTP_K=3` |
+| **V100 PCIe 4×16GB / 4×32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2 × 2` (`0,1` + `2,3`) | `--serve-q35-tp2`, `LUCY_SERVE_MTP_K=3` |
+| **V100 8×32GB (다중 섬)** | `v100-pcie` | Qwen4-35B-A3B | `TP2 × 4` (`0,1`..`6,7`) | `--serve-q35-tp2`, `LUCY_SERVE_MTP_K=3` |
+| **P100 PCIe 2×16GB / 4×16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2 × 2` | `--serve-q35-tp2`, `LUCY_SM60_NO_FAST_MOE=1`, `LUCY_SERVE_MTP_K=0` (코드는 `3`) |
 
 ## 실행 예시
 
-### V100 TP4 서빙 (125B)
+전체 CLI 옵션과 환경변수는 `./rust/target/release/lucy-engine --help`로 확인할 수 있습니다.
+
+### V100 SXM2 TP4 서빙 (125B — 1섬 또는 2섬)
 ```bash
-LD_LIBRARY_PATH=./cuda/build ./rust/target/release/lucy-engine   --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
+# 섬 0 (GPU 0-3)
+LUCY_SERVE_MTP_K=4 ./rust/target/release/lucy-engine \
+  --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
+
+# 섬 1 (GPU 4-7, 8장 환경에서 추가 실행)
+LUCY_SERVE_MTP_K=4 ./rust/target/release/lucy-engine \
+  --serve-fn ./models/qwen38-flash-next-awq 1 0.0.0.0:18090 64 131072 lucy-qwen4-flash-next
 ```
 
-### V100 PCIe TP2 서빙 (35B, 16GB×2 또는 32GB×2)
+### V100 PCIe / 멀티 섬 TP2 서빙 (35B — 섬당 2장)
 ```bash
-CUDA_MODULE_LOADING=EAGER LUCY_SERVE_MTP_K=3 LD_LIBRARY_PATH=./cuda/build ./rust/target/release/lucy-engine \
+# 섬 A (GPU 0,1)
+CUDA_MODULE_LOADING=EAGER LUCY_SERVE_MTP_K=3 ./rust/target/release/lucy-engine \
   --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18091 64 131072 lucy-qwen4-35b-a3b
-```
-> DDIO AllReduce 지연 시간을 최소화하려면 두 장을 같은 CPU 소켓(같은 PCIe 루트/스위치)에 장착하는 것을 권장합니다. `sm_70`에서는 `LUCY_SM60_NO_FAST_MOE=1`을 넣지 않아도 됩니다.
 
-### P100 TP2 서빙 (35B)
+# 섬 B (GPU 2,3 — 4장/8장 환경에서는 4,5 / 6,7로 포트만 달리해 추가 실행)
+CUDA_MODULE_LOADING=EAGER LUCY_SERVE_MTP_K=3 ./rust/target/release/lucy-engine \
+  --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 2,3 0.0.0.0:18092 64 131072 lucy-qwen4-35b-a3b
+```
+> DDIO AllReduce 지연 시간을 최소화하려면 2장씩 같은 CPU 소켓(같은 PCIe 루트/스위치)에 묶는 것을 권장합니다. `sm_70`에서는 `LUCY_SM60_NO_FAST_MOE=1`을 넣지 않아도 됩니다.
+
+### P100 PCIe TP2 서빙 (35B — 섬당 2장)
 ```bash
-CUDA_MODULE_LOADING=EAGER LUCY_SM60_NO_FAST_MOE=1 LUCY_SERVE_MTP_K=0 LD_LIBRARY_PATH=./cuda/build ./rust/target/release/lucy-engine   --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18091 64 131072 lucy-qwen4-35b-a3b
+# 섬 A (GPU 0,1)
+CUDA_MODULE_LOADING=EAGER LUCY_SM60_NO_FAST_MOE=1 LUCY_SERVE_MTP_K=0 ./rust/target/release/lucy-engine \
+  --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18091 64 131072 lucy-qwen4-35b-a3b
 ```
 
 ## 라이선스

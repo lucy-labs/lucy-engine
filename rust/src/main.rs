@@ -10,6 +10,29 @@ use lucy_engine::tokenizer::{format_qwen3_chat, BpeTokenizer, ChatMessage};
 
 fn main() {
     let cli_args: Vec<String> = std::env::args().collect();
+    if cli_args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("Lucy Engine — Pure-Rust + CUDA (sm_70 / sm_60) LLM Inference Engine");
+        println!();
+        println!("Serving (OpenAI-compatible HTTP API):");
+        println!("  --serve-fn <model_dir> <island(0|1)|g0,g1,g2,g3> <bind> <max_slots> <max_seq> <model_name>");
+        println!("      Qwen3.8-Flash-Next 125B (TP4, 4x 32GB GPUs)");
+        println!("  --serve-q35 <model_dir> <island(0|1)|g0,g1,g2,g3> <bind> <max_slots> <max_seq> <model_name>");
+        println!("      Qwen4-35B-A3B (TP4, 4 GPUs)");
+        println!("  --serve-q35-tp2 <model_dir> <g0,g1> <bind> <max_slots> <max_seq> <model_name>");
+        println!("      Qwen4-35B-A3B (TP2, 2 GPUs — V100 PCIe/SXM2 or P100, run multiple instances for TP2x2 / TP2x4)");
+        println!();
+        println!("CLI Generation:");
+        println!("  --gen-fn-mtp <model_dir> [mtp_k=3] [max_tokens=64]");
+        println!("  --gen-q35-mtp <model_dir> [mtp_k=5] [max_tokens=64]");
+        println!("  --gen-q35-tp2 <model_dir> [mtp_k=3] [max_tokens=128]   (set LUCY_DEVS=0,1)");
+        println!("  --gen-q35-tp1 <model_dir> [mtp_k=0] [max_tokens=128]");
+        println!();
+        println!("Key Environment Variables:");
+        println!("  LUCY_SERVE_MTP_K=<0..5>        MTP draft tokens (default: 4 for TP4, 3 for V100 TP2, 0 for P100 prose)");
+        println!("  LUCY_SM60_NO_FAST_MOE=1        Required on P100 (sm_60); omit on V100 (sm_70)");
+        println!("  CUDA_MODULE_LOADING=EAGER      Recommended for TP2 / multi-island startup");
+        return;
+    }
     if let Some(pos) = cli_args.iter().position(|a| a == "--serve-q35-tp2") {
         let dir = cli_args.get(pos + 1).map(|s| s.as_str()).unwrap_or("./models/qwen4-35b-a3b-awq");
         let devs_s = cli_args.get(pos + 2).map(|s| s.as_str()).unwrap_or("0,1");
@@ -31,24 +54,36 @@ fn main() {
     }
     if let Some(pos) = cli_args.iter().position(|a| a == "--serve-q35") {
         let dir = cli_args.get(pos + 1).map(|s| s.as_str()).unwrap_or("./models/qwen4-35b-a3b-awq");
-        let island: usize = cli_args.get(pos + 2).and_then(|s| s.parse().ok()).unwrap_or(1);
+        let island_s = cli_args.get(pos + 2).map(|s| s.as_str()).unwrap_or("1");
+        let ps: Vec<i32> = island_s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        let (island, devs) = if ps.len() == 4 {
+            (if ps[0] >= 4 { 1usize } else { 0usize }, [ps[0], ps[1], ps[2], ps[3]])
+        } else {
+            let idx = island_s.parse::<usize>().unwrap_or(1);
+            (idx, if idx == 0 { [0, 1, 2, 3] } else { [4, 5, 6, 7] })
+        };
         let bind = cli_args.get(pos + 3).map(|s| s.as_str()).unwrap_or(if island == 0 { "0.0.0.0:18089" } else { "0.0.0.0:18090" });
         let max_slots: usize = cli_args.get(pos + 4).and_then(|s| s.parse().ok()).unwrap_or(64);
         let max_seq: usize = cli_args.get(pos + 5).and_then(|s| s.parse().ok()).unwrap_or(8192);
         let model_name = cli_args.get(pos + 6).map(|s| s.as_str()).unwrap_or("lucy-qwen4-35b-a3b");
-        let devs = if island == 0 { [0, 1, 2, 3] } else { [4, 5, 6, 7] };
         #[cfg(feature = "cuda")]
         if let Err(e) = lucy_engine::qwen4_35b_tp4::run_q35_tp4_serve(dir, devs, bind, model_name, max_slots, max_seq) { eprintln!("ERR: {}", e); std::process::exit(1); }
         return;
     }
     if let Some(pos) = cli_args.iter().position(|a| a == "--serve-fn") {
         let dir = cli_args.get(pos + 1).map(|s| s.as_str()).unwrap_or("./models/qwen4-moe-awq-g32");
-        let island: usize = cli_args.get(pos + 2).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let island_s = cli_args.get(pos + 2).map(|s| s.as_str()).unwrap_or("0");
+        let ps: Vec<i32> = island_s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        let (island, devs) = if ps.len() == 4 {
+            (if ps[0] >= 4 { 1usize } else { 0usize }, [ps[0], ps[1], ps[2], ps[3]])
+        } else {
+            let idx = island_s.parse::<usize>().unwrap_or(0);
+            (idx, if idx == 0 { [0, 1, 2, 3] } else { [4, 5, 6, 7] })
+        };
         let bind = cli_args.get(pos + 3).map(|s| s.as_str()).unwrap_or(if island == 0 { "0.0.0.0:18089" } else { "0.0.0.0:18090" });
         let max_slots: usize = cli_args.get(pos + 4).and_then(|s| s.parse().ok()).unwrap_or(64);
         let max_seq: usize = cli_args.get(pos + 5).and_then(|s| s.parse().ok()).unwrap_or(8192);
         let model_name = cli_args.get(pos + 6).map(|s| s.as_str()).unwrap_or("lucy-qwen4-flash-next");
-        let devs = if island == 0 { [0, 1, 2, 3] } else { [4, 5, 6, 7] };
         #[cfg(feature = "cuda")]
         if let Err(e) = lucy_engine::fn_qwen4_tp4::run_fn_tp4_serve(dir, devs, bind, model_name, max_slots, max_seq) { eprintln!("ERR: {}", e); std::process::exit(1); }
         return;

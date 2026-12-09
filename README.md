@@ -31,41 +31,63 @@ All runs verified at `0 NaN` and `0` corrupt outputs.
 
 ## Build
 
-### Tesla V100 SXM2 / NVLink (`sm_70`)
+Use the unified build script to compile both the CUDA library and the Rust binary with the matching interconnect profile:
+
 ```bash
-cd cuda && ./build_sm70.sh
-cd ../rust && cargo build --release --features cuda
+# V100 SXM2 / NVLink (sm_70 — TP4 / TP4x2)
+./build.sh v100-nvlink
+
+# V100 PCIe without NVLink (sm_70 + PCIe DDIO — TP2 / TP2x2 / TP2x4)
+./build.sh v100-pcie
+
+# P100 PCIe (sm_60 + PCIe DDIO — TP2 / TP2x2)
+./build.sh p100
 ```
 
-### Tesla V100 PCIe (`sm_70`, TP2 without NVLink)
-```bash
-cd cuda && ./build_sm70_pcie.sh
-cd ../rust && cargo build --release --features cuda
-```
+## Configuration Matrix
 
-### Tesla P100 (`sm_60`)
-```bash
-cd cuda && ./build_sm60.sh
-cd ../rust && cargo build --release --features cuda
-```
+| Hardware Setup | Build Profile | Model | Mode / Islands | Recommended Flags |
+| --- | --- | --- | --- | --- |
+| **V100 SXM2 8×32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4 × 2` (`0` + `1`) | `--serve-fn`, `LUCY_SERVE_MTP_K=4` |
+| **V100 SXM2 8×32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP4 × 2` (`0` + `1`) | `--serve-q35`, `LUCY_SERVE_MTP_K=3` |
+| **V100 SXM2 4×32GB** | `v100-nvlink` | 125B or 35B | `TP4` (`0`) | `--serve-fn` / `--serve-q35` |
+| **V100 PCIe 2×16GB / 2×32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` (`0,1`) | `--serve-q35-tp2`, `LUCY_SERVE_MTP_K=3` |
+| **V100 PCIe 4×16GB / 4×32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2 × 2` (`0,1` + `2,3`) | `--serve-q35-tp2`, `LUCY_SERVE_MTP_K=3` |
+| **V100 8×32GB (High Concurrency)** | `v100-pcie` | Qwen4-35B-A3B | `TP2 × 4` (`0,1`..`6,7`) | `--serve-q35-tp2`, `LUCY_SERVE_MTP_K=3` |
+| **P100 PCIe 2×16GB / 4×16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2 × 2` | `--serve-q35-tp2`, `LUCY_SM60_NO_FAST_MOE=1`, `LUCY_SERVE_MTP_K=0` (or `3` for code) |
 
 ## Run
 
-### V100 TP4 Serving (125B)
+Run `./rust/target/release/lucy-engine --help` to see all CLI modes and environment variables.
+
+### V100 SXM2 TP4 Serving (125B — 1 or 2 Islands)
 ```bash
-LD_LIBRARY_PATH=./cuda/build ./rust/target/release/lucy-engine   --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
+# Island 0 (GPUs 0-3)
+LUCY_SERVE_MTP_K=4 ./rust/target/release/lucy-engine \
+  --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
+
+# Island 1 (GPUs 4-7, optional second island)
+LUCY_SERVE_MTP_K=4 ./rust/target/release/lucy-engine \
+  --serve-fn ./models/qwen38-flash-next-awq 1 0.0.0.0:18090 64 131072 lucy-qwen4-flash-next
 ```
 
-### V100 PCIe TP2 Serving (35B, 16GB×2 or 32GB×2)
+### V100 PCIe / Multi-Island TP2 Serving (35B — 2 GPUs per Island)
 ```bash
-CUDA_MODULE_LOADING=EAGER LUCY_SERVE_MTP_K=3 LD_LIBRARY_PATH=./cuda/build ./rust/target/release/lucy-engine \
+# Island A (GPUs 0,1)
+CUDA_MODULE_LOADING=EAGER LUCY_SERVE_MTP_K=3 ./rust/target/release/lucy-engine \
   --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18091 64 131072 lucy-qwen4-35b-a3b
-```
-> Place both PCIe V100 cards on the same CPU socket / PCIe root for lowest DDIO AllReduce latency. `LUCY_SM60_NO_FAST_MOE=1` is not needed on `sm_70`.
 
-### P100 TP2 Serving (35B)
+# Island B (GPUs 2,3 — add more processes for 4,5 / 6,7 on 4- or 8-GPU hosts)
+CUDA_MODULE_LOADING=EAGER LUCY_SERVE_MTP_K=3 ./rust/target/release/lucy-engine \
+  --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 2,3 0.0.0.0:18092 64 131072 lucy-qwen4-35b-a3b
+```
+> Place each 2-GPU pair on the same CPU socket / PCIe root for lowest DDIO AllReduce latency. `LUCY_SM60_NO_FAST_MOE=1` is not needed on `sm_70`.
+
+### P100 PCIe TP2 Serving (35B — 2 GPUs per Island)
 ```bash
-CUDA_MODULE_LOADING=EAGER LUCY_SM60_NO_FAST_MOE=1 LUCY_SERVE_MTP_K=0 LD_LIBRARY_PATH=./cuda/build ./rust/target/release/lucy-engine   --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18091 64 131072 lucy-qwen4-35b-a3b
+# Island A (GPUs 0,1)
+CUDA_MODULE_LOADING=EAGER LUCY_SM60_NO_FAST_MOE=1 LUCY_SERVE_MTP_K=0 ./rust/target/release/lucy-engine \
+  --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18091 64 131072 lucy-qwen4-35b-a3b
 ```
 
 ## License
