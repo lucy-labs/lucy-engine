@@ -746,3 +746,173 @@ v100_status_t v100_sm70_p2p128_hc_inject_2048_smallm_graph(
 }
 #include "w4a8_dense_v15.cuh"
 #include "v15_fusion.cuh"
+
+__global__ void sm70_dflash2_dyn_conv_f32_to_f16_kernel(
+    const __half* __restrict__ x,
+    const float* __restrict__ dyn,
+    const __half* __restrict__ base,
+    __half* __restrict__ out,
+    int32_t B, int32_t H, int32_t gs, int32_t dyn_stride, int32_t dyn_off
+) {
+    int32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    int32_t b = blockIdx.y;
+    if (b >= B || d >= H) return;
+    int32_t groups = H / gs;
+    int32_t g = d / gs;
+    const float* drow = dyn + (size_t)b * dyn_stride + dyn_off;
+    float k0 = __half2float(base[d]) + drow[g];
+    float v0 = __half2float(x[(size_t)b * H + d]);
+    float acc = k0 * v0;
+    if (b > 0) {
+        float k1 = __half2float(base[H + d]) + drow[groups + g];
+        float v1 = __half2float(x[(size_t)(b - 1) * H + d]);
+        acc = fmaf(k1, v1, acc);
+    }
+    out[(size_t)b * H + d] = __float2half(acc);
+}
+
+__global__ void sm70_dflash2_dyn_conv_f32_add_f32_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ dyn,
+    const __half* __restrict__ base,
+    float* __restrict__ residual_io,
+    int32_t B, int32_t H, int32_t gs, int32_t dyn_stride, int32_t dyn_off
+) {
+    int32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    int32_t b = blockIdx.y;
+    if (b >= B || d >= H) return;
+    int32_t groups = H / gs;
+    int32_t g = d / gs;
+    const float* drow = dyn + (size_t)b * dyn_stride + dyn_off;
+    float k0 = __half2float(base[d]) + drow[g];
+    float acc = k0 * x[(size_t)b * H + d];
+    if (b > 0) {
+        float k1 = __half2float(base[H + d]) + drow[groups + g];
+        acc = fmaf(k1, x[(size_t)(b - 1) * H + d], acc);
+    }
+    if (isfinite(acc)) residual_io[(size_t)b * H + d] += acc;
+}
+
+__global__ void sm70_dflash2_swiglu_f16_kernel(
+    const __half* __restrict__ gate, const __half* __restrict__ up, __half* __restrict__ out, int32_t n
+) {
+    int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float g = __half2float(gate[i]);
+        float u = __half2float(up[i]);
+        float s = g / (1.0f + __expf(-g));
+        out[i] = __float2half(s * u);
+    }
+}
+
+__global__ void sm70_dflash2_topk16_stage1_kernel(
+    const __half* __restrict__ logits, int32_t V, const int32_t* __restrict__ vocab_map,
+    float* __restrict__ part_v, int32_t* __restrict__ part_i, int32_t n_parts
+) {
+    int32_t part = blockIdx.x;
+    int32_t b = blockIdx.y;
+    int32_t tid = threadIdx.x;
+    int32_t lane = tid & 31, wid = tid >> 5;
+    int32_t chunk = (V + n_parts - 1) / n_parts;
+    int32_t start = part * chunk;
+    int32_t end = start + chunk; if (end > V) end = V;
+    const __half* row = logits + (size_t)b * V;
+    __shared__ float s_bv[8];
+    __shared__ int32_t s_bi[8];
+    __shared__ int32_t s_picked[16];
+    for (int k = 0; k < 16; ++k) {
+        float bv = -1e30f; int32_t bi = -1;
+        for (int32_t i = start + tid; i < end; i += 256) {
+            bool skip = false;
+            for (int p = 0; p < k; ++p) { if (s_picked[p] == i) { skip = true; break; } }
+            if (skip) continue;
+            float v = __half2float(row[i]);
+            if (v > bv) { bv = v; bi = i; }
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { s_bv[wid] = bv; s_bi[wid] = bi; }
+        __syncthreads();
+        if (tid == 0) {
+            float fbv = s_bv[0]; int32_t fbi = s_bi[0];
+            for (int w = 1; w < 8; ++w) {
+                if (s_bv[w] > fbv || (s_bv[w] == fbv && s_bi[w] < fbi)) { fbv = s_bv[w]; fbi = s_bi[w]; }
+            }
+            s_picked[k] = fbi;
+            size_t out_idx = ((size_t)b * n_parts + part) * 16 + k;
+            part_v[out_idx] = fbv;
+            part_i[out_idx] = (fbi >= 0) ? (vocab_map ? vocab_map[fbi] : fbi) : -1;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void sm70_dflash2_topk16_stage2_kernel(
+    const float* __restrict__ part_v, const int32_t* __restrict__ part_i,
+    float* __restrict__ top_v, int32_t* __restrict__ top_i, int32_t n_parts
+) {
+    int32_t b = blockIdx.x;
+    int32_t tid = threadIdx.x;
+    int32_t total = n_parts * 16;
+    const float* pv = part_v + (size_t)b * total;
+    const int32_t* pi = part_i + (size_t)b * total;
+    __shared__ float s_v[256];
+    __shared__ int32_t s_i[256];
+    if (tid < total) { s_v[tid] = pv[tid]; s_i[tid] = pi[tid]; }
+    else { s_v[tid] = -1e30f; s_i[tid] = -1; }
+    __syncthreads();
+    if (tid == 0) {
+        for (int k = 0; k < 16; ++k) {
+            float bv = -1e30f; int32_t bidx = 0;
+            for (int j = 0; j < total; ++j) {
+                if (s_v[j] > bv) { bv = s_v[j]; bidx = j; }
+            }
+            top_v[(size_t)b * 16 + k] = bv;
+            top_i[(size_t)b * 16 + k] = s_i[bidx];
+            s_v[bidx] = -1e30f;
+        }
+    }
+}
+
+extern "C" {
+v100_status_t v100_sm70_dflash2_dyn_conv_f32_to_f16(
+    const void* x, const float* dyn, const void* base, void* out,
+    int32_t B, int32_t H, int32_t gs, int32_t dyn_stride, int32_t dyn_off, void* st
+) {
+    dim3 g((H + 255) / 256, B);
+    sm70_dflash2_dyn_conv_f32_to_f16_kernel<<<g, 256, 0, static_cast<cudaStream_t>(st)>>>(
+        (const __half*)x, dyn, (const __half*)base, (__half*)out, B, H, gs, dyn_stride, dyn_off);
+    return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+}
+v100_status_t v100_sm70_dflash2_dyn_conv_f32_add_f32(
+    const float* x, const float* dyn, const void* base, float* residual_io,
+    int32_t B, int32_t H, int32_t gs, int32_t dyn_stride, int32_t dyn_off, void* st
+) {
+    dim3 g((H + 255) / 256, B);
+    sm70_dflash2_dyn_conv_f32_add_f32_kernel<<<g, 256, 0, static_cast<cudaStream_t>(st)>>>(
+        x, dyn, (const __half*)base, residual_io, B, H, gs, dyn_stride, dyn_off);
+    return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+}
+v100_status_t v100_sm70_dflash2_swiglu_f16(
+    const void* gate, const void* up, void* out, int32_t n, void* st
+) {
+    sm70_dflash2_swiglu_f16_kernel<<<(n + 255) / 256, 256, 0, static_cast<cudaStream_t>(st)>>>(
+        (const __half*)gate, (const __half*)up, (__half*)out, n);
+    return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+}
+v100_status_t v100_sm70_dflash2_topk16_mapped_f16(
+    const void* logits, int32_t V, const int32_t* vocab_map,
+    float* part_v, int32_t* part_i, float* top_v, int32_t* top_i, int32_t B, void* st
+) {
+    const int32_t n_parts = 16;
+    cudaStream_t cst = static_cast<cudaStream_t>(st);
+    sm70_dflash2_topk16_stage1_kernel<<<dim3(n_parts, B), 256, 0, cst>>>(
+        (const __half*)logits, V, vocab_map, part_v, part_i, n_parts);
+    sm70_dflash2_topk16_stage2_kernel<<<B, 256, 0, cst>>>(part_v, part_i, top_v, top_i, n_parts);
+    return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+}
+}
+

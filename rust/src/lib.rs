@@ -334,3 +334,4 @@ pub mod qwen4_35b_tp4;
 pub mod qwen4_35b_tp1;
 
 pub mod qwen4_35b_tp2;
+pub mod gguf_fitq;

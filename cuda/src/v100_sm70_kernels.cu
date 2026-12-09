@@ -3816,3 +3816,4 @@ v100_status_t v100_sm70_awq_g32_expert_gemv_f16(
 
 #include "paged_kv_q8.cuh"
 #include "lucy_v14_kernels.cuh"
+#include "qwen4_moe_fitq_t5.cuh"

@@ -88,6 +88,22 @@ CUDA_MODULE_LOADING=EAGER LUCY_SM60_NO_FAST_MOE=1 LUCY_SERVE_MTP_K=0 ./rust/targ
   --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18091 64 131072 lucy-qwen4-35b-a3b
 ```
 
+### 125B FITQ 5.1bpw (`FITQ_T5`) 및 MTP + DFlash2-64K 하이브리드 (V100 4×32GB)
+
+GGUF 디렉터리의 5.125bpw `FITQ_T5` MoE 가중치를 125B 기본 체크포인트에 오버레이하면 V100 1섬(4장 128GB) 안에 Q6~Q8에 근접한 정밀도로 수납할 수 있습니다(`0 NaN`, No-MTP `91.3 tok/s`, MTP-4 서빙 한국어 `85.3` / 코드 `115.3 tok/s`):
+```bash
+LUCY_FITQ_GGUF_DIR=./models/fn-fitq-5.1bpw LUCY_SERVE_MTP_K=4 ./rust/target/release/lucy-engine \
+  --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
+```
+
+CLI 생성에서 이중 CUDA Graph 기반 **MTP-3 + DFlash2-64K** 하이브리드 핸드오프를 함께 켜면 V100 4장 기준으로 파이썬 코드 `140.9 tok/s`, 한국어 JSON `126.3 tok/s`, 한국어 산문 `77.4 tok/s`까지 가속됩니다:
+```bash
+LUCY_FITQ_GGUF_DIR=./models/fn-fitq-5.1bpw \
+LUCY_DFLASH2_DIR=./models/vx-p6-ko-dflash2-gen3 \
+LUCY_HYBRID_DFLASH2=1 LUCY_HYBRID_KMTP=3 \
+  ./rust/target/release/lucy-engine --gen-fn-mtp ./models/qwen38-flash-next-awq 7 128
+```
+
 ## 라이선스
 
 MIT

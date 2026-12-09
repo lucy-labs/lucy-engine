@@ -372,7 +372,7 @@ pub fn audit_fn_full_cpu_only(model_dir: &str) -> Result<(), String> {
 
     let exp_gib = expert_bytes_per_rank as f64 / (1024.0 * 1024.0 * 1024.0);
     let non_gib = non_expert_bytes_per_rank as f64 / (1024.0 * 1024.0 * 1024.0);
-    println!("=== [Lucy v1.5 QwenNext-Flash 풀 사전 검증 (CPU 전용 · GPU 0% 터치)] ===");
+    println!("=== [Lucy v1.1 QwenNext-Flash 풀 사전 검증 (CPU 전용 · GPU 0% 터치)] ===");
     println!("  체크포인트 텐서 수     : {}", map.len());
     println!("  필수 텐서 누락         : {} 개", missing.len());
     if !missing.is_empty() {
@@ -528,6 +528,12 @@ mod cuda_rt {
             out_qw: *mut u32, out_sc: *mut c_void,
             e_local: i32, k: i32, n: i32, st: *mut c_void,
         ) -> i32;
+        fn v100_sm70_fitq_t5_moe_ep4_f16(
+            x: *const c_void,
+            gt5: *const u8, ut5: *const u8, dt5: *const u8,
+            topk_ids: *const i32, topk_w: *const f32, y: *mut c_void,
+            m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, st: *mut c_void,
+        ) -> i32;
         fn v100_sm70_w4a8_g128_moe_ep4_f16(
             x_f16: *const c_void,
             gate_qw: *const u32, gate_sc: *const c_void,
@@ -557,6 +563,12 @@ mod cuda_rt {
         fn v100_sm70_dflash2_rmsnorm_f32_to_f16(x: *const f32, w: *const c_void, y: *mut c_void, b: i32, h: i32, eps: f32, st: *mut c_void) -> i32;
         fn v100_sm70_dflash2_add_f16_to_f32(dst: *mut f32, src: *const c_void, n: i32, st: *mut c_void) -> i32;
         fn v100_sm70_dflash2_f16_to_f32(src: *const c_void, dst: *mut f32, n: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_f16_linear_f32_out(x: *const c_void, w: *const c_void, y: *mut f32, m: i32, n: i32, k: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_f16_linear_tc_f16(x: *const c_void, w: *const c_void, y: *mut c_void, m: i32, n: i32, k: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_dflash2_dyn_conv_f32_to_f16(x: *const c_void, dyn_p: *const f32, base: *const c_void, out: *mut c_void, b: i32, h: i32, gs: i32, dyn_stride: i32, dyn_off: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_dflash2_dyn_conv_f32_add_f32(x: *const f32, dyn_p: *const f32, base: *const c_void, res: *mut f32, b: i32, h: i32, gs: i32, dyn_stride: i32, dyn_off: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_dflash2_swiglu_f16(gate: *const c_void, up: *const c_void, out: *mut c_void, n: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_dflash2_topk16_mapped_f16(logits: *const c_void, v: i32, vmap: *const i32, part_v: *mut f32, part_i: *mut i32, top_v: *mut f32, top_i: *mut i32, b: i32, st: *mut c_void) -> i32;
 
         fn v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8_splitk(
             q: *const c_void, g: *const c_void,
@@ -1623,6 +1635,8 @@ mod cuda_rt {
         }).unwrap_or([0i32, 1, 2, 3]);
         let dflash2_dir: Option<String> = std::env::var("LUCY_DFLASH2_DIR").ok().filter(|v| !v.is_empty());
         let use_dflash2 = dflash2_dir.is_some() && k_draft > 0;
+        let hybrid_df = use_dflash2 && std::env::var("LUCY_HYBRID_DFLASH2").ok().as_deref() == Some("1");
+        let k_mtp: usize = std::env::var("LUCY_HYBRID_KMTP").ok().and_then(|v| v.parse().ok()).unwrap_or(3usize).min(k_draft.max(1));
         let df_map: Option<Arc<HashMap<String, TensorLoc>>> = if let Some(ref dd) = dflash2_dir {
             Some(Arc::new(index_model_dir(Path::new(dd))?))
         } else { None };
@@ -1679,7 +1693,7 @@ mod cuda_rt {
             let map = Arc::clone(&map); let ple_host = Arc::clone(&ple_host);
             let embed_host = Arc::clone(&embed_host); let tok = Arc::clone(&tok);
             let bar = Arc::clone(&bar); let argmax_slots = Arc::clone(&argmax_slots);
-            let df_map = df_map.as_ref().map(Arc::clone);
+            let df_map = df_map.as_ref().map(Arc::clone); let dflash2_dir = dflash2_dir.clone();
             let df_sel_a = Arc::clone(&df_sel_a); let df_sel_b = Arc::clone(&df_sel_b);
             let df_out_shared = Arc::clone(&df_out_shared); let df_hp_shared = Arc::clone(&df_hp_shared);
             let df_topk_vals = Arc::clone(&df_topk_vals); let df_topk_ids = Arc::clone(&df_topk_ids);
@@ -1764,30 +1778,45 @@ mod cuda_rt {
                     let sh_g_full = read_f16_u16_vec(&map, &format!("{}.mlp.shared_expert.gate_proj.weight", p))?;
                     let sh_u_full = read_f16_u16_vec(&map, &format!("{}.mlp.shared_expert.up_proj.weight", p))?;
                     let sh_d_full = read_f16_u16_vec(&map, &format!("{}.mlp.shared_expert.down_proj.weight", p))?;
-                    let use_w4a8_b = std::env::var("LUCY_MOE_W4A8_G128").map(|v| v != "0").unwrap_or(true);
-                    let (mut gate_qw, mut gate_qz, mut gate_sc) = pack_local_experts(&map, l, e_start, "gate_proj", st)?;
-                    let (mut up_qw, mut up_qz, mut up_sc) = pack_local_experts(&map, l, e_start, "up_proj", st)?;
-                    let (mut down_qw, mut down_qz, mut down_sc) = pack_local_experts(&map, l, e_start, "down_proj", st)?;
-                    if use_w4a8_b {
-                        let repack = |qw: *mut u32, qz: *mut u32, sc: *mut c_void, kd: usize, nd: usize| -> Result<(*mut u32, *mut c_void), String> {
-                            let nqw = dev_alloc(EXPERTS_PER_RANK * nd * (kd / 8) * 4)? as *mut u32;
-                            let nsc = dev_alloc(EXPERTS_PER_RANK * nd * (kd / 128) * 2)?;
-                            unsafe {
-                                assert_eq!(v100_sm70_repack_awq_g32_to_w4a8_g128(qw, qz, sc, nqw, nsc, EXPERTS_PER_RANK as i32, kd as i32, nd as i32, st), 0);
-                                v100_sm70_stream_sync(st);
-                                v100_sm70_free(qw as *mut c_void); v100_sm70_free(qz as *mut c_void); v100_sm70_free(sc);
-                            }
-                            Ok((nqw, nsc))
-                        };
-                        let (gqw, gsc) = repack(gate_qw, gate_qz, gate_sc, H, MOE_INTER)?;
-                        let (uqw, usc) = repack(up_qw, up_qz, up_sc, H, MOE_INTER)?;
-                        let (dqw, dsc) = repack(down_qw, down_qz, down_sc, MOE_INTER, H)?;
-                        gate_qw = gqw; gate_qz = std::ptr::null_mut(); gate_sc = gsc;
-                        up_qw = uqw; up_qz = std::ptr::null_mut(); up_sc = usc;
-                        down_qw = dqw; down_qz = std::ptr::null_mut(); down_sc = dsc;
-                    }
+                    let fitq_dir_cli = std::env::var("LUCY_FITQ_GGUF_DIR").ok().filter(|s| !s.is_empty());
+                    let (gate_qw, gate_qz, gate_sc, up_qw, up_qz, up_sc, down_qw, down_qz, down_sc, router_vec) = if let Some(ref fdir) = fitq_dir_cli {
+                        let gidx = crate::gguf_fitq::GgufFitqIndex::open(fdir)?;
+                        if r == 0 && l == 0 { println!("[Lucy FITQ_T5] Loading 5.125bpw MoE experts from {}", fdir); }
+                        let gb = gidx.read_fitq_t5_experts(&format!("blk.{}.ffn_gate_exps.weight", l), e_start, EXPERTS_PER_RANK, MOE_INTER, H)?;
+                        let ub = gidx.read_fitq_t5_experts(&format!("blk.{}.ffn_up_exps.weight", l), e_start, EXPERTS_PER_RANK, MOE_INTER, H)?;
+                        let db = gidx.read_fitq_t5_experts(&format!("blk.{}.ffn_down_exps.weight", l), e_start, EXPERTS_PER_RANK, H, MOE_INTER)?;
+                        let rv = gidx.read_bf16_as_f16(&format!("blk.{}.ffn_gate_inp.weight", l))?;
+                        (upload_bytes(&gb, st)? as *mut u32, std::ptr::null_mut(), std::ptr::null_mut(),
+                         upload_bytes(&ub, st)? as *mut u32, std::ptr::null_mut(), std::ptr::null_mut(),
+                         upload_bytes(&db, st)? as *mut u32, std::ptr::null_mut(), std::ptr::null_mut(), rv)
+                    } else {
+                        let use_w4a8_b = std::env::var("LUCY_MOE_W4A8_G128").map(|v| v != "0").unwrap_or(true);
+                        let (mut gate_qw, mut gate_qz, mut gate_sc) = pack_local_experts(&map, l, e_start, "gate_proj", st)?;
+                        let (mut up_qw, mut up_qz, mut up_sc) = pack_local_experts(&map, l, e_start, "up_proj", st)?;
+                        let (mut down_qw, mut down_qz, mut down_sc) = pack_local_experts(&map, l, e_start, "down_proj", st)?;
+                        if use_w4a8_b {
+                            let repack = |qw: *mut u32, qz: *mut u32, sc: *mut c_void, kd: usize, nd: usize| -> Result<(*mut u32, *mut c_void), String> {
+                                let nqw = dev_alloc(EXPERTS_PER_RANK * nd * (kd / 8) * 4)? as *mut u32;
+                                let nsc = dev_alloc(EXPERTS_PER_RANK * nd * (kd / 128) * 2)?;
+                                unsafe {
+                                    assert_eq!(v100_sm70_repack_awq_g32_to_w4a8_g128(qw, qz, sc, nqw, nsc, EXPERTS_PER_RANK as i32, kd as i32, nd as i32, st), 0);
+                                    v100_sm70_stream_sync(st);
+                                    v100_sm70_free(qw as *mut c_void); v100_sm70_free(qz as *mut c_void); v100_sm70_free(sc);
+                                }
+                                Ok((nqw, nsc))
+                            };
+                            let (gqw, gsc) = repack(gate_qw, gate_qz, gate_sc, H, MOE_INTER)?;
+                            let (uqw, usc) = repack(up_qw, up_qz, up_sc, H, MOE_INTER)?;
+                            let (dqw, dsc) = repack(down_qw, down_qz, down_sc, MOE_INTER, H)?;
+                            gate_qw = gqw; gate_qz = std::ptr::null_mut(); gate_sc = gsc;
+                            up_qw = uqw; up_qz = std::ptr::null_mut(); up_sc = usc;
+                            down_qw = dqw; down_qz = std::ptr::null_mut(); down_sc = dsc;
+                        }
+                        let rv = read_f16_u16_vec(&map, &format!("{}.mlp.gate.weight", p))?;
+                        (gate_qw, gate_qz, gate_sc, up_qw, up_qz, up_sc, down_qw, down_qz, down_sc, rv)
+                    };
                     let moe = W8Moe {
-                        router: upload_w8a16(&read_f16_u16_vec(&map, &format!("{}.mlp.gate.weight", p))?, NUM_EXPERTS, H, st)?,
+                        router: upload_w8a16(&router_vec, NUM_EXPERTS, H, st)?,
                         sh_gate: upload_w8a16(&slice_rows_u16(&sh_g_full, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,
                         sh_up: upload_w8a16(&slice_rows_u16(&sh_u_full, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,
                         sh_down: upload_w8a16(&slice_cols_u16(&sh_d_full, H, SHARED_INTER, r * SHARED_INTER_RANK, SHARED_INTER_RANK), H, SHARED_INTER_RANK, st)?,
@@ -1802,32 +1831,50 @@ mod cuda_rt {
                 let lm_head = upload_w8a16(&slice_rows_u16(&lm_full, H, r * vocab_rank, vocab_rank), vocab_rank, H, st)?;
                 struct DfLayer {
                     in_ln: *mut c_void, post_ln: *mut c_void,
-                    ac_kp: W8Mat, ac_b0: *mut c_void, ac_b1: *mut c_void,
-                    mc_kp: W8Mat, mc_b0: *mut c_void, mc_b1: *mut c_void,
-                    q_proj: W8Mat, k_proj: W8Mat, v_proj: W8Mat, o_proj: W8Mat,
+                    ac_kp: *mut c_void, ac_b0: *mut c_void, ac_b1: *mut c_void,
+                    mc_kp: *mut c_void, mc_b0: *mut c_void, mc_b1: *mut c_void,
+                    q_proj: *mut c_void, k_proj: *mut c_void, v_proj: *mut c_void, o_proj: *mut c_void,
                     q_norm: *mut c_void, k_norm: *mut c_void,
-                    gate: W8Mat, up: W8Mat, down: W8Mat,
+                    gate: *mut c_void, up: *mut c_void, down: *mut c_void,
                 }
                 struct DfState {
-                    fc: W8Mat, hidden_norm: *mut c_void, norm: *mut c_void, hp_w: *mut c_void,
+                    fc: *mut c_void, hidden_norm: *mut c_void, norm: *mut c_void, hp_w: *mut c_void,
+                    head_64k: *mut c_void, d_vocab_map: *mut i32, vocab_n: i32,
+                    d_df_logits: *mut c_void, d_part_v: *mut f32, d_part_i: *mut i32,
                     layers: Vec<DfLayer>,
                     kc: Vec<*mut c_void>, vc: Vec<*mut c_void>,
-                    d_tap: *mut c_void, d_ctx_h: *mut c_void, d_ctx_hn: *mut c_void,
-                    d_h: *mut c_void, d_h_f32: *mut f32, d_x: *mut c_void, d_x2: *mut c_void, d_dyn: *mut c_void,
+                    d_tap: *mut c_void, d_ctx_f32: *mut f32, d_ctx_hn: *mut c_void,
+                    d_h: *mut c_void, d_h_f32: *mut f32, d_x: *mut c_void, d_x2: *mut c_void, d_dyn_f32: *mut f32,
                     d_q: *mut c_void, d_kn: *mut c_void, d_vn: *mut c_void, d_ao: *mut c_void,
-                    d_o: *mut c_void, d_o2: *mut c_void, d_mid: *mut c_void, d_out: *mut c_void, d_hp: *mut c_void,
+                    d_o_f32: *mut f32, d_gate: *mut c_void, d_up: *mut c_void, d_mid: *mut c_void, d_out: *mut c_void, d_hp: *mut c_void,
                 }
                 let df_state: Option<DfState> = if use_dflash2 && r == 0 {
                     let dm = df_map.as_ref().unwrap();
-                    let fc = upload_w8a16(&read_f16_u16_vec(dm, "fc.weight")?, H, 5 * H, st)?;
-                    let upload_u16_sub1 = |k: &str| -> Result<*mut c_void, String> {
-                        let v = read_f32_vec(dm, k)?;
-                        let u: Vec<u16> = v.into_iter().map(|x| f32_to_f16_u16(x - 1.0f32)).collect();
-                        upload_u16(&u, st)
-                    };
-                    let hidden_norm = upload_u16_sub1("hidden_norm.weight")?;
+                    let fc = upload_u16(&read_f16_u16_vec(dm, "fc.weight")?, st)?;
+                    let hidden_norm = upload_u16(&read_f16_u16_vec(dm, "hidden_norm.weight")?, st)?;
                     let norm = upload_u16(&read_f16_u16_vec(dm, "norm.weight")?, st)?;
                     let hp_w = upload_u16(&read_f16_u16_vec(dm, "candidate_selector.hidden_projection.weight")?, st)?;
+                    let vpath = std::env::var("LUCY_DFLASH2_VOCAB").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| {
+                        format!("{}/vocab64k_ko_en.txt", dflash2_dir.as_deref().unwrap_or(""))
+                    });
+                    let (head_64k, d_vocab_map, vocab_n) = if std::path::Path::new(&vpath).exists() {
+                        let txt = std::fs::read_to_string(&vpath).map_err(|e| format!("read vocab64k: {}", e))?;
+                        let ids: Vec<i32> = txt.lines().filter_map(|l| l.trim().parse::<i32>().ok()).filter(|&id| id >= 0 && (id as usize) < VOCAB).collect();
+                        let vn = ids.len();
+                        let mut h64 = Vec::with_capacity(vn * H);
+                        for &id in &ids {
+                            let u = id as usize;
+                            h64.extend_from_slice(&lm_full[u * H..(u + 1) * H]);
+                        }
+                        let d_h64 = upload_u16(&h64, st)?;
+                        let d_vm = dev_alloc(vn * 4)? as *mut i32;
+                        unsafe { v100_sm70_memcpy_h2d(d_vm as *mut c_void, ids.as_ptr() as *const c_void, vn * 4, st); }
+                        eprintln!("[Lucy DFlash2] Loaded FP16+FP32-accum + 64K vocab shortlist ({} tokens) from {}", vn, vpath);
+                        (d_h64, d_vm, vn as i32)
+                    } else {
+                        eprintln!("[Lucy DFlash2] Loaded FP16+FP32-accum (full 248K lm_head, no vocab64k)");
+                        (std::ptr::null_mut(), std::ptr::null_mut(), 0i32)
+                    };
                     let mut dfl = Vec::with_capacity(5);
                     let mut kc = Vec::with_capacity(5);
                     let mut vc = Vec::with_capacity(5);
@@ -1838,42 +1885,46 @@ mod cuda_rt {
                         dfl.push(DfLayer {
                             in_ln: upload_u16(&read_f16_u16_vec(dm, &format!("{}.input_layernorm.weight", dp))?, st)?,
                             post_ln: upload_u16(&read_f16_u16_vec(dm, &format!("{}.post_attention_layernorm.weight", dp))?, st)?,
-                            ac_kp: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.attention_conv.kernel_projection.weight", dp))?, 640, H, st)?,
+                            ac_kp: upload_u16(&read_f16_u16_vec(dm, &format!("{}.attention_conv.kernel_projection.weight", dp))?, st)?,
                             ac_b0: upload_u16(&ac_b[0..2*H], st)?,
                             ac_b1: upload_u16(&ac_b[2*H..4*H], st)?,
-                            mc_kp: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.mlp_conv.kernel_projection.weight", dp))?, 640, H, st)?,
+                            mc_kp: upload_u16(&read_f16_u16_vec(dm, &format!("{}.mlp_conv.kernel_projection.weight", dp))?, st)?,
                             mc_b0: upload_u16(&mc_b[0..2*H], st)?,
                             mc_b1: upload_u16(&mc_b[2*H..4*H], st)?,
-                            q_proj: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.self_attn.q_proj.weight", dp))?, 4096, H, st)?,
-                            k_proj: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.self_attn.k_proj.weight", dp))?, 1024, H, st)?,
-                            v_proj: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.self_attn.v_proj.weight", dp))?, 1024, H, st)?,
-                            o_proj: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.self_attn.o_proj.weight", dp))?, H, 4096, st)?,
+                            q_proj: upload_u16(&read_f16_u16_vec(dm, &format!("{}.self_attn.q_proj.weight", dp))?, st)?,
+                            k_proj: upload_u16(&read_f16_u16_vec(dm, &format!("{}.self_attn.k_proj.weight", dp))?, st)?,
+                            v_proj: upload_u16(&read_f16_u16_vec(dm, &format!("{}.self_attn.v_proj.weight", dp))?, st)?,
+                            o_proj: upload_u16(&read_f16_u16_vec(dm, &format!("{}.self_attn.o_proj.weight", dp))?, st)?,
                             q_norm: upload_u16(&read_f16_u16_vec(dm, &format!("{}.self_attn.q_norm.weight", dp))?, st)?,
                             k_norm: upload_u16(&read_f16_u16_vec(dm, &format!("{}.self_attn.k_norm.weight", dp))?, st)?,
-                            gate: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.mlp.gate_proj.weight", dp))?, 7680, H, st)?,
-                            up: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.mlp.up_proj.weight", dp))?, 7680, H, st)?,
-                            down: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.mlp.down_proj.weight", dp))?, H, 7680, st)?,
+                            gate: upload_u16(&read_f16_u16_vec(dm, &format!("{}.mlp.gate_proj.weight", dp))?, st)?,
+                            up: upload_u16(&read_f16_u16_vec(dm, &format!("{}.mlp.up_proj.weight", dp))?, st)?,
+                            down: upload_u16(&read_f16_u16_vec(dm, &format!("{}.mlp.down_proj.weight", dp))?, st)?,
                         });
                         let kbuf = dev_alloc(2048 * 1024 * 2)?; let vbuf = dev_alloc(2048 * 1024 * 2)?;
                         unsafe { v100_sm70_memset_zero(kbuf, 2048 * 1024 * 2, st); v100_sm70_memset_zero(vbuf, 2048 * 1024 * 2, st); }
                         kc.push(kbuf); vc.push(vbuf);
                     }
+                    let d_df_logits = if vocab_n > 0 { dev_alloc(max_m * (vocab_n as usize) * 2)? } else { std::ptr::null_mut() };
+                    let d_part_v = if vocab_n > 0 { dev_alloc(max_m * 16 * 16 * 4)? as *mut f32 } else { std::ptr::null_mut() };
+                    let d_part_i = if vocab_n > 0 { dev_alloc(max_m * 16 * 16 * 4)? as *mut i32 } else { std::ptr::null_mut() };
                     Some(DfState {
-                        fc, hidden_norm, norm, hp_w, layers: dfl, kc, vc,
+                        fc, hidden_norm, norm, hp_w, head_64k, d_vocab_map, vocab_n, d_df_logits, d_part_v, d_part_i, layers: dfl, kc, vc,
                         d_tap: dev_alloc(max_m * 5 * H * 2)?,
-                        d_ctx_h: dev_alloc(max_m * H * 2)?,
+                        d_ctx_f32: dev_alloc(max_m * H * 4)? as *mut f32,
                         d_ctx_hn: dev_alloc(max_m * H * 2)?,
                         d_h: dev_alloc(max_m * H * 2)?,
                         d_h_f32: dev_alloc(max_m * H * 4)? as *mut f32,
                         d_x: dev_alloc(max_m * H * 2)?,
                         d_x2: dev_alloc(max_m * H * 2)?,
-                        d_dyn: dev_alloc(max_m * 640 * 2)?,
+                        d_dyn_f32: dev_alloc(max_m * 640 * 4)? as *mut f32,
                         d_q: dev_alloc(max_m * 4096 * 2)?,
                         d_kn: dev_alloc(max_m * 1024 * 2)?,
                         d_vn: dev_alloc(max_m * 1024 * 2)?,
                         d_ao: dev_alloc(max_m * 4096 * 2)?,
-                        d_o: dev_alloc(max_m * H * 2)?,
-                        d_o2: dev_alloc(max_m * H * 2)?,
+                        d_o_f32: dev_alloc(max_m * H * 4)? as *mut f32,
+                        d_gate: dev_alloc(max_m * 7680 * 2)?,
+                        d_up: dev_alloc(max_m * 7680 * 2)?,
                         d_mid: dev_alloc(max_m * 7680 * 2)?,
                         d_out: dev_alloc(max_m * H * 2)?,
                         d_hp: dev_alloc(max_m * 256 * 2)?,
@@ -2178,7 +2229,13 @@ mod cuda_rt {
                         unsafe {
                             v100_sm70_w8a16_linear_f16(d_mixed, lg.moe.router.i8p, lg.moe.router.sc, d_router, mi, NUM_EXPERTS as i32, H as i32, st);
                             v100_sm70_qwen4_router_top10_f16(d_router, d_topk_ids, d_topk_w, mi, NUM_EXPERTS as i32, st);
-                            if lg.moe.gate_qz.is_null() {
+                            if lg.moe.gate_qz.is_null() && lg.moe.gate_sc.is_null() {
+                                v100_sm70_fitq_t5_moe_ep4_f16(
+                                    d_mixed, lg.moe.gate_qw as *const u8, lg.moe.up_qw as *const u8, lg.moe.down_qw as *const u8,
+                                    d_topk_ids, d_topk_w, moe_in,
+                                    mi, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                                );
+                            } else if lg.moe.gate_qz.is_null() {
                                 v100_sm70_w4a8_g128_moe_ep4_f16(
                                     d_mixed, lg.moe.gate_qw, lg.moe.gate_sc,
                                     lg.moe.up_qw, lg.moe.up_sc, lg.moe.down_qw, lg.moe.down_sc,
@@ -2227,14 +2284,14 @@ mod cuda_rt {
                     if let Some(ref df) = df_state {
                         let nt = n_toks as i32;
                         unsafe {
-                            v100_sm70_w8a16_linear_f16(df.d_tap, df.fc.i8p, df.fc.sc, df.d_ctx_h, nt, H as i32, (5 * H) as i32, st);
-                            v100_sm70_qwen4_hc_group_rmsnorm_f16(df.d_ctx_h, df.hidden_norm, df.d_ctx_hn, nt, 1, H as i32, RMS_EPS, st);
+                            v100_sm70_f16_linear_f32_out(df.d_tap, df.fc, df.d_ctx_f32, nt, H as i32, (5 * H) as i32, st);
+                            v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_ctx_f32, df.hidden_norm, df.d_ctx_hn, nt, H as i32, RMS_EPS, st);
                             for dl in 0..5 {
                                 let byte_off = pos_start * 1024 * 2;
                                 let kdst = (df.kc[dl] as *mut u8).add(byte_off) as *mut c_void;
                                 let vdst = (df.vc[dl] as *mut u8).add(byte_off) as *mut c_void;
-                                v100_sm70_w8a16_linear_f16(df.d_ctx_hn, df.layers[dl].k_proj.i8p, df.layers[dl].k_proj.sc, kdst, nt, 1024, H as i32, st);
-                                v100_sm70_w8a16_linear_f16(df.d_ctx_hn, df.layers[dl].v_proj.i8p, df.layers[dl].v_proj.sc, vdst, nt, 1024, H as i32, st);
+                                v100_sm70_f16_linear_tc_f16(df.d_ctx_hn, df.layers[dl].k_proj, kdst, nt, 1024, H as i32, st);
+                                v100_sm70_f16_linear_tc_f16(df.d_ctx_hn, df.layers[dl].v_proj, vdst, nt, 1024, H as i32, st);
                                 v100_sm70_dflash2_qk_norm_rope_f16(kdst, df.layers[dl].k_norm, nt, 8, 128, pos_start as i32, 10000.0, RMS_EPS, st);
                             }
                         }
@@ -2245,10 +2302,11 @@ mod cuda_rt {
                     unsafe { v100_sm70_memcpy_d2d(d_last_hyper, d_verify_hyper, HC_H * 2, st); }
                     if use_dflash2 {
                         df_append_ctx(1, t);
-                        if t + 1 == prompt_ids.len() { cur_tok = outs[0] as i64; }
-                    } else if k_draft > 0 && t + 1 < prompt_ids.len() {
+                    }
+                    if (hybrid_df || !use_dflash2) && k_draft > 0 && t + 1 < prompt_ids.len() {
                         run_mtp_step(prompt_ids[t + 1], d_last_hyper, t, false, &mut ar_step);
-                    } else if t + 1 == prompt_ids.len() {
+                    }
+                    if t + 1 == prompt_ids.len() {
                         cur_tok = outs[0] as i64;
                     }
                 }
@@ -2257,10 +2315,12 @@ mod cuda_rt {
 
                 let d_vpos = dev_alloc(4)? as *mut i32;
                 let d_var_seq = dev_alloc(4)? as *mut u32;
-                let mut verify_graph: *mut c_void = std::ptr::null_mut();
                 let vm = 1 + k_draft;
-                let vmi = vm as i32;
-                if vm <= 8 {
+                let vm_mtp = 1 + k_mtp;
+                let capture_vg = |cap_vm: usize| -> *mut c_void {
+                    let mut vg: *mut c_void = std::ptr::null_mut();
+                    let cap_vmi = cap_vm as i32;
+                    if cap_vm <= 8 {
                     let bank0 = (ar_step & 1) as i32;
                     let bank1 = ((ar_step + 1) & 1) as i32;
                     let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
@@ -2268,75 +2328,81 @@ mod cuda_rt {
                     unsafe {
                         v100_sm70_stream_sync(st);
                         assert_eq!(v100_sm70_q4_graph_begin_capture(st), 0);
-                        v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, vmi, HC as i32, H as i32, st);
+                        v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, cap_vmi, HC as i32, H as i32, st);
                         let mut gi = 0usize; let mut qi = 0usize;
                         for l in 0..NUM_LAYERS {
                             let lg = &layers[l];
                             if let Some(ple) = &lg.ple {
-                                v100_sm70_f16_linear_f16(d_ple_emb, ple.key_proj, d_ple_k, vmi, HC_H as i32, H as i32, st);
-                                v100_sm70_f16_linear_f16(d_ple_emb, ple.value_proj, d_ple_v, vmi, H as i32, H as i32, st);
-                                v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_k, ple.norm_key, d_ple_kn, vmi, HC as i32, H as i32, RMS_EPS, st);
-                                v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, ple.norm_query, d_ple_qn, vmi, HC as i32, H as i32, RMS_EPS, st);
-                                v100_sm70_qwen4_ple_gate_f16(d_ple_kn, d_ple_qn, d_ple_v, d_ple_gv, vmi, HC as i32, H as i32, st);
-                                v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_gv, ple.norm_conv, d_ple_gn, vmi, HC as i32, H as i32, RMS_EPS, st);
-                                v100_sm70_qwen4_ple_dilated_conv_add_f16(d_ple_gv, d_ple_gn, d_ple_conv_st, ple.conv1d, d_hyper, vmi, HC_H as i32, 1, st);
+                                v100_sm70_f16_linear_f16(d_ple_emb, ple.key_proj, d_ple_k, cap_vmi, HC_H as i32, H as i32, st);
+                                v100_sm70_f16_linear_f16(d_ple_emb, ple.value_proj, d_ple_v, cap_vmi, H as i32, H as i32, st);
+                                v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_k, ple.norm_key, d_ple_kn, cap_vmi, HC as i32, H as i32, RMS_EPS, st);
+                                v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, ple.norm_query, d_ple_qn, cap_vmi, HC as i32, H as i32, RMS_EPS, st);
+                                v100_sm70_qwen4_ple_gate_f16(d_ple_kn, d_ple_qn, d_ple_v, d_ple_gv, cap_vmi, HC as i32, H as i32, st);
+                                v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_gv, ple.norm_conv, d_ple_gn, cap_vmi, HC as i32, H as i32, RMS_EPS, st);
+                                v100_sm70_qwen4_ple_dilated_conv_add_f16(d_ple_gv, d_ple_gn, d_ple_conv_st, ple.conv1d, d_hyper, cap_vmi, HC_H as i32, 1, st);
                             }
-                            run_hc_mix_w8(&lg.attn_hc, vmi, true);
+                            run_hc_mix_w8(&lg.attn_hc, cap_vmi, true);
                             match &lg.attn {
                                 W8Attn::Gdn(g) => {
-                                    v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, vmi, H as i32, st);
-                                    v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, vmi, GDN_NVH_RANK as i32, H as i32, st);
-                                    if vm == 1 {
+                                    v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, cap_vmi, H as i32, st);
+                                    v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, cap_vmi, GDN_NVH_RANK as i32, H as i32, st);
+                                    if cap_vm == 1 {
                                         v100_sm70_gdn_conv1d_silu_batch_f16(d_qkv, gdn_conv_st[gi], g.conv1d, d_qkv_out, 1, GDN_CONV_CH_RANK as i32, st);
                                         v100_sm70_gdn_delta_rule_gated_norm_sigmoid_batch_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, gdn_rec_st[gi], d_gdn_out, 1, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
                                     } else {
-                                        v100_sm70_memcpy_d2d(gdn_saved_qkv[gi], d_qkv, vm * GDN_CONV_CH_RANK * 2, st);
-                                        v100_sm70_memcpy_d2d(gdn_saved_dec[gi] as *mut c_void, d_dec as *const c_void, vm * GDN_NVH_RANK * 4, st);
-                                        v100_sm70_memcpy_d2d(gdn_saved_beta[gi] as *mut c_void, d_beta as *const c_void, vm * GDN_NVH_RANK * 4, st);
-                                        v100_sm70_gdn_conv1d_silu_prefill_f16(d_qkv, gdn_conv_st[gi], g.conv1d, d_qkv_out, vmi, GDN_CONV_CH_RANK as i32, st);
-                                        v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, gdn_rec_st[gi], d_gdn_out, vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                        v100_sm70_memcpy_d2d(gdn_saved_qkv[gi], d_qkv, cap_vm * GDN_CONV_CH_RANK * 2, st);
+                                        v100_sm70_memcpy_d2d(gdn_saved_dec[gi] as *mut c_void, d_dec as *const c_void, cap_vm * GDN_NVH_RANK * 4, st);
+                                        v100_sm70_memcpy_d2d(gdn_saved_beta[gi] as *mut c_void, d_beta as *const c_void, cap_vm * GDN_NVH_RANK * 4, st);
+                                        v100_sm70_gdn_conv1d_silu_prefill_f16(d_qkv, gdn_conv_st[gi], g.conv1d, d_qkv_out, cap_vmi, GDN_CONV_CH_RANK as i32, st);
+                                        v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, gdn_rec_st[gi], d_gdn_out, cap_vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
                                     }
-                                    v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_buf0, vmi, H as i32, GDN_Z_RANK as i32, st);
+                                    v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_buf0, cap_vmi, H as i32, GDN_Z_RANK as i32, st);
                                     gi += 1;
                                 }
                                 W8Attn::Gqa(a) => {
-                                    v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, vmi, H as i32, st);
+                                    v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, cap_vmi, H as i32, st);
                                     v100_sm70_qwen35_gqa_prep_kv_prefill_indirect(
                                         d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
                                         d_gqa_q, d_gqa_gate, gqa_k_cache[qi], gqa_v_cache[qi],
-                                        vmi, d_vpos, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                        cap_vmi, d_vpos, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
                                         GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                     );
                                     v100_sm70_qwen35_gqa_verify_causal_gated_indirect(
                                         d_gqa_q, d_gqa_gate, gqa_k_cache[qi], gqa_v_cache[qi], d_gqa_out,
-                                        vmi, d_vpos, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                        cap_vmi, d_vpos, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
                                         GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                     );
-                                    v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_buf0, vmi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                    v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_buf0, cap_vmi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
                                     qi += 1;
                                 }
                             }
                             v100_sm70_p2p128_hc_inject_smallm_graph(
                                 d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_var_seq, vmi, bank0, r as i32, 4, st,
+                                pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_var_seq, cap_vmi, bank0, r as i32, 4, st,
                             );
-                            run_hc_mix_w8(&lg.mlp_hc, vmi, true);
-                            v100_sm70_w8a16_linear_f16(d_mixed, lg.moe.router.i8p, lg.moe.router.sc, d_router, vmi, NUM_EXPERTS as i32, H as i32, st);
-                            v100_sm70_qwen4_router_top10_f16(d_router, d_topk_ids, d_topk_w, vmi, NUM_EXPERTS as i32, st);
-                            if lg.moe.gate_qz.is_null() {
+                            run_hc_mix_w8(&lg.mlp_hc, cap_vmi, true);
+                            v100_sm70_w8a16_linear_f16(d_mixed, lg.moe.router.i8p, lg.moe.router.sc, d_router, cap_vmi, NUM_EXPERTS as i32, H as i32, st);
+                            v100_sm70_qwen4_router_top10_f16(d_router, d_topk_ids, d_topk_w, cap_vmi, NUM_EXPERTS as i32, st);
+                            if lg.moe.gate_qz.is_null() && lg.moe.gate_sc.is_null() {
+                                v100_sm70_fitq_t5_moe_ep4_f16(
+                                    d_mixed, lg.moe.gate_qw as *const u8, lg.moe.up_qw as *const u8, lg.moe.down_qw as *const u8,
+                                    d_topk_ids, d_topk_w, ar_buf1,
+                                    cap_vmi, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                                );
+                            } else if lg.moe.gate_qz.is_null() {
                                 v100_sm70_w4a8_g128_moe_ep4_f16(
                                     d_mixed, lg.moe.gate_qw, lg.moe.gate_sc,
                                     lg.moe.up_qw, lg.moe.up_sc, lg.moe.down_qw, lg.moe.down_sc,
                                     d_topk_ids, d_topk_w, ar_buf1,
-                                    vmi, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                                    cap_vmi, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
                                 );
-                            } else if vm >= 2 {
+                            } else if cap_vm >= 2 {
                                 v100_sm70_qwen4_moe_ep4_grouped_dp4a_f16(
                                     d_mixed, lg.moe.gate_qw, lg.moe.gate_qz, lg.moe.gate_sc,
                                     lg.moe.up_qw, lg.moe.up_qz, lg.moe.up_sc,
                                     lg.moe.down_qw, lg.moe.down_qz, lg.moe.down_sc,
                                     d_topk_ids, d_topk_w, ar_buf1,
-                                    vmi, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                                    cap_vmi, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
                                 );
                             } else {
                                 v100_sm70_qwen4_moe_ep4_decode_f16(
@@ -2344,31 +2410,35 @@ mod cuda_rt {
                                     lg.moe.up_qw, lg.moe.up_qz, lg.moe.up_sc,
                                     lg.moe.down_qw, lg.moe.down_qz, lg.moe.down_sc,
                                     d_topk_ids, d_topk_w, d_moe_mid, ar_buf1,
-                                    vmi, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                                    cap_vmi, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
                                 );
                             }
-                            v100_sm70_w8a16_shared_gate_up_swiglu_multim_f16(d_mixed, lg.moe.sh_gate.i8p, lg.moe.sh_gate.sc, lg.moe.sh_up.i8p, lg.moe.sh_up.sc, d_sh_g, vmi, SHARED_INTER_RANK as i32, H as i32, st);
-                            v100_sm70_f16_linear_f16(d_mixed, lg.moe.sh_gate_scalar, d_sh_gs, vmi, 1, H as i32, st);
-                            v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, lg.moe.sh_down.i8p, lg.moe.sh_down.sc, d_sh_gs, ar_buf1, vmi, H as i32, SHARED_INTER_RANK as i32, st);
+                            v100_sm70_w8a16_shared_gate_up_swiglu_multim_f16(d_mixed, lg.moe.sh_gate.i8p, lg.moe.sh_gate.sc, lg.moe.sh_up.i8p, lg.moe.sh_up.sc, d_sh_g, cap_vmi, SHARED_INTER_RANK as i32, H as i32, st);
+                            v100_sm70_f16_linear_f16(d_mixed, lg.moe.sh_gate_scalar, d_sh_gs, cap_vmi, 1, H as i32, st);
+                            v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, lg.moe.sh_down.i8p, lg.moe.sh_down.sc, d_sh_gs, ar_buf1, cap_vmi, H as i32, SHARED_INTER_RANK as i32, st);
                             v100_sm70_p2p128_hc_inject_smallm_graph(
                                 d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_var_seq, vmi, bank1, r as i32, 4, st,
+                                pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_var_seq, cap_vmi, bank1, r as i32, 4, st,
                             );
                             if let Some(ref df) = df_state {
                                 if l == 5 || l == 15 || l == 25 || l == 35 || l == 45 {
                                     let tidx = ((l - 5) / 10) as i32;
-                                    v100_sm70_hc_mean_strided_f16(d_hyper, df.d_tap, vmi, H as i32, (5 * H) as i32, tidx * H as i32, st);
+                                    v100_sm70_hc_mean_strided_f16(d_hyper, df.d_tap, cap_vmi, H as i32, (5 * H) as i32, tidx * H as i32, st);
                                 }
                             }
                         }
-                        if vm > 1 { v100_sm70_memcpy_d2d(d_verify_hyper, d_hyper, vm * HC_H * 2, st); }
-                        run_hc_mix_w8(&final_hc, vmi, false);
-                        v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, vmi, vocab_rank as i32, H as i32, st);
-                        v100_sm70_argmax_batch_f16(d_logits, vmi, vocab_rank as i32, d_arg_id, d_arg_val, st);
-                        assert_eq!(v100_sm70_q4_graph_end_instantiate(st, &mut verify_graph), 0);
+                        if cap_vm > 1 { v100_sm70_memcpy_d2d(d_verify_hyper, d_hyper, cap_vm * HC_H * 2, st); }
+                        run_hc_mix_w8(&final_hc, cap_vmi, false);
+                        v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, cap_vmi, vocab_rank as i32, H as i32, st);
+                        v100_sm70_argmax_batch_f16(d_logits, cap_vmi, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                        assert_eq!(v100_sm70_q4_graph_end_instantiate(st, &mut vg), 0);
                         v100_sm70_stream_sync(st);
+                        }
                     }
-                }
+                    vg
+                };
+                let verify_graph = capture_vg(vm);
+                let verify_graph_mtp = if hybrid_df && vm_mtp != vm { capture_vg(vm_mtp) } else { verify_graph };
                 unsafe { v100_sm70_stream_sync(st); }
                 bar.wait();
                 let decode_t0 = Instant::now();
@@ -2378,9 +2448,16 @@ mod cuda_rt {
                 let mut acc_per_k = vec![0usize; k_draft];
                 let mut t_draft = 0.0f64; let mut t_snap = 0.0f64; let mut t_verify = 0.0f64; let mut t_rb = 0.0f64; let mut t_msync = 0.0f64;
 
+                let mut df_active = false;
+                let mut df_cooldown: usize = 0;
+                let mut n_df_steps: usize = 0;
+                let mut n_mtp_steps: usize = 0;
                 while generated.len() < max_new_tokens {
+                    let step_use_df = if hybrid_df { df_active } else { use_dflash2 };
+                    let step_k = if step_use_df { k_draft } else if hybrid_df { k_mtp } else { k_draft };
+                    let step_vm = 1 + step_k;
                     let td0 = Instant::now();
-                    let drafts: Vec<i64> = if use_dflash2 {
+                    let drafts: Vec<i64> = if step_use_df {
                         let b = 1 + k_draft;
                         let bi = b as i32;
                         if let Some(ref df) = df_state {
@@ -2390,93 +2467,58 @@ mod cuda_rt {
                             for _ in 1..b { h_emb.extend_from_slice(&embed_host[mask_id * H..(mask_id + 1) * H]); }
                             let lo = cur_pos.saturating_sub(2047);
                             let c_len = cur_pos - lo;
+                            let mut top_v = vec![0.0f32; k_draft * 16];
+                            let mut top_i = vec![0i32; k_draft * 16];
+                            let mut hp_u16 = vec![0u16; k_draft * 256];
                             unsafe {
                                 v100_sm70_memcpy_h2d(df.d_h, h_emb.as_ptr() as *const c_void, b * H * 2, st);
                                 v100_sm70_dflash2_f16_to_f32(df.d_h, df.d_h_f32, bi * H as i32, st);
                                 for dl in 0..5 {
                                     let lyr = &df.layers[dl];
                                     v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, lyr.in_ln, df.d_x, bi, H as i32, RMS_EPS, st);
-                                    v100_sm70_w8a16_linear_f16(df.d_x, lyr.ac_kp.i8p, lyr.ac_kp.sc, df.d_dyn, bi, 640, H as i32, st);
-                                    v100_sm70_dflash2_dyn_conv_f16(df.d_x, df.d_dyn, lyr.ac_b0, df.d_x2, bi, H as i32, 16, 640, 0, st);
-                                    v100_sm70_w8a16_linear_f16(df.d_x2, lyr.q_proj.i8p, lyr.q_proj.sc, df.d_q, bi, 4096, H as i32, st);
-                                    v100_sm70_w8a16_linear_f16(df.d_x2, lyr.k_proj.i8p, lyr.k_proj.sc, df.d_kn, bi, 1024, H as i32, st);
-                                    v100_sm70_w8a16_linear_f16(df.d_x2, lyr.v_proj.i8p, lyr.v_proj.sc, df.d_vn, bi, 1024, H as i32, st);
+                                    v100_sm70_f16_linear_f32_out(df.d_x, lyr.ac_kp, df.d_dyn_f32, bi, 640, H as i32, st);
+                                    v100_sm70_dflash2_dyn_conv_f32_to_f16(df.d_x, df.d_dyn_f32, lyr.ac_b0, df.d_x2, bi, H as i32, 16, 640, 0, st);
+                                    v100_sm70_f16_linear_tc_f16(df.d_x2, lyr.q_proj, df.d_q, bi, 4096, H as i32, st);
+                                    v100_sm70_f16_linear_tc_f16(df.d_x2, lyr.k_proj, df.d_kn, bi, 1024, H as i32, st);
+                                    v100_sm70_f16_linear_tc_f16(df.d_x2, lyr.v_proj, df.d_vn, bi, 1024, H as i32, st);
                                     v100_sm70_dflash2_qk_norm_rope_f16(df.d_q, lyr.q_norm, bi, 32, 128, cur_pos as i32, 10000.0, RMS_EPS, st);
                                     v100_sm70_dflash2_qk_norm_rope_f16(df.d_kn, lyr.k_norm, bi, 8, 128, cur_pos as i32, 10000.0, RMS_EPS, st);
                                     v100_sm70_dflash2_attn_f16(df.d_q, df.kc[dl], df.vc[dl], df.d_kn, df.d_vn, df.d_ao, bi, c_len as i32, lo as i32, cur_pos as i32, 2048, 32, 8, 128, st);
-                                    v100_sm70_w8a16_linear_f16(df.d_ao, lyr.o_proj.i8p, lyr.o_proj.sc, df.d_o, bi, H as i32, 4096, st);
-                                    v100_sm70_dflash2_dyn_conv_f16(df.d_o, df.d_dyn, lyr.ac_b1, df.d_o2, bi, H as i32, 16, 640, 320, st);
-                                    v100_sm70_dflash2_add_f16_to_f32(df.d_h_f32, df.d_o2, bi * H as i32, st);
+                                    v100_sm70_f16_linear_f32_out(df.d_ao, lyr.o_proj, df.d_o_f32, bi, H as i32, 4096, st);
+                                    v100_sm70_dflash2_dyn_conv_f32_add_f32(df.d_o_f32, df.d_dyn_f32, lyr.ac_b1, df.d_h_f32, bi, H as i32, 16, 640, 320, st);
                                     v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, lyr.post_ln, df.d_x, bi, H as i32, RMS_EPS, st);
-                                    v100_sm70_w8a16_linear_f16(df.d_x, lyr.mc_kp.i8p, lyr.mc_kp.sc, df.d_dyn, bi, 640, H as i32, st);
-                                    v100_sm70_dflash2_dyn_conv_f16(df.d_x, df.d_dyn, lyr.mc_b0, df.d_x2, bi, H as i32, 16, 640, 0, st);
-                                    v100_sm70_w8a16_shared_gate_up_swiglu_multim_f16(df.d_x2, lyr.gate.i8p, lyr.gate.sc, lyr.up.i8p, lyr.up.sc, df.d_mid, bi, 7680, H as i32, st);
-                                    v100_sm70_w8a16_linear_f16(df.d_mid, lyr.down.i8p, lyr.down.sc, df.d_o, bi, H as i32, 7680, st);
-                                    v100_sm70_dflash2_dyn_conv_f16(df.d_o, df.d_dyn, lyr.mc_b1, df.d_o2, bi, H as i32, 16, 640, 320, st);
-                                    v100_sm70_dflash2_add_f16_to_f32(df.d_h_f32, df.d_o2, bi * H as i32, st);
+                                    v100_sm70_f16_linear_f32_out(df.d_x, lyr.mc_kp, df.d_dyn_f32, bi, 640, H as i32, st);
+                                    v100_sm70_dflash2_dyn_conv_f32_to_f16(df.d_x, df.d_dyn_f32, lyr.mc_b0, df.d_x2, bi, H as i32, 16, 640, 0, st);
+                                    v100_sm70_f16_linear_tc_f16(df.d_x2, lyr.gate, df.d_gate, bi, 7680, H as i32, st);
+                                    v100_sm70_f16_linear_tc_f16(df.d_x2, lyr.up, df.d_up, bi, 7680, H as i32, st);
+                                    v100_sm70_dflash2_swiglu_f16(df.d_gate, df.d_up, df.d_mid, bi * 7680, st);
+                                    v100_sm70_f16_linear_f32_out(df.d_mid, lyr.down, df.d_o_f32, bi, H as i32, 7680, st);
+                                    v100_sm70_dflash2_dyn_conv_f32_add_f32(df.d_o_f32, df.d_dyn_f32, lyr.mc_b1, df.d_h_f32, bi, H as i32, 16, 640, 320, st);
                                 }
                                 v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, df.norm, df.d_out, bi, H as i32, RMS_EPS, st);
                                 let out1 = (df.d_out as *const u8).add(H * 2) as *const c_void;
-                                v100_sm70_f16_linear_f16(out1, df.hp_w, df.d_hp, k_draft as i32, 256, H as i32, st);
-                                let mut hp_u16 = vec![0u16; k_draft * 256];
-                                {
-                                    let mut guard = df_out_shared.lock().unwrap();
-                                    v100_sm70_memcpy_d2h(guard.as_mut_ptr() as *mut c_void, out1, k_draft * H * 2, st);
-                                }
+                                v100_sm70_f16_linear_tc_f16(out1, df.hp_w, df.d_hp, k_draft as i32, 256, H as i32, st);
+                                v100_sm70_f16_linear_tc_f16(out1, df.head_64k, df.d_df_logits, k_draft as i32, df.vocab_n, H as i32, st);
+                                v100_sm70_dflash2_topk16_mapped_f16(df.d_df_logits, df.vocab_n, df.d_vocab_map, df.d_part_v, df.d_part_i, d_df_topv, d_df_topi, k_draft as i32, st);
+                                v100_sm70_memcpy_d2h(top_v.as_mut_ptr() as *mut c_void, d_df_topv as *const c_void, k_draft * 16 * 4, st);
+                                v100_sm70_memcpy_d2h(top_i.as_mut_ptr() as *mut c_void, d_df_topi as *const c_void, k_draft * 16 * 4, st);
                                 v100_sm70_memcpy_d2h(hp_u16.as_mut_ptr() as *mut c_void, df.d_hp, k_draft * 256 * 2, st);
                                 v100_sm70_stream_sync(st);
-
-                                let mut hpg = df_hp_shared.lock().unwrap();
-                                for i in 0..hp_u16.len() {
-                                    let u = hp_u16[i];
-                                    let s = ((u >> 15) & 1) as u32; let e = ((u >> 10) & 31) as i32; let m = (u & 1023) as u32;
-                                    let fv = if e == 0 { (if s != 0 { -1.0f32 } else { 1.0f32 }) * (m as f32) * 2.0f32.powi(-24) }
-                                             else if e == 31 { 0.0f32 }
-                                             else { (if s != 0 { -1.0f32 } else { 1.0f32 }) * (1.0f32 + (m as f32) / 1024.0f32) * 2.0f32.powi(e - 15) };
-                                    hpg[i] = fv;
-                                }
                             }
-                        }
-                        bar.wait();
-                        {
-                            let guard = df_out_shared.lock().unwrap();
-                            unsafe {
-                                v100_sm70_memcpy_h2d(d_mixed, guard.as_ptr() as *const c_void, k_draft * H * 2, st);
-                                v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, k_draft as i32, vocab_rank as i32, H as i32, st);
-                                v100_sm70_dflash2_topk16_f16(d_logits, d_df_topv, d_df_topi, k_draft as i32, vocab_rank as i32, (r * vocab_rank) as i32, st);
-                                let mut lv = vec![0.0f32; k_draft * 16];
-                                let mut li = vec![0i32; k_draft * 16];
-                                v100_sm70_memcpy_d2h(lv.as_mut_ptr() as *mut c_void, d_df_topv as *const c_void, k_draft * 16 * 4, st);
-                                v100_sm70_memcpy_d2h(li.as_mut_ptr() as *mut c_void, d_df_topi as *const c_void, k_draft * 16 * 4, st);
-                                v100_sm70_stream_sync(st);
-                                df_topk_vals.lock().unwrap()[r] = lv;
-                                df_topk_ids.lock().unwrap()[r] = li;
-                            }
-                        }
-                        bar.wait();
-                        if r == 0 {
-                            let tv = df_topk_vals.lock().unwrap();
-                            let ti = df_topk_ids.lock().unwrap();
-                            let hp = df_hp_shared.lock().unwrap();
+                            let mut hp = vec![0.0f32; k_draft * 256];
+                            for i in 0..hp_u16.len() { hp[i] = f16_u16_to_f32_fast(hp_u16[i]); }
                             let mut pred = cur_tok as usize;
                             let mut path = Vec::with_capacity(k_draft);
                             for i in 0..k_draft {
-                                let mut cands: Vec<(f32, i32)> = Vec::with_capacity(64);
-                                for rk in 0..4 {
-                                    for j in 0..16 {
-                                        cands.push((tv[rk][i * 16 + j], ti[rk][i * 16 + j]));
-                                    }
-                                }
-                                cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                                cands.truncate(16);
-
                                 let a_row = &df_sel_a[pred * 256..(pred + 1) * 256];
                                 let hp_row = &hp[i * 256..(i + 1) * 256];
                                 let mut ah = [0.0f32; 256];
                                 for d in 0..256 { ah[d] = bf16_to_f32(a_row[d]) * hp_row[d]; }
                                 let mut best_sc = -1e30f32;
-                                let mut best_id = cands[0].1;
-                                for &(unary, cid) in &cands {
+                                let mut best_id = top_i[i * 16];
+                                for j in 0..16 {
+                                    let unary = top_v[i * 16 + j];
+                                    let cid = top_i[i * 16 + j];
                                     if cid < 0 || (cid as usize) >= VOCAB { continue; }
                                     let b_row = &df_sel_b[(cid as usize) * 256..(cid as usize + 1) * 256];
                                     let mut dot = 0.0f32;
@@ -2492,9 +2534,9 @@ mod cuda_rt {
                         bar.wait();
                         df_drafts_shared.lock().unwrap().clone()
                     } else {
-                        let mut dvec = Vec::with_capacity(k_draft);
+                        let mut dvec = Vec::with_capacity(step_k);
                         let mut d_tok = cur_tok;
-                        for k in 0..k_draft {
+                        for k in 0..step_k {
                             let in_h: *const c_void = if k == 0 { d_last_hyper as *const c_void } else { d_hyper as *const c_void };
                             let dt = run_mtp_step(d_tok, in_h, cur_pos - 1 + k, true, &mut ar_step);
                             dvec.push(dt as i64);
@@ -2503,7 +2545,7 @@ mod cuda_rt {
                         dvec
                     };
                     t_draft += td0.elapsed().as_secs_f64();
-                    total_drafts += k_draft;
+                    total_drafts += step_k;
 
                     let ts0 = Instant::now();
                     let ple_p2_snap = ple_prev2;
@@ -2519,35 +2561,36 @@ mod cuda_rt {
                     t_snap += ts0.elapsed().as_secs_f64();
                     let tv0 = Instant::now();
 
-                    let mut cand = Vec::with_capacity(1 + k_draft);
+                    let mut cand = Vec::with_capacity(step_vm);
                     cand.push(cur_tok);
                     cand.extend_from_slice(&drafts);
-                    let target_outs = if !verify_graph.is_null() {
-                        let mut h_emb = Vec::with_capacity(vm * H);
+                    let cur_vg = if step_vm == vm { verify_graph } else { verify_graph_mtp };
+                    let target_outs = if !cur_vg.is_null() {
+                        let mut h_emb = Vec::with_capacity(step_vm * H);
                         for &id in &cand { h_emb.extend_from_slice(&embed_host[(id as usize) * H..(id as usize + 1) * H]); }
                         let h_ple = ple_host.lookup_sequence(&mut ple_prev2, &cand)?;
                         let pos_i = cur_pos as i32;
                         let seq_u = ar_step;
-                        let mut loc_ids = vec![0i32; vm];
-                        let mut loc_vals = vec![-1e30f32; vm];
+                        let mut loc_ids = vec![0i32; step_vm];
+                        let mut loc_vals = vec![-1e30f32; step_vm];
                         unsafe {
                             v100_sm70_memcpy_h2d(d_vpos as *mut c_void, &pos_i as *const i32 as *const c_void, 4, st);
                             v100_sm70_memcpy_h2d(d_var_seq as *mut c_void, &seq_u as *const u32 as *const c_void, 4, st);
-                            v100_sm70_memcpy_h2d(d_x_in, h_emb.as_ptr() as *const c_void, vm * H * 2, st);
-                            v100_sm70_memcpy_h2d(d_ple_emb, h_ple.as_ptr() as *const c_void, vm * H * 2, st);
-                            v100_sm70_q4_graph_launch(verify_graph, st);
-                            v100_sm70_memcpy_d2h(loc_ids.as_mut_ptr() as *mut c_void, d_arg_id as *const c_void, vm * 4, st);
-                            v100_sm70_memcpy_d2h(loc_vals.as_mut_ptr() as *mut c_void, d_arg_val as *const c_void, vm * 4, st);
+                            v100_sm70_memcpy_h2d(d_x_in, h_emb.as_ptr() as *const c_void, step_vm * H * 2, st);
+                            v100_sm70_memcpy_h2d(d_ple_emb, h_ple.as_ptr() as *const c_void, step_vm * H * 2, st);
+                            v100_sm70_q4_graph_launch(cur_vg, st);
+                            v100_sm70_memcpy_d2h(loc_ids.as_mut_ptr() as *mut c_void, d_arg_id as *const c_void, step_vm * 4, st);
+                            v100_sm70_memcpy_d2h(loc_vals.as_mut_ptr() as *mut c_void, d_arg_val as *const c_void, step_vm * 4, st);
                             v100_sm70_stream_sync(st);
                         }
                         ar_step = ar_step.wrapping_add((NUM_LAYERS * 2) as u32);
-                        for bi in 0..vm {
+                        for bi in 0..step_vm {
                             let gid = (r * vocab_rank) as u32 + (loc_ids[bi] as u32);
                             argmax_slots[bi][r].store(((loc_vals[bi].to_bits() as u64) << 32) | (gid as u64), std::sync::atomic::Ordering::Release);
                         }
                         bar.wait();
-                        let mut out = vec![0i32; vm];
-                        for bi in 0..vm {
+                        let mut out = vec![0i32; step_vm];
+                        for bi in 0..step_vm {
                             let mut bv = -1e30f32; let mut bid = 0i32;
                             for k in 0..4 {
                                 let p = argmax_slots[bi][k].load(std::sync::atomic::Ordering::Acquire);
@@ -2565,7 +2608,7 @@ mod cuda_rt {
                     total_verify_steps += 1;
 
                     let mut n_accept = 0usize;
-                    while n_accept < k_draft && target_outs[n_accept] as i64 == drafts[n_accept] {
+                    while n_accept < step_k && target_outs[n_accept] as i64 == drafts[n_accept] {
                         acc_per_k[n_accept] += 1;
                         n_accept += 1;
                     }
@@ -2584,11 +2627,14 @@ mod cuda_rt {
                     }
                     if hit_eos { break; }
 
+                    if hybrid_df && step_use_df {
+                        run_mtp_step(cur_tok, d_last_hyper, cur_pos - 1, false, &mut ar_step);
+                    }
                     unsafe {
                         v100_sm70_memcpy_d2d(d_last_hyper, (d_verify_hyper as *const u8).add(n_accept * HC_H * 2) as *const c_void, HC_H * 2, st);
                     }
                     let trb0 = Instant::now();
-                    if n_accept < k_draft {
+                    if n_accept < step_k {
                         ple_prev2 = ple_p2_snap;
                         let keep_m = (n_accept + 1) as i32;
                         let _ = ple_host.lookup_sequence(&mut ple_prev2, &cand[0..=n_accept])?;
@@ -2613,10 +2659,27 @@ mod cuda_rt {
                     let tms0 = Instant::now();
                     if use_dflash2 {
                         df_append_ctx(n_accept + 1, cur_pos);
-                    } else {
+                    }
+                    if hybrid_df || !use_dflash2 {
                         for aj in 0..n_accept {
                             let h_ptr = unsafe { (d_verify_hyper as *const u8).add(aj * HC_H * 2) as *const c_void };
                             run_mtp_step(drafts[aj], h_ptr, cur_pos + aj, false, &mut ar_step);
+                        }
+                    }
+                    if hybrid_df {
+                        if step_use_df {
+                            n_df_steps += 1;
+                            if n_accept < 3 {
+                                df_active = false;
+                                df_cooldown = 2;
+                            }
+                        } else {
+                            n_mtp_steps += 1;
+                            if df_cooldown > 0 {
+                                df_cooldown -= 1;
+                            } else if n_accept >= 2 {
+                                df_active = true;
+                            }
                         }
                     }
                     unsafe { v100_sm70_stream_sync(st); }
@@ -2630,11 +2693,11 @@ mod cuda_rt {
                     let avg_tok = generated.len() as f64 / total_verify_steps.max(1) as f64;
                     let acc_rate = 100.0 * total_accepted_drafts as f64 / total_drafts.max(1) as f64;
                     let ns = total_verify_steps.max(1) as f64;
-                    let dtag = if use_dflash2 { "DFlash2" } else { "MTP" };
+                    let dtag = if hybrid_df { "Hybrid-MTP+DFlash2" } else if use_dflash2 { "DFlash2" } else { "MTP" };
                     println!("[Lucy Qwen4-Exp + {}-{} GPU {:?}] 단일 E2E: {}토큰 / {:.2}s = {:.2} tok/s ({:.2} ms/tok) | 평균 {:.2} tok/step (수락률 {:.1}%)",
                         dtag, k_draft, devs, generated.len(), dt, tps, 1000.0 / tps.max(1e-6), avg_tok, acc_rate);
-                    println!("  [MTP PROF] per-k acc={:?}/{:.0} | draft={:.2}ms snap={:.2}ms verify={:.2}ms rb={:.2}ms msync={:.2}ms / step",
-                        acc_per_k, ns, t_draft*1e3/ns, t_snap*1e3/ns, t_verify*1e3/ns, t_rb*1e3/ns, t_msync*1e3/ns);
+                    println!("  [MTP PROF] per-k acc={:?}/{:.0} | draft={:.2}ms snap={:.2}ms verify={:.2}ms rb={:.2}ms msync={:.2}ms / step | hybrid mtp={} df={}",
+                        acc_per_k, ns, t_draft*1e3/ns, t_snap*1e3/ns, t_verify*1e3/ns, t_rb*1e3/ns, t_msync*1e3/ns, n_mtp_steps, n_df_steps);
                     println!("  출력: {}", tok.decode(&generated, false));
                 }
                 unsafe { v100_sm70_stream_destroy(st); }
@@ -3530,32 +3593,47 @@ mod cuda_rt {
                     let sh_g_full = read_f16_u16_vec(&map, &format!("{}.mlp.shared_expert.gate_proj.weight", p))?;
                     let sh_u_full = read_f16_u16_vec(&map, &format!("{}.mlp.shared_expert.up_proj.weight", p))?;
                     let sh_d_full = read_f16_u16_vec(&map, &format!("{}.mlp.shared_expert.down_proj.weight", p))?;
-                    let use_w4a8_g128 = std::env::var("LUCY_MOE_W4A8_G128").map(|v| v != "0").unwrap_or(true);
-                    let (mut gate_qw, mut gate_qz, mut gate_sc) = pack_local_experts(&map, l, e_start, "gate_proj", st)?;
-                    let (mut up_qw, mut up_qz, mut up_sc) = pack_local_experts(&map, l, e_start, "up_proj", st)?;
-                    let (mut down_qw, mut down_qz, mut down_sc) = pack_local_experts(&map, l, e_start, "down_proj", st)?;
-                    if use_w4a8_g128 {
-                        let repack_one = |qw: *mut u32, qz: *mut u32, sc: *mut c_void, k_dim: usize, n_dim: usize| -> Result<(*mut u32, *mut c_void), String> {
-                            let nqw = dev_alloc(EXPERTS_PER_RANK * n_dim * (k_dim / 8) * 4)? as *mut u32;
-                            let nsc = dev_alloc(EXPERTS_PER_RANK * n_dim * (k_dim / 128) * 2)?;
-                            unsafe {
-                                assert_eq!(v100_sm70_repack_awq_g32_to_w4a8_g128(qw, qz, sc, nqw, nsc, EXPERTS_PER_RANK as i32, k_dim as i32, n_dim as i32, st), 0);
-                                v100_sm70_stream_sync(st);
-                                v100_sm70_free(qw as *mut c_void);
-                                v100_sm70_free(qz as *mut c_void);
-                                v100_sm70_free(sc);
-                            }
-                            Ok((nqw, nsc))
-                        };
-                        let (gqw, gsc) = repack_one(gate_qw, gate_qz, gate_sc, H, MOE_INTER)?;
-                        let (uqw, usc) = repack_one(up_qw, up_qz, up_sc, H, MOE_INTER)?;
-                        let (dqw, dsc) = repack_one(down_qw, down_qz, down_sc, MOE_INTER, H)?;
-                        gate_qw = gqw; gate_qz = std::ptr::null_mut(); gate_sc = gsc;
-                        up_qw = uqw; up_qz = std::ptr::null_mut(); up_sc = usc;
-                        down_qw = dqw; down_qz = std::ptr::null_mut(); down_sc = dsc;
-                    }
+                    let fitq_dir_srv = std::env::var("LUCY_FITQ_GGUF_DIR").ok().filter(|s| !s.is_empty());
+                    let use_w4a8_g128 = fitq_dir_srv.is_none() && std::env::var("LUCY_MOE_W4A8_G128").map(|v| v != "0").unwrap_or(true);
+                    let (gate_qw, gate_qz, gate_sc, up_qw, up_qz, up_sc, down_qw, down_qz, down_sc, router_vec) = if let Some(ref fdir) = fitq_dir_srv {
+                        let gidx = crate::gguf_fitq::GgufFitqIndex::open(fdir)?;
+                        if r == 0 && l == 0 { println!("[Lucy Serve FITQ_T5] Loading 5.125bpw MoE experts from {}", fdir); }
+                        let gb = gidx.read_fitq_t5_experts(&format!("blk.{}.ffn_gate_exps.weight", l), e_start, EXPERTS_PER_RANK, MOE_INTER, H)?;
+                        let ub = gidx.read_fitq_t5_experts(&format!("blk.{}.ffn_up_exps.weight", l), e_start, EXPERTS_PER_RANK, MOE_INTER, H)?;
+                        let db = gidx.read_fitq_t5_experts(&format!("blk.{}.ffn_down_exps.weight", l), e_start, EXPERTS_PER_RANK, H, MOE_INTER)?;
+                        let rv = gidx.read_bf16_as_f16(&format!("blk.{}.ffn_gate_inp.weight", l))?;
+                        (upload_bytes(&gb, st)? as *mut u32, std::ptr::null_mut(), std::ptr::null_mut(),
+                         upload_bytes(&ub, st)? as *mut u32, std::ptr::null_mut(), std::ptr::null_mut(),
+                         upload_bytes(&db, st)? as *mut u32, std::ptr::null_mut(), std::ptr::null_mut(), rv)
+                    } else {
+                        let (mut gate_qw, mut gate_qz, mut gate_sc) = pack_local_experts(&map, l, e_start, "gate_proj", st)?;
+                        let (mut up_qw, mut up_qz, mut up_sc) = pack_local_experts(&map, l, e_start, "up_proj", st)?;
+                        let (mut down_qw, mut down_qz, mut down_sc) = pack_local_experts(&map, l, e_start, "down_proj", st)?;
+                        if use_w4a8_g128 {
+                            let repack_one = |qw: *mut u32, qz: *mut u32, sc: *mut c_void, k_dim: usize, n_dim: usize| -> Result<(*mut u32, *mut c_void), String> {
+                                let nqw = dev_alloc(EXPERTS_PER_RANK * n_dim * (k_dim / 8) * 4)? as *mut u32;
+                                let nsc = dev_alloc(EXPERTS_PER_RANK * n_dim * (k_dim / 128) * 2)?;
+                                unsafe {
+                                    assert_eq!(v100_sm70_repack_awq_g32_to_w4a8_g128(qw, qz, sc, nqw, nsc, EXPERTS_PER_RANK as i32, k_dim as i32, n_dim as i32, st), 0);
+                                    v100_sm70_stream_sync(st);
+                                    v100_sm70_free(qw as *mut c_void);
+                                    v100_sm70_free(qz as *mut c_void);
+                                    v100_sm70_free(sc);
+                                }
+                                Ok((nqw, nsc))
+                            };
+                            let (gqw, gsc) = repack_one(gate_qw, gate_qz, gate_sc, H, MOE_INTER)?;
+                            let (uqw, usc) = repack_one(up_qw, up_qz, up_sc, H, MOE_INTER)?;
+                            let (dqw, dsc) = repack_one(down_qw, down_qz, down_sc, MOE_INTER, H)?;
+                            gate_qw = gqw; gate_qz = std::ptr::null_mut(); gate_sc = gsc;
+                            up_qw = uqw; up_qz = std::ptr::null_mut(); up_sc = usc;
+                            down_qw = dqw; down_qz = std::ptr::null_mut(); down_sc = dsc;
+                        }
+                        let rv = read_f16_u16_vec(&map, &format!("{}.mlp.gate.weight", p))?;
+                        (gate_qw, gate_qz, gate_sc, up_qw, up_qz, up_sc, down_qw, down_qz, down_sc, rv)
+                    };
                     let moe = SrvW8Moe {
-                        router: upload_w8a16(&read_f16_u16_vec(&map, &format!("{}.mlp.gate.weight", p))?, NUM_EXPERTS, H, st)?,
+                        router: upload_w8a16(&router_vec, NUM_EXPERTS, H, st)?,
                         sh_gate: upload_w8a16(&slice_rows_u16(&sh_g_full, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,
                         sh_up: upload_w8a16(&slice_rows_u16(&sh_u_full, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,
                         sh_down: upload_w8a16(&slice_cols_u16(&sh_d_full, H, SHARED_INTER, r * SHARED_INTER_RANK, SHARED_INTER_RANK), H, SHARED_INTER_RANK, st)?,
@@ -3763,7 +3841,7 @@ mod cuda_rt {
 
                 if r == 0 {
                     println!(
-                        "[Lucy v1.5 Serve GPU {:?}] 48층 로드 완료 ({:.2}s) | max_slots={} max_seq={} | kv=paged_q8 ({:.1}GiB, {} pages, {} tok) | ram_prefix_gb={} min_prefix_tok={} stride={} | http://{} (model={})",
+                        "[Lucy v1.1 Serve GPU {:?}] 48층 로드 완료 ({:.2}s) | max_slots={} max_seq={} | kv=paged_q8 ({:.1}GiB, {} pages, {} tok) | ram_prefix_gb={} min_prefix_tok={} stride={} | http://{} (model={})",
                         devs, t_load.elapsed().as_secs_f64(), max_slots, max_seq,
                         kv_pool_gb, num_kv_pages, num_kv_pages * KV_PAGE_SIZE,
                         prefix_cfg.capacity_gb(), prefix_cfg.min_prefix_tokens, prefix_cfg.stride_tokens,
@@ -3850,7 +3928,21 @@ mod cuda_rt {
                     let mi = m as i32;
                     v100_sm70_w8a16_linear_f16(d_mixed, moe.router.i8p, moe.router.sc, d_router, mi, NUM_EXPERTS as i32, H as i32, st);
                     v100_sm70_qwen4_router_top10_f16(d_router, d_topk_ids, d_topk_w, mi, NUM_EXPERTS as i32, st);
-                    if moe.is_w4a8_g128 {
+                    if moe.gate_qz.is_null() && moe.gate_sc.is_null() {
+                        let mut off = 0usize;
+                        while off < m {
+                            let sub = (m - off).min(512);
+                            v100_sm70_fitq_t5_moe_ep4_f16(
+                                (d_mixed as *const u8).add(off * H * 2) as *const c_void,
+                                moe.gate_qw as *const u8, moe.up_qw as *const u8, moe.down_qw as *const u8,
+                                d_topk_ids.add(off * TOP_K),
+                                d_topk_w.add(off * TOP_K),
+                                (out_buf as *mut u8).add(off * H * 2) as *mut c_void,
+                                sub as i32, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                            );
+                            off += sub;
+                        }
+                    } else if moe.is_w4a8_g128 {
                         let mut off = 0usize;
                         while off < m {
                             let sub = (m - off).min(512);

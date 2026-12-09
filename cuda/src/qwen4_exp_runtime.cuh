@@ -601,6 +601,58 @@ v100_status_t v100_sm70_f16_linear_f16(
     return (cs == CUBLAS_STATUS_SUCCESS) ? V100_OK : V100_ERR_CUDA;
 }
 
+v100_status_t v100_sm70_f16_linear_f32_out(
+    const void* x_f16, const void* w_f16, float* y_f32,
+    int32_t M, int32_t N, int32_t K, void* st
+) {
+    cudaStream_t cst = static_cast<cudaStream_t>(st);
+    int dev = 0; cudaGetDevice(&dev);
+    cublasHandle_t h = get_q4_cublas(dev, cst);
+    const float alpha = 1.0f, beta = 0.0f;
+#ifdef LUCY_TARGET_SM60
+    const cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT;
+#else
+    const cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+#endif
+    cublasStatus_t cs = cublasGemmEx(
+        h, CUBLAS_OP_T, CUBLAS_OP_N,
+        N, M, K,
+        &alpha,
+        w_f16, CUDA_R_16F, K,
+        x_f16, CUDA_R_16F, K,
+        &beta,
+        y_f32, CUDA_R_32F, N,
+        CUBLAS_COMPUTE_32F, algo
+    );
+    return (cs == CUBLAS_STATUS_SUCCESS) ? V100_OK : V100_ERR_CUDA;
+}
+
+v100_status_t v100_sm70_f16_linear_tc_f16(
+    const void* x_f16, const void* w_f16, void* y_f16,
+    int32_t M, int32_t N, int32_t K, void* st
+) {
+    cudaStream_t cst = static_cast<cudaStream_t>(st);
+    int dev = 0; cudaGetDevice(&dev);
+    cublasHandle_t h = get_q4_cublas(dev, cst);
+    const float alpha = 1.0f, beta = 0.0f;
+#ifdef LUCY_TARGET_SM60
+    const cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT;
+#else
+    const cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+#endif
+    cublasStatus_t cs = cublasGemmEx(
+        h, CUBLAS_OP_T, CUBLAS_OP_N,
+        N, M, K,
+        &alpha,
+        w_f16, CUDA_R_16F, K,
+        x_f16, CUDA_R_16F, K,
+        &beta,
+        y_f16, CUDA_R_16F, N,
+        CUBLAS_COMPUTE_32F, algo
+    );
+    return (cs == CUBLAS_STATUS_SUCCESS) ? V100_OK : V100_ERR_CUDA;
+}
+
 v100_status_t v100_sm70_scale_silu_inplace_f16(void* x_f16, float scale, int32_t num_elems, void* st) {
     sm70_scale_silu_inplace_kernel<<<(num_elems + 255) / 256, 256, 0, static_cast<cudaStream_t>(st)>>>(
         (__half*)x_f16, scale, num_elems);
