@@ -31,9 +31,15 @@ All runs verified at `0 NaN` and `0` corrupt outputs.
 
 ## Build
 
-### Tesla V100 (`sm_70`)
+### Tesla V100 SXM2 / NVLink (`sm_70`)
 ```bash
 cd cuda && ./build_sm70.sh
+cd ../rust && cargo build --release --features cuda
+```
+
+### Tesla V100 PCIe (`sm_70`, TP2 without NVLink)
+```bash
+cd cuda && ./build_sm70_pcie.sh
 cd ../rust && cargo build --release --features cuda
 ```
 
@@ -49,6 +55,13 @@ cd ../rust && cargo build --release --features cuda
 ```bash
 LD_LIBRARY_PATH=./cuda/build ./rust/target/release/lucy-engine   --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
 ```
+
+### V100 PCIe TP2 Serving (35B, 16GB×2 or 32GB×2)
+```bash
+CUDA_MODULE_LOADING=EAGER LUCY_SERVE_MTP_K=3 LD_LIBRARY_PATH=./cuda/build ./rust/target/release/lucy-engine \
+  --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18091 64 131072 lucy-qwen4-35b-a3b
+```
+> Place both PCIe V100 cards on the same CPU socket / PCIe root for lowest DDIO AllReduce latency. `LUCY_SM60_NO_FAST_MOE=1` is not needed on `sm_70`.
 
 ### P100 TP2 Serving (35B)
 ```bash

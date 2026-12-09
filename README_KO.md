@@ -29,9 +29,15 @@
 
 ## 빌드 방법
 
-### Tesla V100 (`sm_70`)
+### Tesla V100 SXM2 / NVLink (`sm_70`)
 ```bash
 cd cuda && ./build_sm70.sh
+cd ../rust && cargo build --release --features cuda
+```
+
+### Tesla V100 PCIe (`sm_70`, NVLink 없는 2장 구성)
+```bash
+cd cuda && ./build_sm70_pcie.sh
 cd ../rust && cargo build --release --features cuda
 ```
 
@@ -47,6 +53,13 @@ cd ../rust && cargo build --release --features cuda
 ```bash
 LD_LIBRARY_PATH=./cuda/build ./rust/target/release/lucy-engine   --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
 ```
+
+### V100 PCIe TP2 서빙 (35B, 16GB×2 또는 32GB×2)
+```bash
+CUDA_MODULE_LOADING=EAGER LUCY_SERVE_MTP_K=3 LD_LIBRARY_PATH=./cuda/build ./rust/target/release/lucy-engine \
+  --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18091 64 131072 lucy-qwen4-35b-a3b
+```
+> DDIO AllReduce 지연 시간을 최소화하려면 두 장을 같은 CPU 소켓(같은 PCIe 루트/스위치)에 장착하는 것을 권장합니다. `sm_70`에서는 `LUCY_SM60_NO_FAST_MOE=1`을 넣지 않아도 됩니다.
 
 ### P100 TP2 서빙 (35B)
 ```bash

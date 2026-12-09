@@ -3308,7 +3308,7 @@ v100_status_t v100_sm70_nvlink_allreduce_p2p128_f16(
     (void)local_src_f16;
     int32_t num_u4 = num_elems >> 3;
     const __half* const* srcs = reinterpret_cast<const __half* const*>(bank == 0 ? peer_srcs_bank0 : peer_srcs_bank1);
-#ifdef LUCY_TARGET_SM60
+#if defined(LUCY_TARGET_SM60) || defined(LUCY_PCIE_DDIO)
     CUdeviceptr pf[4] = {0}, pdf[4] = {0};
     sm60_lookup_peer_ptrs(peer_flags, world_size, pf);
     sm60_lookup_peer_ptrs(peer_done_flags, world_size, pdf);

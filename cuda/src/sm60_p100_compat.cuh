@@ -230,7 +230,15 @@ __global__ void sm60_ddio_reduce_hibw_u4_kernel(
 
 
 
-return (e == cudaSuccess) ? 0 : -1;
+static inline int lucy_dbg_chk_err(const char* fn) {
+    static int en = -1;
+    if (en < 0) en = getenv("LUCY_DBG_CUDA") ? 1 : 0;
+    cudaError_t e = cudaGetLastError();
+    if (en && e != cudaSuccess) {
+        static int c = 0;
+        if (c++ < 12) fprintf(stderr, "[LUCY KERNEL ERR] %s -> err=%d (%s)\n", fn, (int)e, cudaGetErrorString(e));
+    }
+    return (e == cudaSuccess) ? 0 : -1;
 }
 
 static inline void sm60_lookup_peer_ptrs(uint32_t* const* d_arr, int world_size, CUdeviceptr out[4]) {

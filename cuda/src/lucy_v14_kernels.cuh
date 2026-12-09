@@ -667,7 +667,7 @@ __global__ void sm70_p2p128_hc_inject_2048_smallm_graph_kernel(
     }
 }
 
-#ifdef LUCY_TARGET_SM60
+#if defined(LUCY_TARGET_SM60) || defined(LUCY_PCIE_DDIO)
 __global__ void sm60_hc_inject_2048_smallm_pure_kernel(
     __half* __restrict__ hyper_io,
     const __half* __restrict__ inject_raw,
@@ -717,7 +717,7 @@ v100_status_t v100_sm70_p2p128_hc_inject_2048_smallm_graph(
     uint32_t* d_ar_seq, int32_t M, int32_t bank, int32_t rank, int32_t world_size, void* st
 ) {
     const __half* const* srcs = reinterpret_cast<const __half* const*>(bank == 0 ? peer_srcs_bank0 : peer_srcs_bank1);
-#ifdef LUCY_TARGET_SM60
+#if defined(LUCY_TARGET_SM60) || defined(LUCY_PCIE_DDIO)
     (void)peer_done_flags; (void)d_ar_seq;
     cudaStream_t cst = static_cast<cudaStream_t>(st);
     CUdeviceptr pf[4] = {0};
