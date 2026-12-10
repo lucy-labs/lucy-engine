@@ -6,14 +6,16 @@
 
 ## 핵심 특징
 
-- **파이썬 0% 순수 Rust 서빙 런타임**: OpenAI 호환 HTTP API(`/v1/chat/completions`, `/v1/models`), 연속 배칭(Continuous Batching), 슬롯 인덱싱 Paged KV 캐시, 호스트 RAM 프리픽스 캐시를 단일 바이너리로 제공합니다.
-- **커스텀 양자화 CUDA 커널**:
-  - MoE `W4A8-g128`(`dp4a` 융합 역양자화 + GEMV/GEMM) 및 Dense `W8A16` 연산.
-  - Paged INT8(`Paged-Q8`) KV 캐시 및 Split-K GQA 디코딩.
-  - Multi-Token Prediction(`MTP-3` / `MTP-4`) 적응형 추측 검증 및 CUDA Graph 캡처.
-- **멀티 GPU 텐서 병렬화**:
-  - **V100 (`sm_70`)**: NVLink P2P AllReduce + 융합 HyperConnection 주입(8× V100-32GB `TP4 × 2`).
-  - **P100 (`sm_60`)**: PCIe Gen3 DDIO Zero-Copy AllReduce, 하드웨어 스트림 배리어(`cuStreamWriteValue32` / `cuStreamWaitValue32`), CUDA Graph 핑퐁 동기화(4× P100-16GB `TP2 × 2`).
+| 영역 | 구현 기능 |
+| --- | --- |
+| **다중 슬롯 동시 서빙 · 우선순위 큐** | **125B 최대 64슬롯 · 35B 최대 32슬롯** 연속 배칭 및 CUDA Graph 배치 디코딩(`B=4` 실측 35B **268 tok/s**, 125B **199 tok/s**). 요청별 `"priority"` JSON 필드 및 `X-Lucy-Priority` 헤더(`-100..100`, 동일 우선순위 FIFO) 지원. |
+| **동적 Paged Q8 KV 풀** | `KvPagePool`로 활성 페이지만 동적 할당 — 35B TP2 기준 **5 GiB VRAM으로 1.04M 토큰** KV 풀 운용. |
+| **RAM 프리픽스 캐시 · NVMe 영구 KV 창고** | GQA KV뿐 아니라 GDN 순환 상태·PLE 상태까지 시스템 RAM(`LUCY_RAM_PREFIX_GB=128`)에 보관해 `RestoreFull` 즉시 복원. `LUCY_PREFIX_DISK_DIR` 지정 시 NVMe 디스크에 영구 저장해 재기동 후에도 재사용. |
+| **0-VRAM CPU RAM PLE 스트리밍** | 대용량 PLE 임베딩 테이블을 호스트 RAM(`HostPleTable`)에 상주시켜 **VRAM 소비 0**으로 스트리밍 조회. |
+| **커스텀 양자화 CUDA 커널** | `FITQ 5.1bpw`(가중치 재사용 다중 토큰 MoE), `W4A8-g128`(`dp4a`), Dense `W8A16`, `Paged-Q8` Split-K GQA, CUDA Graph 캡처. |
+| **적응형 투기 디코딩** | **125B TP4**: 2상태 하이브리드(`MTP-3` ↔ `DFlash2-64K` + 무비용 `Suffix`, HTTP **82–109 tok/s**). **35B TP2**: `KO-FITQ-5.1bpw` + `MTP-4` + 동적 `Suffix`(`K≤8`, HTTP **113–134 tok/s**). |
+| **파이썬 0% OpenAI 호환 API** | 단일 Rust 바이너리 HTTP/SSE 서버(`/v1/chat/completions`, `/v1/completions`, `/v1/models`), `<think>` 추론 분리, `tools` · `tool_choice`(`none` / `auto` / `required` / 함수 지정), `response_format`(`json_object` / `json_schema`, 코드 펜스 자동 제거). |
+| **멀티 GPU 텐서 병렬화** | **V100 (`sm_70`)**: NVLink P2P AllReduce + 융합 HyperConnection 주입. **V100/P100 PCIe (`sm_70`/`sm_60`)**: PCIe Gen3 DDIO Zero-Copy AllReduce + 하드웨어 스트림 배리어. |
 
 ## 실측 벤치마크 요약
 

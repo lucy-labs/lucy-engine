@@ -289,7 +289,13 @@ pub struct ServeReq {
     pub max_new: usize,
     pub stop_strs: Vec<String>,
     pub sampling: SamplingParams,
+    pub priority: i32,
     pub tx: std::sync::mpsc::Sender<TokEvent>,
+}
+
+pub fn push_req_by_priority(q: &mut VecDeque<ServeReq>, req: ServeReq) {
+    let pos = q.iter().position(|existing| existing.priority < req.priority).unwrap_or(q.len());
+    q.insert(pos, req);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -762,10 +768,14 @@ pub fn handle_openai_conn(
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
     let mut content_len: usize = 0;
+    let mut hdr_priority: Option<i32> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
+            let kt = k.trim();
+            if kt.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
+            } else if kt.eq_ignore_ascii_case("x-lucy-priority") {
+                hdr_priority = v.trim().parse::<i32>().ok();
             }
         }
     }
@@ -937,7 +947,14 @@ pub fn handle_openai_conn(
     let req_num = total_reqs.fetch_add(1, Ordering::Relaxed) + 1;
     {
         let mut q = req_queue.lock().unwrap();
-        q.push_back(ServeReq { prompt_ids, max_new, stop_strs, sampling, tx });
+        let priority: i32 = root
+            .get("priority")
+            .and_then(|v| v.as_f32())
+            .map(|f| f.round() as i32)
+            .or(hdr_priority)
+            .unwrap_or(0)
+            .clamp(-100, 100);
+        push_req_by_priority(&mut q, ServeReq { prompt_ids, max_new, stop_strs, sampling, priority, tx });
         queued_count.store(q.len(), Ordering::Relaxed);
     }
     let req_id = format!("chatcmpl-lucy-{}", req_num);
@@ -1224,5 +1241,21 @@ mod tests {
             &[format!("JSON_SCHEMA: {}", js)],
         );
         assert!(pr.contains("JSON_SCHEMA:") && pr.contains("<|im_start|>system"));
+    }
+
+    #[test]
+    fn priority_queue_ordering_and_fifo_tiebreak() {
+        let mut q = VecDeque::new();
+        let mk = |id: i64, prio: i32| {
+            let (tx, _rx) = mpsc::channel();
+            ServeReq { prompt_ids: vec![id], max_new: 8, stop_strs: vec![], sampling: SamplingParams::default(), priority: prio, tx }
+        };
+        push_req_by_priority(&mut q, mk(1, 0));
+        push_req_by_priority(&mut q, mk(2, 10));
+        push_req_by_priority(&mut q, mk(3, 0));
+        push_req_by_priority(&mut q, mk(4, 10));
+        push_req_by_priority(&mut q, mk(5, -5));
+        let order: Vec<i64> = q.into_iter().map(|r| r.prompt_ids[0]).collect();
+        assert_eq!(order, vec![2, 4, 1, 3, 5]);
     }
 }

@@ -83,6 +83,8 @@ pub struct HostPrefixMetrics {
     pub saved_tokens: AtomicU64,
     pub evictions: AtomicU64,
     pub used_bytes: AtomicU64,
+    pub disk_saves: AtomicU64,
+    pub disk_loads: AtomicU64,
     pub capacity_bytes: u64,
 }
 
@@ -95,6 +97,8 @@ impl HostPrefixMetrics {
             saved_tokens: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             used_bytes: AtomicU64::new(0),
+            disk_saves: AtomicU64::new(0),
+            disk_loads: AtomicU64::new(0),
             capacity_bytes,
         })
     }
@@ -196,6 +200,79 @@ impl RankSnapshot {
             + self.gqa_k_scale.len()
             + self.gqa_v_scale.len()
     }
+
+    pub fn disk_path(dir: &std::path::Path, id: u64, rank: usize) -> std::path::PathBuf {
+        dir.join(format!("snap_{:016x}_r{}.bin", id, rank))
+    }
+
+    pub fn save_to_disk(&self, dir: &std::path::Path, id: u64, rank: usize) -> Result<(), String> {
+        use std::io::Write;
+        std::fs::create_dir_all(dir).map_err(|e| format!("create_dir_all: {}", e))?;
+        let final_path = Self::disk_path(dir, id, rank);
+        let tmp_path = dir.join(format!("snap_{:016x}_r{}.bin.tmp", id, rank));
+        let mut f = std::fs::File::create(&tmp_path).map_err(|e| format!("create tmp: {}", e))?;
+        f.write_all(b"LCSN0001").map_err(|e| e.to_string())?;
+        f.write_all(&(self.prefix_len as u64).to_le_bytes()).map_err(|e| e.to_string())?;
+        for slice in [
+            &self.ple_conv_st, &self.gdn_conv_st, &self.gdn_rec_st,
+            &self.gqa_k_cache, &self.gqa_v_cache, &self.gqa_k_scale, &self.gqa_v_scale,
+        ] {
+            f.write_all(&(slice.len() as u64).to_le_bytes()).map_err(|e| e.to_string())?;
+            f.write_all(slice).map_err(|e| e.to_string())?;
+        }
+        f.flush().map_err(|e| e.to_string())?;
+        drop(f);
+        std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("rename snap: {}", e))?;
+        Ok(())
+    }
+
+    pub fn load_from_disk(dir: &std::path::Path, id: u64, rank: usize) -> Option<Self> {
+        use std::io::Read;
+        let path = Self::disk_path(dir, id, rank);
+        let mut f = std::fs::File::open(&path).ok()?;
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).ok()?;
+        if &magic != b"LCSN0001" {
+            return None;
+        }
+        let mut u64b = [0u8; 8];
+        f.read_exact(&mut u64b).ok()?;
+        let prefix_len = u64::from_le_bytes(u64b) as usize;
+        let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(7);
+        for _ in 0..7 {
+            f.read_exact(&mut u64b).ok()?;
+            let n = u64::from_le_bytes(u64b) as usize;
+            if n > 2 * 1024 * 1024 * 1024 {
+                return None;
+            }
+            let mut v = vec![0u8; n];
+            f.read_exact(&mut v).ok()?;
+            bufs.push(v);
+        }
+        let mut it = bufs.into_iter();
+        Some(Self {
+            prefix_len,
+            ple_conv_st: it.next()?,
+            gdn_conv_st: it.next()?,
+            gdn_rec_st: it.next()?,
+            gqa_k_cache: it.next()?,
+            gqa_v_cache: it.next()?,
+            gqa_k_scale: it.next()?,
+            gqa_v_scale: it.next()?,
+        })
+    }
+
+    pub fn remove_from_disk(dir: &std::path::Path, id: u64, rank: usize) {
+        let _ = std::fs::remove_file(Self::disk_path(dir, id, rank));
+    }
+}
+
+pub fn disk_vault_dir_from_env() -> Option<std::path::PathBuf> {
+    std::env::var("LUCY_PREFIX_DISK_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 /// 프리픽스 조회 적중 결과.
@@ -514,6 +591,108 @@ impl HostPrefixIndex {
         self.metrics.entries.store(self.entries.len(), Ordering::Relaxed);
         self.metrics.used_bytes.store(self.used_bytes, Ordering::Relaxed);
     }
+
+    pub fn save_disk_index(&self, dir: &std::path::Path) -> Result<(), String> {
+        use std::io::Write;
+        std::fs::create_dir_all(dir).map_err(|e| format!("create_dir_all: {}", e))?;
+        let final_path = dir.join("index.bin");
+        let tmp_path = dir.join("index.bin.tmp");
+        let mut f = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+        f.write_all(b"LCKV0001").map_err(|e| e.to_string())?;
+        f.write_all(&self.next_id.to_le_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(&self.tick.to_le_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(&(self.entries.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+        for (&id, e) in &self.entries {
+            f.write_all(&id.to_le_bytes()).map_err(|e| e.to_string())?;
+            f.write_all(&e.key.h1.to_le_bytes()).map_err(|e| e.to_string())?;
+            f.write_all(&e.key.h2.to_le_bytes()).map_err(|e| e.to_string())?;
+            f.write_all(&(e.key.len as u64).to_le_bytes()).map_err(|e| e.to_string())?;
+            f.write_all(&e.ple_prev2[0].to_le_bytes()).map_err(|e| e.to_string())?;
+            f.write_all(&e.ple_prev2[1].to_le_bytes()).map_err(|e| e.to_string())?;
+            let ft = e.first_tok.unwrap_or(i32::MIN);
+            f.write_all(&ft.to_le_bytes()).map_err(|e| e.to_string())?;
+            f.write_all(&e.total_bytes.to_le_bytes()).map_err(|e| e.to_string())?;
+            f.write_all(&e.last_used_tick.to_le_bytes()).map_err(|e| e.to_string())?;
+            f.write_all(&(e.tokens.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+            for &t in &e.tokens {
+                f.write_all(&t.to_le_bytes()).map_err(|e| e.to_string())?;
+            }
+        }
+        f.flush().map_err(|e| e.to_string())?;
+        drop(f);
+        std::fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn load_disk_index(&mut self, dir: &std::path::Path) -> usize {
+        use std::io::Read;
+        let path = dir.join("index.bin");
+        let mut f = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(_) => return 0,
+        };
+        let mut magic = [0u8; 8];
+        if f.read_exact(&mut magic).is_err() || &magic != b"LCKV0001" {
+            return 0;
+        }
+        let mut b8 = [0u8; 8];
+        let mut b4 = [0u8; 4];
+        if f.read_exact(&mut b8).is_err() { return 0; }
+        let next_id = u64::from_le_bytes(b8);
+        if f.read_exact(&mut b8).is_err() { return 0; }
+        let tick = u64::from_le_bytes(b8);
+        if f.read_exact(&mut b4).is_err() { return 0; }
+        let count = u32::from_le_bytes(b4) as usize;
+        let mut loaded = 0usize;
+        for _ in 0..count {
+            if f.read_exact(&mut b8).is_err() { break; }
+            let id = u64::from_le_bytes(b8);
+            if f.read_exact(&mut b8).is_err() { break; }
+            let h1 = u64::from_le_bytes(b8);
+            if f.read_exact(&mut b8).is_err() { break; }
+            let h2 = u64::from_le_bytes(b8);
+            if f.read_exact(&mut b8).is_err() { break; }
+            let klen = u64::from_le_bytes(b8) as usize;
+            if f.read_exact(&mut b8).is_err() { break; }
+            let p0 = i64::from_le_bytes(b8);
+            if f.read_exact(&mut b8).is_err() { break; }
+            let p1 = i64::from_le_bytes(b8);
+            if f.read_exact(&mut b4).is_err() { break; }
+            let ft_raw = i32::from_le_bytes(b4);
+            let first_tok = if ft_raw == i32::MIN { None } else { Some(ft_raw) };
+            if f.read_exact(&mut b8).is_err() { break; }
+            let total_bytes = u64::from_le_bytes(b8);
+            if f.read_exact(&mut b8).is_err() { break; }
+            let last_used_tick = u64::from_le_bytes(b8);
+            if f.read_exact(&mut b4).is_err() { break; }
+            let tlen = u32::from_le_bytes(b4) as usize;
+            if tlen > 1_048_576 { break; }
+            let mut tokens = Vec::with_capacity(tlen);
+            let mut ok = true;
+            for _ in 0..tlen {
+                if f.read_exact(&mut b8).is_err() { ok = false; break; }
+                tokens.push(i64::from_le_bytes(b8));
+            }
+            if !ok || !RankSnapshot::disk_path(dir, id, 0).exists() {
+                continue;
+            }
+            if self.cfg.capacity_bytes > 0 && self.used_bytes.saturating_add(total_bytes) > self.cfg.capacity_bytes {
+                continue;
+            }
+            let key = PrefixKey { h1, h2, len: klen };
+            self.entries.insert(id, IndexEntry {
+                key, tokens, ple_prev2: [p0, p1], first_tok, total_bytes, last_used_tick,
+            });
+            self.by_key.entry(key).or_default().push(id);
+            *self.len_counts.entry(klen).or_insert(0) += 1;
+            self.used_bytes = self.used_bytes.saturating_add(total_bytes);
+            loaded += 1;
+        }
+        self.next_id = self.next_id.max(next_id);
+        self.tick = self.tick.max(tick);
+        self.sync_metrics();
+        loaded
+    }
 }
 
 
@@ -747,5 +926,36 @@ mod tests {
         assert!(pool.free_slot(0, &mut pt));
         assert_eq!(pool.free_pages(), 4);
         assert_eq!(pt[0], -1);
+    }
+
+    #[test]
+    fn disk_vault_roundtrip_across_restart() {
+        let tmp = std::env::temp_dir().join(format!("lucy_kv_vault_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cfg = HostPrefixConfig { capacity_bytes: 1024 * 1024 * 1024, min_prefix_tokens: 4, stride_tokens: 0 };
+        let m1 = HostPrefixMetrics::new(cfg.capacity_bytes);
+        let mut idx1 = HostPrefixIndex::new(cfg, m1);
+        let toks: Vec<i64> = (100..116).collect();
+        let (id, ev) = idx1.reserve_insert(toks.clone(), [114, 115], Some(777), None).unwrap();
+        assert!(ev.is_empty());
+        let mut snap = RankSnapshot::allocate(toks.len());
+        snap.ple_conv_st[0] = 0x5A;
+        snap.gqa_k_cache[0] = 0xA5;
+        snap.save_to_disk(&tmp, id, 0).unwrap();
+        idx1.save_disk_index(&tmp).unwrap();
+        let m2 = HostPrefixMetrics::new(cfg.capacity_bytes);
+        let mut idx2 = HostPrefixIndex::new(cfg, m2);
+        assert_eq!(idx2.load_disk_index(&tmp), 1);
+        let hit = idx2.lookup_longest(&toks).unwrap();
+        assert_eq!(hit.id, id);
+        assert_eq!(hit.first_tok, Some(777));
+        assert!(hit.is_full_exact);
+        let loaded = RankSnapshot::load_from_disk(&tmp, hit.id, 0).unwrap();
+        assert_eq!(loaded.prefix_len, toks.len());
+        assert_eq!(loaded.ple_conv_st[0], 0x5A);
+        assert_eq!(loaded.gqa_k_cache[0], 0xA5);
+        RankSnapshot::remove_from_disk(&tmp, id, 0);
+        assert!(RankSnapshot::load_from_disk(&tmp, id, 0).is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

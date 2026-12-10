@@ -8,14 +8,16 @@ Pure-Rust + custom CUDA inference engine built from scratch for legacy datacente
 
 ## Key Features
 
-- **Zero-Python Pure Rust Runtime**: OpenAI-compatible HTTP server (`/v1/chat/completions`, `/v1/models`), continuous batching, slot-indexed paged KV cache, and host RAM prefix caching.
-- **Custom Quantized CUDA Kernels**:
-  - MoE `W4A8-g128` (`dp4a` fused dequant + GEMV/GEMM) and Dense `W8A16` projections.
-  - Paged INT8 (`Paged-Q8`) KV cache with Split-K GQA decoding.
-  - Multi-Token Prediction (`MTP-3` / `MTP-4`) with adaptive speculative verification and CUDA Graph capture.
-- **Multi-GPU Tensor Parallelism**:
-  - **V100 (`sm_70`)**: NVLink P2P AllReduce + fused HyperConnection injection (`TP4 x 2` on 8x V100-32GB).
-  - **P100 (`sm_60`)**: PCIe Gen3 DDIO zero-copy AllReduce with hardware stream barriers (`cuStreamWriteValue32` / `cuStreamWaitValue32`) and CUDA Graph ping-pong synchronization (`TP2 x 2` on 4x P100-16GB).
+| Area | Native Capability |
+| --- | --- |
+| **Concurrent Serving & Priority Queue** | Continuous batching up to **64 slots (125B)** / **32 slots (35B)** with CUDA Graph batched decode (`B=4`: **268 tok/s** 35B, **199 tok/s** 125B). Supports per-request `"priority"` JSON field and `X-Lucy-Priority` HTTP header (`-100..100`, FIFO tie-breaking). |
+| **Dynamic Paged Q8 KV Pool** | On-demand `KvPagePool` allocates only active pages — **1.04M token capacity in 5 GiB VRAM** on 35B TP2. |
+| **RAM Prefix Cache + NVMe Persistent KV Vault** | Stores full-state snapshots (GQA KV + GDN recurrent + PLE conv states) in host RAM (`LUCY_RAM_PREFIX_GB=128`) with instant `RestoreFull`, plus optional NVMe disk persistence (`LUCY_PREFIX_DISK_DIR`) surviving restarts. |
+| **Zero-VRAM CPU RAM PLE Streaming** | Keeps large PLE embedding tables in host RAM (`HostPleTable`) with **0 VRAM footprint**. |
+| **Custom Quantized CUDA Kernels** | `FITQ 5.1bpw` (weight-reusing multi-token MoE), `W4A8-g128` (`dp4a`), `W8A16` dense projections, `Paged-Q8` Split-K GQA, and CUDA Graph capture. |
+| **Adaptive Speculative Decoding** | **125B TP4**: 2-state hybrid (`MTP-3` ↔ `DFlash2-64K` + zero-cost `Suffix`, **82–109 tok/s** HTTP). **35B TP2**: `KO-FITQ-5.1bpw` + `MTP-4` + dynamic `Suffix` (`K≤8`, **113–134 tok/s** HTTP). |
+| **Zero-Python OpenAI API** | Single-binary Rust HTTP/SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`) with `<think>` reasoning split, `tools` / `tool_choice` (`none` / `auto` / `required` / function), and `response_format` (`json_object` / `json_schema` with automatic fence stripping). |
+| **Multi-GPU Tensor Parallelism** | **V100 (`sm_70`)**: NVLink P2P AllReduce + fused HyperConnection injection. **V100/P100 PCIe (`sm_70`/`sm_60`)**: PCIe Gen3 DDIO zero-copy AllReduce with hardware stream barriers. |
 
 ## Benchmark Summary
 

@@ -4413,6 +4413,15 @@ mod cuda_rt {
                 let mut pending_prefill: Option<PendingPrefill> = None;
                 let mut prefix_index = HostPrefixIndex::new(prefix_cfg, Arc::clone(&prefix_metrics));
                 let mut rank_snapshots: HashMap<u64, RankSnapshot> = HashMap::new();
+                let prefix_disk_dir = crate::host_prefix_cache::disk_vault_dir_from_env();
+                if r == 0 {
+                    if let Some(ref d) = prefix_disk_dir {
+                        let loaded = prefix_index.load_disk_index(d);
+                        if loaded > 0 {
+                            println!("[Lucy KV Vault] Restored {} persistent prefix entries from {}", loaded, d.display());
+                        }
+                    }
+                }
                 let mut kv_pool = KvPagePool::new(max_slots, max_pages_per_slot, num_kv_pages);
                 let mark_pt_dirty = || {
                     for k in 0..4 {
@@ -4659,6 +4668,14 @@ mod cuda_rt {
                         }
                         StepCmd::RestoreFull { slot, restore_cache_id } => {
                             if r == 0 { srv_df_owner = None; srv_df_ctx_len = 0; srv_df_active = false; srv_df_cooldown = 0; }
+                            if !rank_snapshots.contains_key(&restore_cache_id) {
+                                if let Some(ref d) = prefix_disk_dir {
+                                    if let Some(snap) = RankSnapshot::load_from_disk(d, restore_cache_id, r) {
+                                        prefix_metrics.disk_loads.fetch_add(1, Ordering::Relaxed);
+                                        rank_snapshots.insert(restore_cache_id, snap);
+                                    }
+                                }
+                            }
                             if let Some(snap) = rank_snapshots.get(&restore_cache_id) {
                                 restore_slot_from_snapshot(slot, snap, &local_page_table);
                             }
@@ -4731,6 +4748,14 @@ mod cuda_rt {
                             }
                             unsafe {
                                 if let Some(cid) = restore_cache_id {
+                                    if !rank_snapshots.contains_key(&cid) {
+                                        if let Some(ref d) = prefix_disk_dir {
+                                            if let Some(snap) = RankSnapshot::load_from_disk(d, cid, r) {
+                                                prefix_metrics.disk_loads.fetch_add(1, Ordering::Relaxed);
+                                                rank_snapshots.insert(cid, snap);
+                                            }
+                                        }
+                                    }
                                     if let Some(snap) = rank_snapshots.get(&cid) {
                                         restore_slot_from_snapshot(slot, snap, &local_page_table);
                                     }
@@ -4860,10 +4885,21 @@ mod cuda_rt {
                                     }
                                 }
                                 if let Some((sid, snap)) = pending_snap {
+                                    if let Some(ref d) = prefix_disk_dir {
+                                        if snap.save_to_disk(d, sid, r).is_ok() {
+                                            prefix_metrics.disk_saves.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        if r == 0 {
+                                            let _ = prefix_index.save_disk_index(d);
+                                        }
+                                    }
                                     rank_snapshots.insert(sid, snap);
                                 }
                                 for eid in &evict_cache_ids {
                                     rank_snapshots.remove(eid);
+                                    if let Some(ref d) = prefix_disk_dir {
+                                        RankSnapshot::remove_from_disk(d, *eid, r);
+                                    }
                                 }
                                 if use_topk {
                                     for tk in 0..16 {
@@ -4900,7 +4936,7 @@ mod cuda_rt {
                                         best
                                     };
                                     if let Some(sid) = pf.last_save_id {
-                                        prefix_index.set_first_tok(sid, nt);
+                                        prefix_index.set_first_tok(sid, nt); if let Some(ref d) = prefix_disk_dir { let _ = prefix_index.save_disk_index(d); }
                                     }
                                     let p_len = pf.req.prompt_ids.len();
                                     let is_eos = nt as i64 == EOS_ID || nt == 248046;
@@ -4957,10 +4993,21 @@ mod cuda_rt {
                             } else {
                                 unsafe { v100_sm70_stream_sync(st); }
                                 if let Some((sid, snap)) = pending_snap {
+                                    if let Some(ref d) = prefix_disk_dir {
+                                        if snap.save_to_disk(d, sid, r).is_ok() {
+                                            prefix_metrics.disk_saves.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        if r == 0 {
+                                            let _ = prefix_index.save_disk_index(d);
+                                        }
+                                    }
                                     rank_snapshots.insert(sid, snap);
                                 }
                                 for eid in &evict_cache_ids {
                                     rank_snapshots.remove(eid);
+                                    if let Some(ref d) = prefix_disk_dir {
+                                        RankSnapshot::remove_from_disk(d, *eid, r);
+                                    }
                                 }
                                 bar.wait();
                             }
