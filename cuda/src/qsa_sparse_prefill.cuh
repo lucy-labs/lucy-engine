@@ -796,6 +796,64 @@ __global__ void sm70_qsa_gqa_prefill_sparse_int8_6h_gated_kernel(
     }
 }
 
+#ifndef LUCY_I8X4_TO_H2X2_DEFINED
+#define LUCY_I8X4_TO_H2X2_DEFINED
+static __device__ __forceinline__ void lucy_i8x4_to_h2x2(uint32_t u4, __half2& h01, __half2& h23) {
+    uint32_t x = u4 ^ 0x80808080u;
+    uint32_t lo = __byte_perm(x, 0x64646464u, 0x4140);
+    uint32_t hi = __byte_perm(x, 0x64646464u, 0x4342);
+    const __half2 bias = __float2half2_rn(-1152.0f);
+    h01 = __hadd2(*reinterpret_cast<const __half2*>(&lo), bias);
+    h23 = __hadd2(*reinterpret_cast<const __half2*>(&hi), bias);
+}
+#endif
+
+__global__ void sm70_qwen4_hc_group_rmsnorm_reg128_kernel(
+    const __half* __restrict__ hyper_in,
+    const __half* __restrict__ hc_norm_w,
+    __half* __restrict__ hyper_normed,
+    int32_t M, int32_t hc_count, float eps
+) {
+    const int32_t s = blockIdx.x;
+    const int32_t m = blockIdx.y;
+    const int32_t tid = threadIdx.x;
+    if (s >= hc_count || m >= M) return;
+    const uint4* x4 = reinterpret_cast<const uint4*>(hyper_in + ((size_t)m * hc_count + s) * 2048);
+    const uint4* w4 = reinterpret_cast<const uint4*>(hc_norm_w + (size_t)s * 2048);
+    uint4* y4 = reinterpret_cast<uint4*>(hyper_normed + ((size_t)m * hc_count + s) * 2048);
+    uint4 xv0 = __ldg(&x4[tid]);
+    uint4 xv1 = __ldg(&x4[tid + 128]);
+    const __half2* h0 = reinterpret_cast<const __half2*>(&xv0);
+    const __half2* h1 = reinterpret_cast<const __half2*>(&xv1);
+    float ss = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 a = __half22float2(h0[j]), b = __half22float2(h1[j]);
+        ss = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(b.x, b.x, fmaf(b.y, b.y, ss))));
+    }
+    __shared__ float sb[4];
+    int lane = tid & 31, wid = tid >> 5;
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) sb[wid] = ss;
+    __syncthreads();
+    float inv = rsqrtf((sb[0] + sb[1] + sb[2] + sb[3]) * (1.0f / 2048.0f) + eps);
+    uint4 wv0 = __ldg(&w4[tid]), wv1 = __ldg(&w4[tid + 128]);
+    const __half2* wh0 = reinterpret_cast<const __half2*>(&wv0);
+    const __half2* wh1 = reinterpret_cast<const __half2*>(&wv1);
+    uint4 ov0, ov1;
+    __half2* oh0 = reinterpret_cast<__half2*>(&ov0);
+    __half2* oh1 = reinterpret_cast<__half2*>(&ov1);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 a = __half22float2(h0[j]), wa = __half22float2(wh0[j]);
+        float2 b = __half22float2(h1[j]), wb = __half22float2(wh1[j]);
+        oh0[j] = __floats2half2_rn(a.x * inv * (1.0f + wa.x), a.y * inv * (1.0f + wa.y));
+        oh1[j] = __floats2half2_rn(b.x * inv * (1.0f + wb.x), b.y * inv * (1.0f + wb.y));
+    }
+    y4[tid] = ov0;
+    y4[tid + 128] = ov1;
+}
+
 __global__ void sm70_qwen4_hc_group_rmsnorm_vec_kernel(
     const __half* __restrict__ hyper_in,
     const __half* __restrict__ hc_norm_w,
@@ -936,11 +994,16 @@ v100_status_t v100_sm70_qsa_gqa_prefill_sparse_int8_6h_gated_f16(
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
 v100_status_t v100_sm70_qwen4_hc_group_rmsnorm_vec_f16(
-    const void* hi, const void* w, void* ho, int32_t M, int32_t hc, int32_t H, float eps, void* st
+    const void* hyper_in, const void* hc_norm_w, void* hyper_normed, int32_t M, int32_t hc_count, int32_t H, float eps, void* st
 ) {
-    dim3 g(hc, M);
-    sm70_qwen4_hc_group_rmsnorm_vec_kernel<<<g, 256, 0, static_cast<cudaStream_t>(st)>>>(
-        (const __half*)hi, (const __half*)w, (__half*)ho, M, hc, H, eps);
+    dim3 g(hc_count, M);
+    if (H == 2048) {
+        sm70_qwen4_hc_group_rmsnorm_reg128_kernel<<<g, 128, 0, static_cast<cudaStream_t>(st)>>>(
+            (const __half*)hyper_in, (const __half*)hc_norm_w, (__half*)hyper_normed, M, hc_count, eps);
+    } else {
+        sm70_qwen4_hc_group_rmsnorm_vec_kernel<<<g, 256, 0, static_cast<cudaStream_t>(st)>>>(
+            (const __half*)hyper_in, (const __half*)hc_norm_w, (__half*)hyper_normed, M, hc_count, H, eps);
+    }
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
 v100_status_t v100_sm70_qwen4_hc_mix_vec_f16(
@@ -1218,28 +1281,33 @@ v100_status_t v100_sm70_qwen4_shared_gate_up_swiglu_multim_f16(
  * 7. Lossless-Grade In-Memory W8A16 (Per-Row INT8) Dense + HC + Shared Kernels
  *    (Zero disk modification, 2x less HBM2 bandwidth for M=1..8 decode/verify!)
  * ========================================================================== */
-template <int TM>
+template <int TM, bool F32_OUT = false>
 __global__ void sm70_w8a16_gemv_multim_kernel(
     const __half* __restrict__ x,
     const int8_t* __restrict__ w_i8,
     const __half* __restrict__ w_sc,
-    __half* __restrict__ y,
+    void* __restrict__ y_void,
     int32_t N, int32_t K
 ) {
     const int32_t n = blockIdx.x * blockDim.y + threadIdx.y;
     const int32_t lane = threadIdx.x;
     if (n >= N) return;
     const int32_t k16 = K >> 4;
-    const int4* w16 = reinterpret_cast<const int4*>(w_i8 + (size_t)n * K);
+    const uint4* w16 = reinterpret_cast<const uint4*>(w_i8 + (size_t)n * K);
     float acc[TM];
     #pragma unroll
     for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
     for (int32_t i = lane; i < k16; i += 32) {
-        int4 wi = __ldg(&w16[i]);
-        const int8_t* wb = reinterpret_cast<const int8_t*>(&wi);
-        float wf[16];
+        uint4 wi = __ldg(&w16[i]);
+        uint32_t ws[4] = {wi.x, wi.y, wi.z, wi.w};
+        float2 fw[8];
         #pragma unroll
-        for (int j = 0; j < 16; ++j) wf[j] = (float)wb[j];
+        for (int j = 0; j < 4; ++j) {
+            __half2 h0, h1;
+            lucy_i8x4_to_h2x2(ws[j], h0, h1);
+            fw[j * 2 + 0] = __half22float2(h0);
+            fw[j * 2 + 1] = __half22float2(h1);
+        }
         #pragma unroll
         for (int m = 0; m < TM; ++m) {
             const uint4* xptr = reinterpret_cast<const uint4*>(x + (size_t)m * K) + (i << 1);
@@ -1250,12 +1318,12 @@ __global__ void sm70_w8a16_gemv_multim_kernel(
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float2 xf = __half22float2(xh0[j]);
-                acc[m] = fmaf(xf.x, wf[j * 2 + 0], fmaf(xf.y, wf[j * 2 + 1], acc[m]));
+                acc[m] = fmaf(xf.x, fw[j].x, fmaf(xf.y, fw[j].y, acc[m]));
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float2 xf = __half22float2(xh1[j]);
-                acc[m] = fmaf(xf.x, wf[8 + j * 2 + 0], fmaf(xf.y, wf[8 + j * 2 + 1], acc[m]));
+                acc[m] = fmaf(xf.x, fw[4 + j].x, fmaf(xf.y, fw[4 + j].y, acc[m]));
             }
         }
     }
@@ -1263,7 +1331,10 @@ __global__ void sm70_w8a16_gemv_multim_kernel(
     #pragma unroll
     for (int m = 0; m < TM; ++m) {
         float v = warp_reduce_sum(acc[m]) * sc;
-        if (lane == 0) y[(size_t)m * N + n] = __float2half(v);
+        if (lane == 0) {
+            if constexpr (F32_OUT) reinterpret_cast<float*>(y_void)[(size_t)m * N + n] = v;
+            else reinterpret_cast<__half*>(y_void)[(size_t)m * N + n] = __float2half(v);
+        }
     }
 }
 
@@ -1418,6 +1489,92 @@ __global__ void sm70_w8a16_shared_gate_up_swiglu_multim_kernel(
     }
 }
 
+template <int TM>
+__global__ void sm70_w8a16_shared_gate_up_swiglu_gs_multim_kernel(
+    const __half* __restrict__ x,
+    const int8_t* __restrict__ wg_i8, const __half* __restrict__ wg_sc,
+    const int8_t* __restrict__ wu_i8, const __half* __restrict__ wu_sc,
+    const __half* __restrict__ gs_w,
+    __half* __restrict__ out,
+    __half* __restrict__ gs_out,
+    int32_t N, int32_t K
+) {
+    const int32_t main_blocks = (N + 3) >> 2;
+    const int32_t lane = threadIdx.x;
+    const int32_t wid = threadIdx.y;
+    if (blockIdx.x == main_blocks) {
+        const int32_t tid = wid * 32 + lane;
+        const int32_t k8 = K >> 3;
+        const uint4* gw = reinterpret_cast<const uint4*>(gs_w);
+        float acc[TM];
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+        for (int32_t i = tid; i < k8; i += 128) {
+            uint4 wv = __ldg(&gw[i]);
+            const __half2* wh = reinterpret_cast<const __half2*>(&wv);
+            float2 fw[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) fw[j] = __half22float2(wh[j]);
+            #pragma unroll
+            for (int m = 0; m < TM; ++m) {
+                uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + (size_t)m * K) + i);
+                const __half2* xh = reinterpret_cast<const __half2*>(&xv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 fx = __half22float2(xh[j]);
+                    acc[m] = fmaf(fx.x, fw[j].x, fmaf(fx.y, fw[j].y, acc[m]));
+                }
+            }
+        }
+        __shared__ float sb[4][TM];
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            float v = warp_reduce_sum(acc[m]);
+            if (lane == 0) sb[wid][m] = v;
+        }
+        __syncthreads();
+        if (wid == 0 && lane < TM) {
+            gs_out[lane] = __float2half(sb[0][lane] + sb[1][lane] + sb[2][lane] + sb[3][lane]);
+        }
+        return;
+    }
+    const int32_t n = blockIdx.x * 4 + wid;
+    if (n >= N) return;
+    const int32_t k8 = K >> 3;
+    const uint2* wg8 = reinterpret_cast<const uint2*>(wg_i8 + (size_t)n * K);
+    const uint2* wu8 = reinterpret_cast<const uint2*>(wu_i8 + (size_t)n * K);
+    float ga[TM], ua[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) { ga[m] = 0.0f; ua[m] = 0.0f; }
+    for (int32_t i = lane; i < k8; i += 32) {
+        uint2 gi = __ldg(&wg8[i]); uint2 ui = __ldg(&wu8[i]);
+        __half2 gh0, gh1, gh2, gh3, uh0, uh1, uh2, uh3;
+        lucy_i8x4_to_h2x2(gi.x, gh0, gh1); lucy_i8x4_to_h2x2(gi.y, gh2, gh3);
+        lucy_i8x4_to_h2x2(ui.x, uh0, uh1); lucy_i8x4_to_h2x2(ui.y, uh2, uh3);
+        float2 fg[4] = {__half22float2(gh0), __half22float2(gh1), __half22float2(gh2), __half22float2(gh3)};
+        float2 fu[4] = {__half22float2(uh0), __half22float2(uh1), __half22float2(uh2), __half22float2(uh3)};
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + (size_t)m * K) + i);
+            const __half2* xh = reinterpret_cast<const __half2*>(&xv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 fx = __half22float2(xh[j]);
+                ga[m] = fmaf(fx.x, fg[j].x, fmaf(fx.y, fg[j].y, ga[m]));
+                ua[m] = fmaf(fx.x, fu[j].x, fmaf(fx.y, fu[j].y, ua[m]));
+            }
+        }
+    }
+    const float sg = __half2float(__ldg(&wg_sc[n]));
+    const float su = __half2float(__ldg(&wu_sc[n]));
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        float g = warp_reduce_sum(ga[m]) * sg;
+        float u = warp_reduce_sum(ua[m]) * su;
+        if (lane == 0) out[(size_t)m * N + n] = __float2half((g / (1.0f + __expf(-g))) * u);
+    }
+}
+
 __global__ void sm70_w8_dequant_f16_kernel(
     const int8_t* __restrict__ w_i8,
     const __half* __restrict__ w_sc,
@@ -1539,6 +1696,56 @@ v100_status_t v100_sm70_w8a16_shared_gate_up_swiglu_multim_f16(
         case 6: sm70_w8a16_shared_gate_up_swiglu_multim_kernel<6><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)wg_i8, (const __half*)wg_sc, (const int8_t*)wu_i8, (const __half*)wu_sc, (__half*)out, N, K); break;
         case 7: sm70_w8a16_shared_gate_up_swiglu_multim_kernel<7><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)wg_i8, (const __half*)wg_sc, (const int8_t*)wu_i8, (const __half*)wu_sc, (__half*)out, N, K); break;
         case 8: sm70_w8a16_shared_gate_up_swiglu_multim_kernel<8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)wg_i8, (const __half*)wg_sc, (const int8_t*)wu_i8, (const __half*)wu_sc, (__half*)out, N, K); break;
+        default: return V100_ERR_CUDA;
+    }
+    return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+}
+v100_status_t v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(
+    const void* x, const void* wg_i8, const void* wg_sc, const void* wu_i8, const void* wu_sc,
+    const void* gs_w, void* out, void* gs_out, int32_t M, int32_t N, int32_t K, void* st
+) {
+    cudaStream_t cst = static_cast<cudaStream_t>(st);
+    dim3 b(32, 4);
+    dim3 g(((N + 3) >> 2) + 1, 1);
+    switch (M) {
+        case 1: sm70_w8a16_shared_gate_up_swiglu_gs_multim_kernel<1><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)wg_i8, (const __half*)wg_sc, (const int8_t*)wu_i8, (const __half*)wu_sc, (const __half*)gs_w, (__half*)out, (__half*)gs_out, N, K); break;
+        case 2: sm70_w8a16_shared_gate_up_swiglu_gs_multim_kernel<2><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)wg_i8, (const __half*)wg_sc, (const int8_t*)wu_i8, (const __half*)wu_sc, (const __half*)gs_w, (__half*)out, (__half*)gs_out, N, K); break;
+        case 3: sm70_w8a16_shared_gate_up_swiglu_gs_multim_kernel<3><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)wg_i8, (const __half*)wg_sc, (const int8_t*)wu_i8, (const __half*)wu_sc, (const __half*)gs_w, (__half*)out, (__half*)gs_out, N, K); break;
+        case 4: sm70_w8a16_shared_gate_up_swiglu_gs_multim_kernel<4><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)wg_i8, (const __half*)wg_sc, (const int8_t*)wu_i8, (const __half*)wu_sc, (const __half*)gs_w, (__half*)out, (__half*)gs_out, N, K); break;
+        case 5: sm70_w8a16_shared_gate_up_swiglu_gs_multim_kernel<5><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)wg_i8, (const __half*)wg_sc, (const int8_t*)wu_i8, (const __half*)wu_sc, (const __half*)gs_w, (__half*)out, (__half*)gs_out, N, K); break;
+        case 6: sm70_w8a16_shared_gate_up_swiglu_gs_multim_kernel<6><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)wg_i8, (const __half*)wg_sc, (const int8_t*)wu_i8, (const __half*)wu_sc, (const __half*)gs_w, (__half*)out, (__half*)gs_out, N, K); break;
+        case 7: sm70_w8a16_shared_gate_up_swiglu_gs_multim_kernel<7><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)wg_i8, (const __half*)wg_sc, (const int8_t*)wu_i8, (const __half*)wu_sc, (const __half*)gs_w, (__half*)out, (__half*)gs_out, N, K); break;
+        case 8: sm70_w8a16_shared_gate_up_swiglu_gs_multim_kernel<8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)wg_i8, (const __half*)wg_sc, (const int8_t*)wu_i8, (const __half*)wu_sc, (const __half*)gs_w, (__half*)out, (__half*)gs_out, N, K); break;
+        default: return V100_ERR_CUDA;
+    }
+    return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+}
+v100_status_t v100_sm70_w8a16_linear_f32_out(
+    const void* x_f16, const void* w_i8, const void* w_sc, float* y_f32,
+    int32_t M, int32_t N, int32_t K, void* st
+) {
+    cudaStream_t cst = static_cast<cudaStream_t>(st);
+    if (M > 8) {
+        if ((K & 7) != 0) return V100_ERR_CUDA;
+        size_t need = (size_t)N * (size_t)K * sizeof(__half);
+        __half* w_tmp = get_w8_deq_scratch(need);
+        if (!w_tmp) return V100_ERR_CUDA;
+        int64_t total = (int64_t)N * (int64_t)(K >> 3);
+        int blocks = (int)((total + 255) / 256);
+        sm70_w8_dequant_f16_kernel<<<blocks, 256, 0, cst>>>((const int8_t*)w_i8, (const __half*)w_sc, w_tmp, N, K);
+        return v100_sm70_f16_linear_f32_out(x_f16, w_tmp, y_f32, M, N, K, st);
+    }
+    dim3 b(32, 4);
+    dim3 g((N + 3) / 4, 1);
+    switch (M) {
+        case 1: sm70_w8a16_gemv_multim_kernel<1, true><<<g, b, 0, cst>>>((const __half*)x_f16, (const int8_t*)w_i8, (const __half*)w_sc, (void*)y_f32, N, K); break;
+        case 2: sm70_w8a16_gemv_multim_kernel<2, true><<<g, b, 0, cst>>>((const __half*)x_f16, (const int8_t*)w_i8, (const __half*)w_sc, (void*)y_f32, N, K); break;
+        case 3: sm70_w8a16_gemv_multim_kernel<3, true><<<g, b, 0, cst>>>((const __half*)x_f16, (const int8_t*)w_i8, (const __half*)w_sc, (void*)y_f32, N, K); break;
+        case 4: sm70_w8a16_gemv_multim_kernel<4, true><<<g, b, 0, cst>>>((const __half*)x_f16, (const int8_t*)w_i8, (const __half*)w_sc, (void*)y_f32, N, K); break;
+        case 5: sm70_w8a16_gemv_multim_kernel<5, true><<<g, b, 0, cst>>>((const __half*)x_f16, (const int8_t*)w_i8, (const __half*)w_sc, (void*)y_f32, N, K); break;
+        case 6: sm70_w8a16_gemv_multim_kernel<6, true><<<g, b, 0, cst>>>((const __half*)x_f16, (const int8_t*)w_i8, (const __half*)w_sc, (void*)y_f32, N, K); break;
+        case 7: sm70_w8a16_gemv_multim_kernel<7, true><<<g, b, 0, cst>>>((const __half*)x_f16, (const int8_t*)w_i8, (const __half*)w_sc, (void*)y_f32, N, K); break;
+        case 8: sm70_w8a16_gemv_multim_kernel<8, true><<<g, b, 0, cst>>>((const __half*)x_f16, (const int8_t*)w_i8, (const __half*)w_sc, (void*)y_f32, N, K); break;
         default: return V100_ERR_CUDA;
     }
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
@@ -1797,6 +2004,94 @@ __global__ void sm70_qwen35_gqa_decode_gated_slots_kernel(
     attn_out[((size_t)b * num_q_heads + qh) * head_dim + d] = __float2half((acc / fmaxf(l_i, 1e-20f)) / (1.0f + expf(-gv)));
 }
 
+__global__ void sm70_gdn_delta_rule_decode_slots_coal32x8_kernel(
+    const __half* __restrict__ qkv_out,
+    const float* __restrict__ decay_exp_buf,
+    const float* __restrict__ beta_buf,
+    float* __restrict__ state_f32,
+    __half* __restrict__ out_raw_f16,
+    const int32_t* __restrict__ slot_ids,
+    int32_t B, int32_t num_k_heads, int32_t num_v_heads
+) {
+    const int32_t vh = blockIdx.x;
+    const int32_t dv = blockIdx.y * 32 + threadIdx.x;
+    const int32_t b = blockIdx.z;
+    const int32_t ty = threadIdx.y;
+    const int32_t tid = ty * 32 + threadIdx.x;
+    if (vh >= num_v_heads || b >= B) return;
+    const int32_t slot = slot_ids[b];
+    const int32_t kh = vh / (num_v_heads / num_k_heads);
+    const int32_t key_dim = num_k_heads * 128;
+    const int32_t conv_dim = key_dim * 2 + num_v_heads * 128;
+    const __half* qkv_b = qkv_out + (size_t)b * conv_dim;
+    float* gS = state_f32 + ((size_t)slot * num_v_heads + vh) * 16384 + (size_t)(ty * 16) * 128 + dv;
+    float s_reg[16];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) s_reg[j] = gS[j * 128];
+    __shared__ float sh_q[128], sh_k[128], sh_norm[8], sh_red[8][32];
+    if (tid < 128) {
+        float qv = __half2float(qkv_b[kh * 128 + tid]);
+        sh_q[tid] = qv;
+        float qs = warp_reduce_sum(qv * qv);
+        if ((tid & 31) == 0) sh_norm[tid >> 5] = qs;
+    } else {
+        int d = tid - 128;
+        float kv = __half2float(qkv_b[key_dim + kh * 128 + d]);
+        sh_k[d] = kv;
+        float ks = warp_reduce_sum(kv * kv);
+        if ((d & 31) == 0) sh_norm[4 + (d >> 5)] = ks;
+    }
+    __syncthreads();
+    float q_sc = rsqrtf(sh_norm[0] + sh_norm[1] + sh_norm[2] + sh_norm[3] + 1e-6f) * 0.08838834764831845f;
+    float k_sc = rsqrtf(sh_norm[4] + sh_norm[5] + sh_norm[6] + sh_norm[7] + 1e-6f);
+    float dec = decay_exp_buf[(size_t)b * num_v_heads + vh];
+    float beta = beta_buf[(size_t)b * num_v_heads + vh];
+    float dk_k_sc = dec * k_sc;
+    int dk0 = ty * 16;
+    float p = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) p = fmaf(s_reg[j], sh_k[dk0 + j], p);
+    sh_red[ty][threadIdx.x] = p * dk_k_sc;
+    __syncthreads();
+    float km = sh_red[0][threadIdx.x] + sh_red[1][threadIdx.x] + sh_red[2][threadIdx.x] + sh_red[3][threadIdx.x]
+             + sh_red[4][threadIdx.x] + sh_red[5][threadIdx.x] + sh_red[6][threadIdx.x] + sh_red[7][threadIdx.x];
+    float vt = __half2float(qkv_b[key_dim * 2 + vh * 128 + dv]);
+    float delta_k = (vt - km) * beta * k_sc;
+    float o = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        float sn = fmaf(s_reg[j], dec, sh_k[dk0 + j] * delta_k);
+        gS[j * 128] = sn;
+        o = fmaf(sn, sh_q[dk0 + j], o);
+    }
+    sh_red[ty][threadIdx.x] = o * q_sc;
+    __syncthreads();
+    if (ty == 0) {
+        float ov = sh_red[0][threadIdx.x] + sh_red[1][threadIdx.x] + sh_red[2][threadIdx.x] + sh_red[3][threadIdx.x]
+                 + sh_red[4][threadIdx.x] + sh_red[5][threadIdx.x] + sh_red[6][threadIdx.x] + sh_red[7][threadIdx.x];
+        out_raw_f16[((size_t)b * num_v_heads + vh) * 128 + dv] = __float2half(ov);
+    }
+}
+
+__global__ void sm70_gdn_decode_gated_rmsnorm_sig_kernel(
+    __half* __restrict__ out_f16, const __half* __restrict__ z_buf, const __half* __restrict__ norm_w,
+    int32_t B, int32_t num_v_heads
+) {
+    const int32_t vh = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
+    if (vh >= num_v_heads || b >= B) return;
+    const size_t off = ((size_t)b * num_v_heads + vh) * 128 + tid;
+    float v = __half2float(out_f16[off]);
+    __shared__ float sh_red[4];
+    int lane = tid & 31, wid = tid >> 5;
+    float sq = warp_reduce_sum(v * v);
+    if (lane == 0) sh_red[wid] = sq;
+    __syncthreads();
+    float inv = rsqrtf((sh_red[0] + sh_red[1] + sh_red[2] + sh_red[3]) * (1.0f / 128.0f) + 1e-6f);
+    float zv = __half2float(z_buf[off]);
+    float gate_z = 1.0f / (1.0f + __expf(-zv));
+    out_f16[off] = __float2half((v * inv * __half2float(norm_w[tid])) * gate_z);
+}
+
 extern "C" {
 v100_status_t v100_sm70_qwen4_ple_dilated_conv_add_slots_f16(
     const void* gated_val, const void* gated_normed, void* conv_state, const void* conv_w,
@@ -1818,13 +2113,19 @@ v100_status_t v100_sm70_gdn_conv1d_silu_slots_f16(
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
 v100_status_t v100_sm70_gdn_delta_rule_gated_norm_sigmoid_slots_f16(
-    const void* qkv_out, const void* z_buf, const float* dec, const float* beta,
-    const void* norm_w, float* state_f32, void* out_f16,
-    const int32_t* slot_ids, int32_t B, int32_t num_k_heads, int32_t num_v_heads, void* st
+    const void* qkv_out, const void* z_buf, const float* decay_exp_buf, const float* beta_buf,
+    const void* norm_w, float* state_f32, void* out_f16, const int32_t* slot_ids,
+    int32_t B, int32_t num_k_heads, int32_t num_v_heads, void* st
 ) {
-    dim3 grid(num_v_heads, B);
-    sm70_gdn_delta_rule_gated_norm_sigmoid_slots_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(st)>>>(
-        (const __half*)qkv_out, (const __half*)z_buf, dec, beta, (const __half*)norm_w, state_f32, (__half*)out_f16, slot_ids, B, num_k_heads, num_v_heads);
+    cudaStream_t cst = static_cast<cudaStream_t>(st);
+    dim3 g1(num_v_heads, 4, B);
+    dim3 b1(32, 8);
+    sm70_gdn_delta_rule_decode_slots_coal32x8_kernel<<<g1, b1, 0, cst>>>(
+        (const __half*)qkv_out, decay_exp_buf, beta_buf,
+        state_f32, (__half*)out_f16, slot_ids, B, num_k_heads, num_v_heads);
+    dim3 g2(num_v_heads, B);
+    sm70_gdn_decode_gated_rmsnorm_sig_kernel<<<g2, 128, 0, cst>>>(
+        (__half*)out_f16, (const __half*)z_buf, (const __half*)norm_w, B, num_v_heads);
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
 v100_status_t v100_sm70_qwen35_gqa_prep_kv_slots_f16(

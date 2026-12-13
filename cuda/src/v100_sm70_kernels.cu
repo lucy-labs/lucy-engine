@@ -2832,6 +2832,77 @@ __global__ void sm70_gdn_conv1d_silu_prefill_kernel(
     st[0] = __float2half(s0); st[1] = __float2half(s1); st[2] = __float2half(s2);
 }
 
+__global__ void sm70_gdn_delta_rule_prefill_coal32x8_kernel(
+    const __half* __restrict__ qkv_out,
+    const float* __restrict__ decay_exp_buf,
+    const float* __restrict__ beta_buf,
+    float* __restrict__ state_f32,
+    __half* __restrict__ out_raw_f16,
+    int32_t S, int32_t num_k_heads, int32_t num_v_heads
+) {
+    const int32_t vh = blockIdx.x;
+    const int32_t dv = blockIdx.y * 32 + threadIdx.x;
+    const int32_t ty = threadIdx.y;
+    const int32_t tid = ty * 32 + threadIdx.x;
+    if (vh >= num_v_heads) return;
+    const int32_t kh = vh / (num_v_heads / num_k_heads);
+    const int32_t key_dim = num_k_heads * 128;
+    const int32_t conv_dim = key_dim * 2 + num_v_heads * 128;
+    const int32_t v_dim = num_v_heads * 128;
+    float* gS = state_f32 + (size_t)vh * 16384 + (size_t)(ty * 16) * 128 + dv;
+    float s_reg[16];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) s_reg[j] = gS[j * 128];
+    __shared__ float sh_q[128], sh_k[128], sh_norm[8], sh_red[8][32];
+    for (int32_t t = 0; t < S; ++t) {
+        const __half* qkv_t = qkv_out + (size_t)t * conv_dim;
+        if (tid < 128) {
+            float qv = __half2float(qkv_t[kh * 128 + tid]);
+            sh_q[tid] = qv;
+            float qs = warp_reduce_sum(qv * qv);
+            if ((tid & 31) == 0) sh_norm[tid >> 5] = qs;
+        } else {
+            int d = tid - 128;
+            float kv = __half2float(qkv_t[key_dim + kh * 128 + d]);
+            sh_k[d] = kv;
+            float ks = warp_reduce_sum(kv * kv);
+            if ((d & 31) == 0) sh_norm[4 + (d >> 5)] = ks;
+        }
+        __syncthreads();
+        float q_sc = rsqrtf(sh_norm[0] + sh_norm[1] + sh_norm[2] + sh_norm[3] + 1e-6f) * 0.08838834764831845f;
+        float k_sc = rsqrtf(sh_norm[4] + sh_norm[5] + sh_norm[6] + sh_norm[7] + 1e-6f);
+        float dec = decay_exp_buf[(size_t)t * num_v_heads + vh];
+        float beta = beta_buf[(size_t)t * num_v_heads + vh];
+        float dk_k_sc = dec * k_sc;
+        int dk0 = ty * 16;
+        float p = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) p = fmaf(s_reg[j], sh_k[dk0 + j], p);
+        sh_red[ty][threadIdx.x] = p * dk_k_sc;
+        __syncthreads();
+        float km = sh_red[0][threadIdx.x] + sh_red[1][threadIdx.x] + sh_red[2][threadIdx.x] + sh_red[3][threadIdx.x]
+                 + sh_red[4][threadIdx.x] + sh_red[5][threadIdx.x] + sh_red[6][threadIdx.x] + sh_red[7][threadIdx.x];
+        float vt = __half2float(qkv_t[key_dim * 2 + vh * 128 + dv]);
+        float delta_k = (vt - km) * beta * k_sc;
+        float o = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            float sn = fmaf(s_reg[j], dec, sh_k[dk0 + j] * delta_k);
+            s_reg[j] = sn;
+            o = fmaf(sn, sh_q[dk0 + j], o);
+        }
+        sh_red[ty][threadIdx.x] = o * q_sc;
+        __syncthreads();
+        if (ty == 0) {
+            float ov = sh_red[0][threadIdx.x] + sh_red[1][threadIdx.x] + sh_red[2][threadIdx.x] + sh_red[3][threadIdx.x]
+                     + sh_red[4][threadIdx.x] + sh_red[5][threadIdx.x] + sh_red[6][threadIdx.x] + sh_red[7][threadIdx.x];
+            out_raw_f16[(size_t)t * v_dim + vh * 128 + dv] = __float2half(ov);
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) gS[j * 128] = s_reg[j];
+}
+
 __global__ void sm70_gdn_delta_rule_prefill_reg8x_kernel(
     const __half* __restrict__ qkv_out,
     const float* __restrict__ decay_exp_buf,
@@ -3212,8 +3283,9 @@ v100_status_t v100_sm70_gdn_delta_rule_prefill_smem64k_f16(
         return run_gdn_chunkwise_wy_tc((const __half*)qkv_out, (const __half*)z_buf, dec, beta, (const __half*)norm_w, state_f32, (__half*)out_f16, S, nkh, nvh, false, cst);
     }
 #endif
-    dim3 g1(nvh, 8);
-    sm70_gdn_delta_rule_prefill_reg8x_kernel<<<g1, 128, 0, cst>>>(
+    dim3 g1(nvh, 4);
+    dim3 b1(32, 8);
+    sm70_gdn_delta_rule_prefill_coal32x8_kernel<<<g1, b1, 0, cst>>>(
         (const __half*)qkv_out, dec, beta, state_f32, (__half*)out_f16, S, nkh, nvh);
     dim3 g2(nvh, S);
     sm70_gdn_gated_rmsnorm_prefill_kernel<false><<<g2, 128, 0, cst>>>(
@@ -3230,8 +3302,9 @@ v100_status_t v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(
         return run_gdn_chunkwise_wy_tc((const __half*)qkv_out, (const __half*)z_buf, dec, beta, (const __half*)norm_w, state_f32, (__half*)out_f16, S, nkh, nvh, true, cst);
     }
 #endif
-    dim3 g1(nvh, 8);
-    sm70_gdn_delta_rule_prefill_reg8x_kernel<<<g1, 128, 0, cst>>>(
+    dim3 g1(nvh, 4);
+    dim3 b1(32, 8);
+    sm70_gdn_delta_rule_prefill_coal32x8_kernel<<<g1, b1, 0, cst>>>(
         (const __half*)qkv_out, dec, beta, state_f32, (__half*)out_f16, S, nkh, nvh);
     dim3 g2(nvh, S);
     sm70_gdn_gated_rmsnorm_prefill_kernel<true><<<g2, 128, 0, cst>>>(
@@ -3767,13 +3840,58 @@ __global__ void sm70_awq_g32_expert_gemv_kernel(
     }
 }
 
+__global__ void sm70_qwen4_hc_group_rmsnorm_h2048_reg128_kernel(
+    const __half* __restrict__ hyper_in, const __half* __restrict__ hc_norm_w, __half* __restrict__ hyper_normed,
+    int32_t M, int32_t hc_count, float eps
+) {
+    const int32_t s = blockIdx.x, m = blockIdx.y, tid = threadIdx.x;
+    if (s >= hc_count || m >= M) return;
+    const uint4* x4 = reinterpret_cast<const uint4*>(hyper_in + ((size_t)m * hc_count + s) * 2048);
+    const uint4* w4 = reinterpret_cast<const uint4*>(hc_norm_w + (size_t)s * 2048);
+    uint4* y4 = reinterpret_cast<uint4*>(hyper_normed + ((size_t)m * hc_count + s) * 2048);
+    uint4 xv0 = __ldg(&x4[tid]), xv1 = __ldg(&x4[tid + 128]);
+    const __half2* h0 = reinterpret_cast<const __half2*>(&xv0);
+    const __half2* h1 = reinterpret_cast<const __half2*>(&xv1);
+    float ss = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 a = __half22float2(h0[j]), b = __half22float2(h1[j]);
+        ss = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(b.x, b.x, fmaf(b.y, b.y, ss))));
+    }
+    __shared__ float sb[4];
+    int lane = tid & 31, wid = tid >> 5;
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) sb[wid] = ss;
+    __syncthreads();
+    float inv = rsqrtf((sb[0] + sb[1] + sb[2] + sb[3]) * (1.0f / 2048.0f) + eps);
+    uint4 wv0 = __ldg(&w4[tid]), wv1 = __ldg(&w4[tid + 128]);
+    const __half2* wh0 = reinterpret_cast<const __half2*>(&wv0);
+    const __half2* wh1 = reinterpret_cast<const __half2*>(&wv1);
+    uint4 ov0, ov1;
+    __half2* oh0 = reinterpret_cast<__half2*>(&ov0);
+    __half2* oh1 = reinterpret_cast<__half2*>(&ov1);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 a = __half22float2(h0[j]), wa = __half22float2(wh0[j]);
+        float2 b = __half22float2(h1[j]), wb = __half22float2(wh1[j]);
+        oh0[j] = __floats2half2_rn(a.x * inv * (1.0f + wa.x), a.y * inv * (1.0f + wa.y));
+        oh1[j] = __floats2half2_rn(b.x * inv * (1.0f + wb.x), b.y * inv * (1.0f + wb.y));
+    }
+    y4[tid] = ov0; y4[tid + 128] = ov1;
+}
+
 extern "C" {
 v100_status_t v100_sm70_qwen4_hc_group_rmsnorm_f16(
     const void* hyper_in, const void* hc_norm_w, void* hyper_normed, int32_t M, int32_t hc_count, int32_t H, float eps, void* st
 ) {
     dim3 g(hc_count, M);
-    sm70_qwen4_hc_group_rmsnorm_kernel<<<g, 256, 0, static_cast<cudaStream_t>(st)>>>(
-        (const __half*)hyper_in, (const __half*)hc_norm_w, (__half*)hyper_normed, M, hc_count, H, eps);
+    if (H == 2048) {
+        sm70_qwen4_hc_group_rmsnorm_h2048_reg128_kernel<<<g, 128, 0, static_cast<cudaStream_t>(st)>>>(
+            (const __half*)hyper_in, (const __half*)hc_norm_w, (__half*)hyper_normed, M, hc_count, eps);
+    } else {
+        sm70_qwen4_hc_group_rmsnorm_kernel<<<g, 256, 0, static_cast<cudaStream_t>(st)>>>(
+            (const __half*)hyper_in, (const __half*)hc_norm_w, (__half*)hyper_normed, M, hc_count, H, eps);
+    }
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
 v100_status_t v100_sm70_qwen4_hc_mix_f16(

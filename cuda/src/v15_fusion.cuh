@@ -244,6 +244,113 @@ __global__ void sm70_v15_w8a16_sh_down_gate_add_kernel(
     }
 }
 
+template <int TM, int SK>
+__global__ void sm70_v15_w8a16_hc_down_silu_inj_sk_kernel(
+    const __half* __restrict__ x,
+    const int8_t* __restrict__ down_i8, const int8_t* __restrict__ inj_i8,
+    float* __restrict__ partial,
+    int32_t hc_lr, int32_t hc, int32_t K, int32_t stride_n
+) {
+    const int32_t down_blocks = (hc_lr + 3) >> 2;
+    const int32_t lane = threadIdx.x;
+    const int32_t wid = threadIdx.y;
+    const int32_t sk = blockIdx.y;
+    const int32_t k16_tot = K >> 4;
+    const int32_t k_per = (k16_tot + SK - 1) / SK;
+    const int32_t k0 = sk * k_per;
+    const int32_t k1 = min(k16_tot, k0 + k_per);
+    const int8_t* wp;
+    int32_t out_n;
+    if (blockIdx.x < down_blocks) {
+        int32_t n = blockIdx.x * 4 + wid;
+        if (n >= hc_lr) return;
+        wp = down_i8 + (size_t)n * K;
+        out_n = n;
+    } else if (inj_i8 != nullptr) {
+        int32_t n = wid;
+        if (n >= hc) return;
+        wp = inj_i8 + (size_t)n * K;
+        out_n = hc_lr + n;
+    } else {
+        return;
+    }
+    const uint4* w16 = reinterpret_cast<const uint4*>(wp);
+    float acc[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+    for (int32_t i = k0 + lane; i < k1; i += 32) {
+        uint4 wi = __ldg(&w16[i]);
+        uint32_t ws[4] = {wi.x, wi.y, wi.z, wi.w};
+        float2 fw[8];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __half2 h0, h1; lucy_i8x4_to_h2x2(ws[j], h0, h1);
+            fw[j * 2 + 0] = __half22float2(h0);
+            fw[j * 2 + 1] = __half22float2(h1);
+        }
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const uint4* xptr = reinterpret_cast<const uint4*>(x + (size_t)m * K) + (i << 1);
+            uint4 xv0 = __ldg(&xptr[0]), xv1 = __ldg(&xptr[1]);
+            const __half2* xh0 = reinterpret_cast<const __half2*>(&xv0);
+            const __half2* xh1 = reinterpret_cast<const __half2*>(&xv1);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __half22float2(xh0[j]);
+                acc[m] = fmaf(xf.x, fw[j].x, fmaf(xf.y, fw[j].y, acc[m]));
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __half22float2(xh1[j]);
+                acc[m] = fmaf(xf.x, fw[4 + j].x, fmaf(xf.y, fw[4 + j].y, acc[m]));
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        float v = warp_reduce_sum(acc[m]);
+        if (lane == 0) partial[((size_t)sk * TM + m) * stride_n + out_n] = v;
+    }
+}
+
+template <int SK>
+__global__ void sm70_v15_hc_down_silu_inj_reduce_kernel(
+    const float* __restrict__ partial,
+    const __half* __restrict__ down_sc, __half* __restrict__ lr_out,
+    const __half* __restrict__ inj_sc, __half* __restrict__ inj_out,
+    int32_t M, int32_t hc_lr, int32_t hc, int32_t stride_n, float inv_hc
+) {
+    const int32_t m = blockIdx.x;
+    const int32_t t = threadIdx.x;
+    if (m >= M) return;
+    if (t < hc_lr) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < SK; ++s) sum += partial[((size_t)s * M + m) * stride_n + t];
+        float v = sum * __half2float(__ldg(&down_sc[t])) * inv_hc;
+        lr_out[(size_t)m * hc_lr + t] = __float2half(v / (1.0f + __expf(-v)));
+    } else if (inj_sc != nullptr && t < hc_lr + hc) {
+        int32_t j = t - hc_lr;
+        float sum = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < SK; ++s) sum += partial[((size_t)s * M + m) * stride_n + (hc_lr + j)];
+        inj_out[(size_t)m * hc + j] = __float2half(sum * __half2float(__ldg(&inj_sc[j])));
+    }
+}
+
+static float* s_hc_sk_buf[8] = {nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr};
+static float* get_hc_sk_scratch(cudaStream_t cst) {
+    int dev = 0; cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 8) return nullptr;
+    if (!s_hc_sk_buf[dev]) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(cst, &cs);
+        if (cs != cudaStreamCaptureStatusNone) return nullptr;
+        if (cudaMalloc(&s_hc_sk_buf[dev], 8 * 8 * 512 * sizeof(float)) != cudaSuccess) return nullptr;
+    }
+    return s_hc_sk_buf[dev];
+}
+
 extern "C" {
 v100_status_t v100_sm70_w8a16_hc_down_silu_inj_f16(
     const void* x, const void* down_i8, const void* down_sc, void* lr_out,
@@ -257,18 +364,38 @@ v100_status_t v100_sm70_w8a16_hc_down_silu_inj_f16(
         return V100_OK;
     }
     cudaStream_t cst = static_cast<cudaStream_t>(st);
-    dim3 b(32, 4);
-    dim3 g(((hc_lr + 3) >> 2) + (inj_i8 ? 1 : 0), 1);
     float inv_hc = 1.0f / (float)hc;
-    switch (M) {
-        case 1: sm70_v15_w8a16_hc_down_silu_inj_kernel<1><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
-        case 2: sm70_v15_w8a16_hc_down_silu_inj_kernel<2><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
-        case 3: sm70_v15_w8a16_hc_down_silu_inj_kernel<3><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
-        case 4: sm70_v15_w8a16_hc_down_silu_inj_kernel<4><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
-        case 5: sm70_v15_w8a16_hc_down_silu_inj_kernel<5><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
-        case 6: sm70_v15_w8a16_hc_down_silu_inj_kernel<6><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
-        case 7: sm70_v15_w8a16_hc_down_silu_inj_kernel<7><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
-        case 8: sm70_v15_w8a16_hc_down_silu_inj_kernel<8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+    const int32_t stride_n = hc_lr + (inj_i8 ? hc : 0);
+    float* sk_buf = (K >= 4096 && stride_n <= 512) ? get_hc_sk_scratch(cst) : nullptr;
+    if (sk_buf) {
+        dim3 b(32, 4);
+        dim3 g(((hc_lr + 3) >> 2) + (inj_i8 ? 1 : 0), 8);
+        switch (M) {
+            case 1: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<1, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+            case 2: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<2, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+            case 3: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<3, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+            case 4: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<4, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+            case 5: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<5, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+            case 6: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<6, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+            case 7: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<7, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+            case 8: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<8, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+        }
+        int rthr = ((stride_n + 31) >> 5) << 5;
+        sm70_v15_hc_down_silu_inj_reduce_kernel<8><<<M, rthr, 0, cst>>>(
+            sk_buf, (const __half*)down_sc, (__half*)lr_out, (const __half*)inj_sc, (__half*)inj_out, M, hc_lr, hc, stride_n, inv_hc);
+    } else {
+        dim3 b(32, 4);
+        dim3 g(((hc_lr + 3) >> 2) + (inj_i8 ? 1 : 0), 1);
+        switch (M) {
+            case 1: sm70_v15_w8a16_hc_down_silu_inj_kernel<1><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+            case 2: sm70_v15_w8a16_hc_down_silu_inj_kernel<2><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+            case 3: sm70_v15_w8a16_hc_down_silu_inj_kernel<3><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+            case 4: sm70_v15_w8a16_hc_down_silu_inj_kernel<4><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+            case 5: sm70_v15_w8a16_hc_down_silu_inj_kernel<5><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+            case 6: sm70_v15_w8a16_hc_down_silu_inj_kernel<6><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+            case 7: sm70_v15_w8a16_hc_down_silu_inj_kernel<7><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+            case 8: sm70_v15_w8a16_hc_down_silu_inj_kernel<8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+        }
     }
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }

@@ -177,36 +177,70 @@ __global__ void lucy_vq_moe_down_m1_kernel(
     if (lane == 0) y_f16[row] = __float2half(total);
 }
 
+static float s_lvq_oea_thresh = 0.0f;
+
 __global__ void lucy_vq_build_groups_kernel(
     const int32_t* __restrict__ topk_ids,
     const float* __restrict__ topk_ws,
     lvq_grp_t* __restrict__ groups,
     int32_t* __restrict__ d_num_groups,
-    int M, int top_k, int e_start, int e_local
+    int M, int top_k, int e_start, int e_local, float oea_thresh
 ) {
     __shared__ int s_head[256];
+    __shared__ int s_ecnt[256];
     int tid = threadIdx.x;
-    if (tid < 256) s_head[tid] = -1;
+    if (tid < 256) { s_head[tid] = -1; if (oea_thresh > 0.0f) s_ecnt[tid] = 0; }
     __syncthreads();
     if (tid == 0) {
         int total_slots = M * top_k;
+        bool do_oea = (oea_thresh > 0.0f && M >= 4 && M <= 16 && top_k <= 16);
+        float tok_renorm[16];
+        uint16_t tok_drop[16];
+        if (do_oea) {
+            for (int s = 0; s < total_slots; ++s) {
+                int ge = topk_ids[s];
+                if (ge >= 0 && ge < 256) s_ecnt[ge]++;
+            }
+            for (int m = 0; m < M; ++m) {
+                uint16_t dm = 0;
+                int dropped = 0;
+                float kept_sum = 0.0f;
+                for (int k = 0; k < top_k; ++k) {
+                    int s = m * top_k + k;
+                    int ge = topk_ids[s];
+                    float w = topk_ws[s];
+                    if (ge >= 0 && ge < 256 && s_ecnt[ge] == 1 && w < oea_thresh && dropped < 2) {
+                        dm |= (uint16_t)(1u << k);
+                        dropped++;
+                    } else {
+                        kept_sum += w;
+                    }
+                }
+                tok_drop[m] = dm;
+                tok_renorm[m] = (kept_sum > 1e-6f) ? (1.0f / kept_sum) : 1.0f;
+            }
+        }
         int ng = 0;
         for (int s = 0; s < total_slots; ++s) {
+            int m = s / top_k;
+            int k = s - m * top_k;
+            if (do_oea && ((tok_drop[m] >> k) & 1u)) continue;
             int eid = topk_ids[s] - e_start;
             if (eid < 0 || eid >= e_local) continue;
+            float w = do_oea ? (topk_ws[s] * tok_renorm[m]) : topk_ws[s];
             int gi = s_head[eid];
             if (gi >= 0 && groups[gi].count < 4) {
                 int c = groups[gi].count++;
-                groups[gi].tok[c] = s / top_k;
+                groups[gi].tok[c] = m;
                 groups[gi].slot[c] = s;
-                groups[gi].w[c] = topk_ws[s];
+                groups[gi].w[c] = w;
             } else {
                 gi = ng++;
                 groups[gi].eid = eid;
                 groups[gi].count = 1;
-                groups[gi].tok[0] = s / top_k;
+                groups[gi].tok[0] = m;
                 groups[gi].slot[0] = s;
-                groups[gi].w[0] = topk_ws[s];
+                groups[gi].w[0] = w;
                 s_head[eid] = gi;
             }
         }
@@ -631,6 +665,9 @@ int v100_sm70_lucy_vq_set_cb256(const void* cb_half2_1024b) {
     cudaError_t e = cudaMemcpyToSymbol(c_lvq_cb256, cb_half2_1024b, 256 * sizeof(__half2));
     return (e == cudaSuccess) ? 0 : -1;
 }
+void v100_sm70_lucy_vq_set_oea_thresh(float thresh) {
+    s_lvq_oea_thresh = (thresh > 0.0f && thresh < 0.5f) ? thresh : 0.0f;
+}
 
 int v100_sm70_lucy_vq_moe_ep4_f16(
     const void* x_f16, const uint8_t* gate_lvq, const uint8_t* up_lvq, const uint8_t* down_lvq,
@@ -665,7 +702,7 @@ int v100_sm70_lucy_vq_moe_ep4_f16(
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }
 
-    lucy_vq_build_groups_kernel<<<1, 256, 0, cst>>>(topk_ids, topk_weights, ws.groups, ws.d_num_groups, M, top_k, e_start, e_local);
+    lucy_vq_build_groups_kernel<<<1, 256, 0, cst>>>(topk_ids, topk_weights, ws.groups, ws.d_num_groups, M, top_k, e_start, e_local, s_lvq_oea_thresh);
     int gy = M * top_k; if (gy > 32) gy = 32;
     if (profile == 1) {
         dim3 g_gu((inter + 7) / 8, gy);

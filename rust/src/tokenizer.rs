@@ -188,26 +188,120 @@ impl BpeTokenizer {
         out
     }
 
-    fn encode_plain_chunk(&self, chunk: &str, out: &mut Vec<i32>) {
-        // 공백/개행 경계 기반 간단한 프리토크나이즈 (GPT-2/Qwen 스타일: 앞 공백을 다음 단어에 붙임)
-        let mut pieces: Vec<&str> = Vec::new();
-        let mut start = 0usize;
-        let mut chars = chunk.char_indices().peekable();
-        while let Some((idx, ch)) = chars.next() {
-            if idx > start && (ch == ' ' || ch == '\n' || ch == '\t') {
-                pieces.push(&chunk[start..idx]);
-                start = idx;
-                if ch == '\n' {
-                    let next_idx = chars.peek().map_or(chunk.len(), |&(ni, _)| ni);
-                    pieces.push(&chunk[start..next_idx]);
-                    start = next_idx;
+    fn qwen_pretokenize(chunk: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let bytes = chunk.as_bytes();
+        let n = chunk.len();
+        let mut i = 0usize;
+        let is_letter = |c: char| c.is_alphabetic();
+        let is_digit = |c: char| c.is_numeric();
+        let is_nl = |c: char| c == '\r' || c == '\n';
+        let next_char = |s: &str, pos: usize| -> Option<(char, usize)> {
+            s[pos..].chars().next().map(|c| (c, pos + c.len_utf8()))
+        };
+        while i < n {
+            if bytes[i] == b'\'' {
+                let rem = &chunk[i + 1..];
+                let clen = if rem.len() >= 2 && (rem[..2].eq_ignore_ascii_case("re") || rem[..2].eq_ignore_ascii_case("ve") || rem[..2].eq_ignore_ascii_case("ll")) {
+                    3
+                } else if rem.len() >= 1 && matches!(rem.as_bytes()[0], b's'|b'S'|b't'|b'T'|b'm'|b'M'|b'd'|b'D') {
+                    2
+                } else { 0 };
+                if clen > 0 {
+                    out.push(&chunk[i..i + clen]);
+                    i += clen;
+                    continue;
                 }
             }
+            let (c0, i1) = next_char(chunk, i).unwrap();
+            if is_letter(c0) {
+                let mut j = i1;
+                while let Some((c, nj)) = next_char(chunk, j) {
+                    if is_letter(c) { j = nj; } else { break; }
+                }
+                out.push(&chunk[i..j]);
+                i = j;
+                continue;
+            }
+            if !is_nl(c0) && !is_digit(c0) {
+                if let Some((c1, i2)) = next_char(chunk, i1) {
+                    if is_letter(c1) {
+                        let mut j = i2;
+                        while let Some((c, nj)) = next_char(chunk, j) {
+                            if is_letter(c) { j = nj; } else { break; }
+                        }
+                        out.push(&chunk[i..j]);
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            if is_digit(c0) {
+                out.push(&chunk[i..i1]);
+                i = i1;
+                continue;
+            }
+            let mut p_start = i;
+            if c0 == ' ' {
+                if let Some((c1, _)) = next_char(chunk, i1) {
+                    if !c1.is_whitespace() && !is_letter(c1) && !is_digit(c1) {
+                        p_start = i1;
+                    }
+                }
+            }
+            if let Some((cp, mut j)) = next_char(chunk, p_start) {
+                if !cp.is_whitespace() && !is_letter(cp) && !is_digit(cp) {
+                    while let Some((c, nj)) = next_char(chunk, j) {
+                        if !c.is_whitespace() && !is_letter(c) && !is_digit(c) { j = nj; } else { break; }
+                    }
+                    while let Some((c, nj)) = next_char(chunk, j) {
+                        if is_nl(c) { j = nj; } else { break; }
+                    }
+                    out.push(&chunk[i..j]);
+                    i = j;
+                    continue;
+                }
+            }
+            if c0.is_whitespace() {
+                let mut j = i;
+                let mut last_nl_end = None;
+                while let Some((c, nj)) = next_char(chunk, j) {
+                    if !c.is_whitespace() { break; }
+                    j = nj;
+                    if is_nl(c) { last_nl_end = Some(j); }
+                }
+                if let Some(nle) = last_nl_end {
+                    out.push(&chunk[i..nle]);
+                    i = nle;
+                } else if j < n {
+                    let mut prev_ws = i;
+                    let mut cur = i;
+                    while cur < j {
+                        let (_, nc) = next_char(chunk, cur).unwrap();
+                        if nc < j { prev_ws = nc; }
+                        cur = nc;
+                    }
+                    if prev_ws > i {
+                        out.push(&chunk[i..prev_ws]);
+                        i = prev_ws;
+                    } else {
+                        out.push(&chunk[i..j]);
+                        i = j;
+                    }
+                } else {
+                    out.push(&chunk[i..j]);
+                    i = j;
+                }
+                continue;
+            }
+            out.push(&chunk[i..i1]);
+            i = i1;
         }
-        if start < chunk.len() {
-            pieces.push(&chunk[start..]);
-        }
+        out
+    }
 
+    fn encode_plain_chunk(&self, chunk: &str, out: &mut Vec<i32>) {
+        let pieces: Vec<&str> = Self::qwen_pretokenize(chunk);
         for piece in pieces {
             let mut symbols: Vec<String> = piece.as_bytes().iter().map(|&b| self.b2u[b as usize].to_string()).collect();
             if symbols.len() >= 2 && !self.merges.is_empty() {
@@ -467,5 +561,18 @@ fn parse_model_section(
         }
         skip_ws(b, i);
         if *i < b.len() && b[*i] == b',' { *i += 1; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BpeTokenizer;
+
+    #[test]
+    fn qwen_pretokenize_keeps_double_newline_intact() {
+        assert_eq!(BpeTokenizer::qwen_pretokenize("\n\n"), vec!["\n\n"]);
+        assert_eq!(BpeTokenizer::qwen_pretokenize("abc\n\ndef"), vec!["abc", "\n\n", "def"]);
+        assert_eq!(BpeTokenizer::qwen_pretokenize("  \n\n"), vec!["  \n\n"]);
+        assert_eq!(BpeTokenizer::qwen_pretokenize("Hello, world!"), vec!["Hello", ",", " world", "!"]);
     }
 }
