@@ -468,6 +468,97 @@ v100_status_t v100_sm70_dflash2_dyn_conv_f16(
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
 
+
+__global__ void sm70_dflash2_qk_norm_rope_dpos_kernel(
+    __half* __restrict__ qk,
+    const __half* __restrict__ norm_w,
+    int32_t B, int32_t NH, int32_t HD, const int32_t* __restrict__ d_meta, float theta, float eps
+) {
+    int32_t pos_start = d_meta[0];
+    int32_t h = blockIdx.x;
+    int32_t b = blockIdx.y;
+    int32_t tid = threadIdx.x;
+    if (b >= B || h >= NH || tid >= HD) return;
+    __half* row = qk + ((size_t)b * NH + h) * HD;
+    float v = __half2float(row[tid]);
+    __shared__ float s_buf[128];
+    __shared__ float s_red[4];
+    float sq = v * v;
+    sq = warp_reduce_sum(sq);
+    if ((tid & 31) == 0) s_red[tid >> 5] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+        s_red[0] = rsqrtf(tot / (float)HD + eps);
+    }
+    __syncthreads();
+    float nv = v * s_red[0] * __half2float(norm_w[tid]);
+    s_buf[tid] = nv;
+    __syncthreads();
+    int32_t half_d = HD >> 1;
+    int32_t pair = (tid < half_d) ? tid : (tid - half_d);
+    float freq = (float)(pos_start + b) / powf(theta, (float)(2 * pair) / (float)HD);
+    float c, s;
+    __sincosf(freq, &s, &c);
+    float out_v = (tid < half_d) ? (nv * c - s_buf[tid + half_d] * s) : (nv * c + s_buf[tid - half_d] * s);
+    row[tid] = __float2half(out_v);
+}
+
+__global__ void sm70_dflash2_attn_dpos_kernel(
+    const __half* __restrict__ q,
+    const __half* __restrict__ kc,
+    const __half* __restrict__ vc,
+    const __half* __restrict__ kn,
+    const __half* __restrict__ vn,
+    __half* __restrict__ out,
+    int32_t B, const int32_t* __restrict__ d_meta, int32_t win,
+    int32_t NH, int32_t NKV, int32_t HD
+) {
+    int32_t pos_start = d_meta[0];
+    int32_t C = d_meta[1];
+    int32_t lo = d_meta[2];
+    int32_t h = blockIdx.x;
+    int32_t b = blockIdx.y;
+    int32_t tid = threadIdx.x;
+    if (b >= B || h >= NH || tid >= HD) return;
+    int32_t kvh = h * NKV / NH;
+    float qv = __half2float(q[((size_t)b * NH + h) * HD + tid]);
+    float scale = rsqrtf((float)HD);
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float o_acc = 0.0f;
+    __shared__ float s_red[4];
+    int32_t q_pos = pos_start + b;
+    int32_t total = C + B;
+    for (int32_t t = 0; t < total; ++t) {
+        const __half* kp;
+        const __half* vp;
+        if (t < C) {
+            int32_t k_pos = lo + t;
+            if (q_pos - k_pos >= win) continue;
+            kp = kc + ((size_t)k_pos * NKV + kvh) * HD;
+            vp = vc + ((size_t)k_pos * NKV + kvh) * HD;
+        } else {
+            int32_t nb = t - C;
+            kp = kn + ((size_t)nb * NKV + kvh) * HD;
+            vp = vn + ((size_t)nb * NKV + kvh) * HD;
+        }
+        float dot = qv * __half2float(kp[tid]);
+        dot = warp_reduce_sum(dot);
+        if ((tid & 31) == 0) s_red[tid >> 5] = dot;
+        __syncthreads();
+        float s = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) * scale;
+        __syncthreads();
+        float new_m = fmaxf(m_max, s);
+        float alpha = __expf(m_max - new_m);
+        float p = __expf(s - new_m);
+        o_acc = o_acc * alpha + p * __half2float(vp[tid]);
+        l_sum = l_sum * alpha + p;
+        m_max = new_m;
+    }
+    out[((size_t)b * NH + h) * HD + tid] = __float2half(o_acc / fmaxf(l_sum, 1e-12f));
+}
+
 v100_status_t v100_sm70_dflash2_qk_norm_rope_f16(
     void* qk, const void* norm_w, int32_t B, int32_t NH, int32_t HD, int32_t pos_start, float theta, float eps, void* st
 ) {
@@ -485,6 +576,27 @@ v100_status_t v100_sm70_dflash2_attn_f16(
     sm70_dflash2_attn_kernel<<<g, HD, 0, static_cast<cudaStream_t>(st)>>>(
         (const __half*)q, (const __half*)kc, (const __half*)vc, (const __half*)kn, (const __half*)vn, (__half*)out,
         B, C, lo, pos_start, win, NH, NKV, HD);
+    return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+}
+
+
+v100_status_t v100_sm70_dflash2_qk_norm_rope_dpos_f16(
+    void* qk, const void* norm_w, int32_t B, int32_t NH, int32_t HD, const int32_t* d_meta, float theta, float eps, void* st
+) {
+    dim3 g(NH, B);
+    sm70_dflash2_qk_norm_rope_dpos_kernel<<<g, HD, 0, static_cast<cudaStream_t>(st)>>>(
+        (__half*)qk, (const __half*)norm_w, B, NH, HD, d_meta, theta, eps);
+    return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+}
+
+v100_status_t v100_sm70_dflash2_attn_dpos_f16(
+    const void* q, const void* kc, const void* vc, const void* kn, const void* vn, void* out,
+    int32_t B, const int32_t* d_meta, int32_t win, int32_t NH, int32_t NKV, int32_t HD, void* st
+) {
+    dim3 g(NH, B);
+    sm70_dflash2_attn_dpos_kernel<<<g, HD, 0, static_cast<cudaStream_t>(st)>>>(
+        (const __half*)q, (const __half*)kc, (const __half*)vc, (const __half*)kn, (const __half*)vn, (__half*)out,
+        B, d_meta, win, NH, NKV, HD);
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
 

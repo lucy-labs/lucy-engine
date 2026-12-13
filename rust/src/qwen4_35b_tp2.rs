@@ -362,6 +362,8 @@ mod cuda_impl {
         fn v100_sm70_qwen4_mtp_add_embed_f16(h4: *const c_void, e1: *const c_void, out4: *mut c_void, h: i32, st: *mut c_void) -> i32;
         fn v100_sm70_dflash2_qk_norm_rope_f16(qk: *mut c_void, nw: *const c_void, b: i32, nh: i32, hd: i32, pos_start: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
         fn v100_sm70_dflash2_attn_f16(q: *const c_void, kc: *const c_void, vc: *const c_void, kn: *const c_void, vn: *const c_void, out: *mut c_void, b: i32, c: i32, lo: i32, pos_start: i32, win: i32, nh: i32, nkv: i32, hd: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_dflash2_qk_norm_rope_dpos_f16(qk: *mut c_void, nw: *const c_void, b: i32, nh: i32, hd: i32, d_meta: *const i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_dflash2_attn_dpos_f16(q: *const c_void, kc: *const c_void, vc: *const c_void, kn: *const c_void, vn: *const c_void, out: *mut c_void, b: i32, d_meta: *const i32, win: i32, nh: i32, nkv: i32, hd: i32, st: *mut c_void) -> i32;
         fn v100_sm70_dflash2_rmsnorm_f32_to_f16(x: *const f32, w: *const c_void, y: *mut c_void, b: i32, h: i32, eps: f32, st: *mut c_void) -> i32;
         fn v100_sm70_dflash2_add_f16_to_f32(dst: *mut f32, src: *const c_void, n: i32, st: *mut c_void) -> i32;
         fn v100_sm70_dflash2_f16_to_f32(src: *const c_void, dst: *mut f32, n: i32, st: *mut c_void) -> i32;
@@ -1281,14 +1283,30 @@ mod cuda_impl {
         let embed_host = Arc::new(read_f16_u16_vec(&map, "model.language_model.embed_tokens.weight")?);
 
         let chunk_cap: usize = 2048usize.max(max_slots);
-        println!("[Lucy Qwen4-35B TP2 Serve] GPU {:?} DDIO Zero-Copy Pinned AllReduce 활성화", devs);
+        let force_ddio = std::env::var("LUCY_FORCE_DDIO").map(|v| v == "1").unwrap_or(false);
+        let use_p2p = !force_ddio && unsafe {
+            v100_sm70_enable_peer_access(devs[0], devs[1]) == 0
+                && v100_sm70_enable_peer_access(devs[1], devs[0]) == 0
+        };
+        if use_p2p {
+            println!("[Lucy Qwen4-35B TP2 Serve] GPU {:?} NVLink/P2P VRAM AllReduce 활성화", devs);
+        } else {
+            println!("[Lucy Qwen4-35B TP2 Serve] GPU {:?} DDIO Zero-Copy Pinned AllReduce 활성화", devs);
+        }
         let mut s0 = [0usize; 2]; let mut s1 = [0usize; 2]; let mut fl = [0usize; 2]; let mut df = [0usize; 2];
         for r in 0..2 {
             unsafe { v100_sm70_set_device(devs[r]); }
-            s0[r] = unsafe { v100_sm70_alloc_zero_copy(chunk_cap * H * 2) } as usize;
-            s1[r] = unsafe { v100_sm70_alloc_zero_copy(chunk_cap * H * 2) } as usize;
-            fl[r] = unsafe { v100_sm70_alloc_zero_copy(64 * 4) } as usize;
-            df[r] = unsafe { v100_sm70_alloc_zero_copy(64 * 4) } as usize;
+            if use_p2p {
+                s0[r] = dev_alloc(chunk_cap * H * 2)? as usize;
+                s1[r] = dev_alloc(chunk_cap * H * 2)? as usize;
+                fl[r] = dev_alloc(64 * 4)? as usize;
+                df[r] = dev_alloc(64 * 4)? as usize;
+            } else {
+                s0[r] = unsafe { v100_sm70_alloc_zero_copy(chunk_cap * H * 2) } as usize;
+                s1[r] = unsafe { v100_sm70_alloc_zero_copy(chunk_cap * H * 2) } as usize;
+                fl[r] = unsafe { v100_sm70_alloc_zero_copy(64 * 4) } as usize;
+                df[r] = unsafe { v100_sm70_alloc_zero_copy(64 * 4) } as usize;
+            }
             unsafe {
                 v100_sm70_memset_zero(fl[r] as *mut c_void, 64 * 4, std::ptr::null_mut());
                 v100_sm70_memset_zero(df[r] as *mut c_void, 64 * 4, std::ptr::null_mut());
@@ -1582,7 +1600,7 @@ mod cuda_impl {
                     d_mid: *mut c_void, d_out: *mut c_void, d_hp: *mut c_void,
                     head_64k: *mut c_void, d_vocab_map: *mut i32, vocab_n: i32,
                     d_df_logits: *mut c_void, d_part_v: *mut f32, d_part_i: *mut i32,
-                    d_top_v: *mut f32, d_top_i: *mut i32,
+                    d_top_v: *mut f32, d_top_i: *mut i32, d_meta: *mut i32,
                     sel_a: Vec<u16>, sel_b: Vec<u16>,
                 }
                 const DF_MAX_CTX: usize = 2048;
@@ -1689,11 +1707,14 @@ mod cuda_impl {
                         d_part_i: dev_alloc(DF_K * n_part * 16 * 4)? as *mut i32,
                         d_top_v: dev_alloc(DF_K * 16 * 4)? as *mut f32,
                         d_top_i: dev_alloc(DF_K * 16 * 4)? as *mut i32,
+                        d_meta: dev_alloc(16)? as *mut i32,
                         sel_a, sel_b,
                     })
                 } else { None };
                 let mut df_kv_owner: Option<usize> = None;
                 let mut df_ctx_len: usize = 0;
+                let mut df_graphs: std::collections::HashMap<usize, Option<*mut c_void>> = std::collections::HashMap::new();
+                let mut df_graph_warmed: std::collections::HashSet<usize> = std::collections::HashSet::new();
                 let df_append_ctx = |df: &DfState, n_tok: usize, pos_start: usize| {
                     if n_tok == 0 || pos_start + n_tok > DF_MAX_CTX { return; }
                     let nt = n_tok as i32;
@@ -3426,8 +3447,12 @@ mod cuda_impl {
                                     let mut top_v = vec![0.0f32; m_pred * 16];
                                     let mut top_i = vec![0i32; m_pred * 16];
                                     let mut hp_u16 = vec![0u16; m_pred * 256];
+                                    let meta_h: [i32; 3] = [pos as i32, c_len as i32, lo as i32];
                                     unsafe {
+                                        v100_sm70_memcpy_h2d(df.d_meta as *mut c_void, meta_h.as_ptr() as *const c_void, 12, st);
                                         v100_sm70_memcpy_h2d(df.d_h, h_in.as_ptr() as *const c_void, b * H * 2, st);
+                                    }
+                                    let run_df_body = || unsafe {
                                         v100_sm70_dflash2_f16_to_f32(df.d_h, df.d_h_f32, bi * H as i32, st);
                                         if df.has_t1 {
                                             let row1_f32 = df.d_h_f32.add(H);
@@ -3447,9 +3472,9 @@ mod cuda_impl {
                                             v100_sm70_f16_linear_tc_f16(df.d_x2, lyr.q_proj, df.d_q, bi, 2048, H as i32, st);
                                             v100_sm70_f16_linear_tc_f16(df.d_x2, lyr.k_proj, df.d_kn, bi, 256, H as i32, st);
                                             v100_sm70_f16_linear_tc_f16(df.d_x2, lyr.v_proj, df.d_vn, bi, 256, H as i32, st);
-                                            v100_sm70_dflash2_qk_norm_rope_f16(df.d_q, lyr.q_norm, bi, 16, 128, pos as i32, 10_000_000.0, RMS_EPS, st);
-                                            v100_sm70_dflash2_qk_norm_rope_f16(df.d_kn, lyr.k_norm, bi, 2, 128, pos as i32, 10_000_000.0, RMS_EPS, st);
-                                            v100_sm70_dflash2_attn_f16(df.d_q, df.kc[dl], df.vc[dl], df.d_kn, df.d_vn, df.d_ao, bi, c_len as i32, lo as i32, pos as i32, 2048, 16, 2, 128, st);
+                                            v100_sm70_dflash2_qk_norm_rope_dpos_f16(df.d_q, lyr.q_norm, bi, 16, 128, df.d_meta, 10_000_000.0, RMS_EPS, st);
+                                            v100_sm70_dflash2_qk_norm_rope_dpos_f16(df.d_kn, lyr.k_norm, bi, 2, 128, df.d_meta, 10_000_000.0, RMS_EPS, st);
+                                            v100_sm70_dflash2_attn_dpos_f16(df.d_q, df.kc[dl], df.vc[dl], df.d_kn, df.d_vn, df.d_ao, bi, df.d_meta, 2048, 16, 2, 128, st);
                                             v100_sm70_f16_linear_f32_out(df.d_ao, lyr.o_proj, df.d_o_f32, bi, H as i32, 2048, st);
                                             v100_sm70_dflash2_dyn_conv_f32_add_f32(df.d_o_f32, df.d_dyn_f32, lyr.ac_b1, df.d_h_f32, bi, H as i32, 16, 512, 256, st);
                                             v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, lyr.post_ln, df.d_x, bi, H as i32, RMS_EPS, st);
@@ -3466,6 +3491,29 @@ mod cuda_impl {
                                         v100_sm70_f16_linear_tc_f16(out2, df.hp_w, df.d_hp, m_pred as i32, 256, H as i32, st);
                                         v100_sm70_f16_linear_tc_f16(out2, df.head_64k, df.d_df_logits, m_pred as i32, df.vocab_n, H as i32, st);
                                         v100_sm70_dflash2_topk16_mapped_f16(df.d_df_logits, df.vocab_n, df.d_vocab_map, df.d_part_v, df.d_part_i, df.d_top_v, df.d_top_i, m_pred as i32, st);
+                                    };
+                                    let mut ran_df_g = false;
+                                    if use_serve_graph && df_graph_warmed.contains(&b) {
+                                        if !df_graphs.contains_key(&b) {
+                                            let mut exec: *mut c_void = std::ptr::null_mut();
+                                            let cap_ok = unsafe {
+                                                if v100_sm70_q4_graph_begin_capture(st) == 0 {
+                                                    run_df_body();
+                                                    v100_sm70_q4_graph_end_instantiate(st, &mut exec) == 0 && !exec.is_null()
+                                                } else { false }
+                                            };
+                                            df_graphs.insert(b, if cap_ok { Some(exec) } else { None });
+                                        }
+                                        if let Some(Some(exec)) = df_graphs.get(&b).copied() {
+                                            unsafe { v100_sm70_q4_graph_launch(exec, st); }
+                                            ran_df_g = true;
+                                        }
+                                    }
+                                    if !ran_df_g {
+                                        run_df_body();
+                                        if use_serve_graph { df_graph_warmed.insert(b); }
+                                    }
+                                    unsafe {
                                         v100_sm70_memcpy_d2h(top_v.as_mut_ptr() as *mut c_void, df.d_top_v as *const c_void, m_pred * 16 * 4, st);
                                         v100_sm70_memcpy_d2h(top_i.as_mut_ptr() as *mut c_void, df.d_top_i as *const c_void, m_pred * 16 * 4, st);
                                         v100_sm70_memcpy_d2h(hp_u16.as_mut_ptr() as *mut c_void, df.d_hp, m_pred * 256 * 2, st);

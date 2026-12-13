@@ -449,6 +449,183 @@ static void lvq_dispatch_down_direct(const __half* mid_rot, const uint8_t* d_w, 
     }
 }
 
+
+template <int PROFILE>
+__device__ __forceinline__ void lvq_load4_prescaled(
+    const uint8_t* __restrict__ blk, int lane,
+    const __half2* __restrict__ s_lut,
+    __half2& w0, __half2& w1
+) {
+    float sc;
+    if (PROFILE == 1) {
+        lvq_lq5_dequant4(blk, lane, w0, w1, sc);
+    } else {
+        lvq_l2d4_dequant4(blk, lane, s_lut, w0, w1, sc);
+    }
+    __half2 sc2 = __float2half2_rn(sc);
+    w0 = __hmul2(w0, sc2);
+    w1 = __hmul2(w1, sc2);
+}
+
+template <int PROFILE>
+__global__ void lvq_gate_up_2row_kernel(
+    const __half* __restrict__ x_rot,
+    const uint8_t* __restrict__ g_w,
+    const uint8_t* __restrict__ u_w,
+    const lvq_grp_t* __restrict__ groups,
+    const int32_t* __restrict__ d_num_groups,
+    __half* __restrict__ mid_f16,
+    int H, int INTER
+) {
+    __shared__ __half2 s_lut[PROFILE == 2 ? 256 : 1];
+    if (PROFILE == 2) {
+        int tid = threadIdx.y * 32 + threadIdx.x;
+        for (int i = tid; i < 256; i += blockDim.y * 32) s_lut[i] = c_lvq_cb256[i];
+        __syncthreads();
+    }
+    int r0 = (blockIdx.x * blockDim.y + threadIdx.y) * 2;
+    if (r0 >= INTER) return;
+    int lane = threadIdx.x;
+    int ng = *d_num_groups;
+    constexpr int BPG = (PROFILE == 1) ? 82 : 66;
+    int n_blks = H >> 7;
+    size_t row_stride = (size_t)n_blks * BPG;
+    size_t exp_stride = (size_t)INTER * row_stride;
+
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        lvq_grp_t grp = groups[g];
+        int cnt = grp.count;
+        const uint8_t* gwa = g_w + (size_t)grp.eid * exp_stride + (size_t)r0 * row_stride;
+        const uint8_t* gwb = gwa + row_stride;
+        const uint8_t* uwa = u_w + (size_t)grp.eid * exp_stride + (size_t)r0 * row_stride;
+        const uint8_t* uwb = uwa + row_stride;
+        float aga[4] = {0,0,0,0}, agb[4] = {0,0,0,0};
+        float aua[4] = {0,0,0,0}, aub[4] = {0,0,0,0};
+        const __half* xp0 = x_rot + (size_t)grp.tok[0] * H + (lane << 2);
+        const __half* xp1 = (cnt > 1) ? (x_rot + (size_t)grp.tok[1] * H + (lane << 2)) : xp0;
+        const __half* xp2 = (cnt > 2) ? (x_rot + (size_t)grp.tok[2] * H + (lane << 2)) : xp0;
+        const __half* xp3 = (cnt > 3) ? (x_rot + (size_t)grp.tok[3] * H + (lane << 2)) : xp0;
+        for (int b = 0; b < n_blks; ++b) {
+            __half2 g0a, g1a, g0b, g1b, u0a, u1a, u0b, u1b;
+            lvq_load4_prescaled<PROFILE>(gwa + b * BPG, lane, s_lut, g0a, g1a);
+            lvq_load4_prescaled<PROFILE>(gwb + b * BPG, lane, s_lut, g0b, g1b);
+            lvq_load4_prescaled<PROFILE>(uwa + b * BPG, lane, s_lut, u0a, u1a);
+            lvq_load4_prescaled<PROFILE>(uwb + b * BPG, lane, s_lut, u0b, u1b);
+            int boff = b << 7;
+            auto acc_tok = [&](const __half* xp, int c) {
+                const __half2* xb = reinterpret_cast<const __half2*>(xp + boff);
+                __half2 x0 = xb[0], x1 = xb[1];
+                float2 fga = __half22float2(__hfma2(g0a, x0, __hmul2(g1a, x1)));
+                float2 fgb = __half22float2(__hfma2(g0b, x0, __hmul2(g1b, x1)));
+                float2 fua = __half22float2(__hfma2(u0a, x0, __hmul2(u1a, x1)));
+                float2 fub = __half22float2(__hfma2(u0b, x0, __hmul2(u1b, x1)));
+                aga[c] += fga.x + fga.y; agb[c] += fgb.x + fgb.y;
+                aua[c] += fua.x + fua.y; aub[c] += fub.x + fub.y;
+            };
+            acc_tok(xp0, 0);
+            if (cnt > 1) acc_tok(xp1, 1);
+            if (cnt > 2) acc_tok(xp2, 2);
+            if (cnt > 3) acc_tok(xp3, 3);
+        }
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (c < cnt) {
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    aga[c] += __shfl_down_sync(0xffffffff, aga[c], off);
+                    agb[c] += __shfl_down_sync(0xffffffff, agb[c], off);
+                    aua[c] += __shfl_down_sync(0xffffffff, aua[c], off);
+                    aub[c] += __shfl_down_sync(0xffffffff, aub[c], off);
+                }
+                if (lane == 0) {
+                    float sa = aga[c] / (1.0f + expf(-aga[c]));
+                    float sb = agb[c] / (1.0f + expf(-agb[c]));
+                    mid_f16[(size_t)grp.slot[c] * INTER + r0] = __float2half(sa * aua[c]);
+                    mid_f16[(size_t)grp.slot[c] * INTER + r0 + 1] = __float2half(sb * aub[c]);
+                }
+            }
+        }
+    }
+}
+
+template <int PROFILE>
+__global__ void lvq_down_4row_kernel(
+    const __half* __restrict__ mid_rot,
+    const uint8_t* __restrict__ d_w,
+    const lvq_grp_t* __restrict__ groups,
+    const int32_t* __restrict__ d_num_groups,
+    float* __restrict__ y_f32,
+    int H, int INTER
+) {
+    __shared__ __half2 s_lut[PROFILE == 2 ? 256 : 1];
+    if (PROFILE == 2) {
+        int tid = threadIdx.y * 32 + threadIdx.x;
+        for (int i = tid; i < 256; i += blockDim.y * 32) s_lut[i] = c_lvq_cb256[i];
+        __syncthreads();
+    }
+    int r0 = (blockIdx.x * blockDim.y + threadIdx.y) * 4;
+    if (r0 >= H) return;
+    int lane = threadIdx.x;
+    int ng = *d_num_groups;
+    constexpr int BPG = (PROFILE == 1) ? 82 : 66;
+    int n_blks = INTER >> 7;
+    size_t row_stride = (size_t)n_blks * BPG;
+    size_t exp_stride = (size_t)H * row_stride;
+
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        lvq_grp_t grp = groups[g];
+        int cnt = grp.count;
+        const uint8_t* w0 = d_w + (size_t)grp.eid * exp_stride + (size_t)r0 * row_stride;
+        float a0[4]={0,0,0,0}, a1[4]={0,0,0,0}, a2[4]={0,0,0,0}, a3[4]={0,0,0,0};
+        const __half* mp0 = mid_rot + (size_t)grp.slot[0] * INTER + (lane << 2);
+        const __half* mp1 = (cnt > 1) ? (mid_rot + (size_t)grp.slot[1] * INTER + (lane << 2)) : mp0;
+        const __half* mp2 = (cnt > 2) ? (mid_rot + (size_t)grp.slot[2] * INTER + (lane << 2)) : mp0;
+        const __half* mp3 = (cnt > 3) ? (mid_rot + (size_t)grp.slot[3] * INTER + (lane << 2)) : mp0;
+        for (int b = 0; b < n_blks; ++b) {
+            __half2 r0a, r0b, r1a, r1b, r2a, r2b, r3a, r3b;
+            lvq_load4_prescaled<PROFILE>(w0 + b * BPG, lane, s_lut, r0a, r0b);
+            lvq_load4_prescaled<PROFILE>(w0 + row_stride + b * BPG, lane, s_lut, r1a, r1b);
+            lvq_load4_prescaled<PROFILE>(w0 + 2 * row_stride + b * BPG, lane, s_lut, r2a, r2b);
+            lvq_load4_prescaled<PROFILE>(w0 + 3 * row_stride + b * BPG, lane, s_lut, r3a, r3b);
+            int boff = b << 7;
+            auto acc_tok = [&](const __half* mp, int c) {
+                const __half2* mb = reinterpret_cast<const __half2*>(mp + boff);
+                __half2 m0 = mb[0], m1 = mb[1];
+                float2 f0 = __half22float2(__hfma2(r0a, m0, __hmul2(r0b, m1)));
+                float2 f1 = __half22float2(__hfma2(r1a, m0, __hmul2(r1b, m1)));
+                float2 f2 = __half22float2(__hfma2(r2a, m0, __hmul2(r2b, m1)));
+                float2 f3 = __half22float2(__hfma2(r3a, m0, __hmul2(r3b, m1)));
+                a0[c] += f0.x + f0.y; a1[c] += f1.x + f1.y;
+                a2[c] += f2.x + f2.y; a3[c] += f3.x + f3.y;
+            };
+            acc_tok(mp0, 0);
+            if (cnt > 1) acc_tok(mp1, 1);
+            if (cnt > 2) acc_tok(mp2, 2);
+            if (cnt > 3) acc_tok(mp3, 3);
+        }
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (c < cnt) {
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    a0[c] += __shfl_down_sync(0xffffffff, a0[c], off);
+                    a1[c] += __shfl_down_sync(0xffffffff, a1[c], off);
+                    a2[c] += __shfl_down_sync(0xffffffff, a2[c], off);
+                    a3[c] += __shfl_down_sync(0xffffffff, a3[c], off);
+                }
+                if (lane == 0) {
+                    float w = grp.w[c];
+                    float* dst = &y_f32[(size_t)grp.tok[c] * H + r0];
+                    atomicAdd(dst + 0, a0[c] * w);
+                    atomicAdd(dst + 1, a1[c] * w);
+                    atomicAdd(dst + 2, a2[c] * w);
+                    atomicAdd(dst + 3, a3[c] * w);
+                }
+            }
+        }
+    }
+}
+
 extern "C" {
 int v100_sm70_lucy_vq_set_cb256(const void* cb_half2_1024b) {
     cudaError_t e = cudaMemcpyToSymbol(c_lvq_cb256, cb_half2_1024b, 256 * sizeof(__half2));
@@ -489,22 +666,29 @@ int v100_sm70_lucy_vq_moe_ep4_f16(
     }
 
     lucy_vq_build_groups_kernel<<<1, 256, 0, cst>>>(topk_ids, topk_weights, ws.groups, ws.d_num_groups, M, top_k, e_start, e_local);
-    int gy = M * top_k; if (gy > 48) gy = 48;
-    dim3 g_gu((inter + 7) / 8, gy);
-    if (profile == 1) lucy_vq_moe_gate_up_grouped_kernel<1><<<g_gu, blk8, 0, cst>>>(ws.x_rot, gate_lvq, up_lvq, ws.groups, ws.d_num_groups, ws.mid_f16, H, inter);
-    else lucy_vq_moe_gate_up_grouped_kernel<2><<<g_gu, blk8, 0, cst>>>(ws.x_rot, gate_lvq, up_lvq, ws.groups, ws.d_num_groups, ws.mid_f16, H, inter);
+    int gy = M * top_k; if (gy > 32) gy = 32;
+    if (profile == 1) {
+        dim3 g_gu((inter + 7) / 8, gy);
+        lucy_vq_moe_gate_up_grouped_kernel<1><<<g_gu, blk8, 0, cst>>>(ws.x_rot, gate_lvq, up_lvq, ws.groups, ws.d_num_groups, ws.mid_f16, H, inter);
+    } else if ((inter & 1) == 0) {
+        dim3 g_gu((inter + 15) / 16, gy);
+        lvq_gate_up_2row_kernel<2><<<g_gu, blk8, 0, cst>>>(ws.x_rot, gate_lvq, up_lvq, ws.groups, ws.d_num_groups, ws.mid_f16, H, inter);
+    } else {
+        dim3 g_gu((inter + 7) / 8, gy);
+        lucy_vq_moe_gate_up_grouped_kernel<2><<<g_gu, blk8, 0, cst>>>(ws.x_rot, gate_lvq, up_lvq, ws.groups, ws.d_num_groups, ws.mid_f16, H, inter);
+    }
     lucy_vq_fwht64_f16_kernel<<<(chunks_m + 7) / 8, blk8, 0, cst>>>(ws.mid_f16, ws.mid_rot, M * top_k, inter);
 
-    if (false && M <= 8) {
-        if (profile == 1) lvq_dispatch_down_direct<1>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, (__half*)y_f16, M, H, inter, cst);
-        else lvq_dispatch_down_direct<2>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, (__half*)y_f16, M, H, inter, cst);
-        return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
-    }
-
-    dim3 g_dn((H + 7) / 8, gy);
     cudaMemsetAsync(ws.y_f32, 0, (size_t)M * H * sizeof(float), cst);
-    if (profile == 1) lucy_vq_moe_down_grouped_kernel<1><<<g_dn, blk8, 0, cst>>>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, ws.y_f32, H, inter);
-    else lucy_vq_moe_down_grouped_kernel<2><<<g_dn, blk8, 0, cst>>>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, ws.y_f32, H, inter);
+    if ((H & 3) == 0) {
+        dim3 g_dn((H + 31) / 32, gy);
+        if (profile == 1) lvq_down_4row_kernel<1><<<g_dn, blk8, 0, cst>>>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, ws.y_f32, H, inter);
+        else lvq_down_4row_kernel<2><<<g_dn, blk8, 0, cst>>>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, ws.y_f32, H, inter);
+    } else {
+        dim3 g_dn((H + 7) / 8, gy);
+        if (profile == 1) lucy_vq_moe_down_grouped_kernel<1><<<g_dn, blk8, 0, cst>>>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, ws.y_f32, H, inter);
+        else lucy_vq_moe_down_grouped_kernel<2><<<g_dn, blk8, 0, cst>>>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, ws.y_f32, H, inter);
+    }
     int n_tot = M * H;
     lucy_vq_f32_to_f16_kernel<<<(n_tot + 255) / 256, 256, 0, cst>>>(ws.y_f32, (__half*)y_f16, n_tot);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
