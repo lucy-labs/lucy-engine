@@ -1,3 +1,4 @@
+pub mod lucy_vq;
 pub mod engine;
 pub mod ffi;
 pub mod http_server;

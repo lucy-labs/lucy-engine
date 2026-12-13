@@ -357,6 +357,8 @@ mod cuda_impl {
         fn v100_sm70_qwen35_gqa_prep_kv_prefill_f16(qp: *const c_void, kp: *const c_void, vp: *const c_void, qn: *const c_void, kn: *const c_void, qo: *mut c_void, go: *mut c_void, kc: *mut c_void, vc: *mut c_void, s: i32, pos_off: i32, nqh: i32, nkvh: i32, hd: i32, rdim: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
         fn v100_sm70_qwen35_gqa_prefill_causal_gated_f16(q: *const c_void, g: *const c_void, kc: *const c_void, vc: *const c_void, out: *mut c_void, s: i32, pos_off: i32, nqh: i32, nkvh: i32, hd: i32, scale: f32, st: *mut c_void) -> i32;
         fn v100_sm70_repack_ct_awq_g32_to_w4a8_g128(wp: *const u32, wz: *const u32, ws: *const c_void, oqw: *mut u32, osc: *mut c_void, el: i32, k: i32, n: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_lucy_vq_set_cb256(cb_1024b: *const c_void) -> i32;
+        fn v100_sm70_lucy_vq_moe_ep4_f16(x: *const c_void, g: *const u8, u: *const u8, d: *const u8, ids: *const i32, ws: *const f32, y: *mut c_void, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, profile: i32, st: *mut c_void) -> i32;
         fn v100_sm70_fitq_t5_moe_ep4_f16(x: *const c_void, g_t5: *const u8, u_t5: *const u8, d_t5: *const u8, ids: *const i32, ws: *const f32, y: *mut c_void, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, st: *mut c_void) -> i32;
         fn v100_sm70_w4a8_g128_moe_ep4_f16(x_f16: *const c_void, gqw: *const u32, gsc: *const c_void, uqw: *const u32, usc: *const c_void, dqw: *const u32, dsc: *const c_void, ids: *const i32, ws: *const f32, y: *mut c_void, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, st: *mut c_void) -> i32;
         fn v100_sm70_w8a16_hc_down_silu_inj_f16(x: *const c_void, di: *const c_void, ds: *const c_void, lr: *mut c_void, ii: *const c_void, isc: *const c_void, io: *mut c_void, m: i32, hc_lr: i32, hc: i32, k: i32, st: *mut c_void) -> i32;
@@ -1379,8 +1381,17 @@ mod cuda_impl {
                 struct SrvW8Gdn { in_qkv: W8Mat, in_z: W8Mat, in_a: *mut c_void, in_b: *mut c_void, conv1d: *mut c_void, a_log: *mut f32, dt_bias: *mut f32, norm_w: *mut c_void, out_proj: W8Mat }
                 struct SrvW8Gqa { q_proj: W8Mat, k_proj: W8Mat, v_proj: W8Mat, o_proj: W8Mat, q_norm: *mut c_void, k_norm: *mut c_void }
                 enum SrvW8Attn { Gdn(SrvW8Gdn), Gqa(SrvW8Gqa) }
-                struct SrvW8Moe { router: W8Mat, sh_gate: W8Mat, sh_up: W8Mat, sh_down: W8Mat, sh_gate_scalar: *mut c_void, gate_qw: *mut u32, gate_qz: *mut u32, gate_sc: *mut c_void, up_qw: *mut u32, up_qz: *mut u32, up_sc: *mut c_void, down_qw: *mut u32, down_qz: *mut u32, down_sc: *mut c_void, is_w4a8_g128: bool }
+                struct SrvW8Moe { router: W8Mat, sh_gate: W8Mat, sh_up: W8Mat, sh_down: W8Mat, sh_gate_scalar: *mut c_void, gate_qw: *mut u32, gate_qz: *mut u32, gate_sc: *mut c_void, up_qw: *mut u32, up_qz: *mut u32, up_sc: *mut c_void, down_qw: *mut u32, down_qz: *mut u32, down_sc: *mut c_void, is_w4a8_g128: bool, lvq_profile: i32 }
                 let fitq_dir = std::env::var("LUCY_FITQ_GGUF_DIR").ok().filter(|v| !v.is_empty());
+                let lvq_file = std::env::var("LUCY_VQ_FILE").ok().filter(|v| !v.is_empty());
+                let lvq_idx: Option<crate::lucy_vq::LucyVqIndex> = if let Some(ref lf) = lvq_file {
+                    let idx = crate::lucy_vq::LucyVqIndex::open(lf)?;
+                    if r == 0 { eprintln!("[Lucy 35B TP2 LVQ] Loading profile={} ({}B/128) from {}", idx.profile, idx.bytes_per_grp, lf); }
+                    if let Some(ref cb) = idx.cb256 {
+                        unsafe { v100_sm70_lucy_vq_set_cb256(cb.as_ptr() as *const c_void); }
+                    }
+                    Some(idx)
+                } else { None };
                 let srv_use_suffix = std::env::var("LUCY_SUFFIX_DRAFT").map(|v| v != "0").unwrap_or(true);
                 let fitq_idx: Option<crate::gguf_fitq::GgufFitqIndex> = if let Some(ref fd) = fitq_dir {
                     if r == 0 { eprintln!("[Lucy 35B TP2 FITQ_T5] Loading 5.125bpw MoE + KO-merged lm_head from {} (suffix={})", fd, srv_use_suffix); }
@@ -1457,7 +1468,18 @@ mod cuda_impl {
                     let sh_u_full = read_linear_f16(&map, &format!("{}.mlp.shared_expert.up_proj", p))?;
                     let sh_d_full = read_linear_f16(&map, &format!("{}.mlp.shared_expert.down_proj", p))?;
                     let ep = format!("{}.mlp.experts", p);
-                    let (use_w4a8_g128, gate_qw, gate_sc, up_qw, up_sc, down_qw, down_sc) = if let Some(ref fidx) = fitq_idx {
+                    let lvq_profile_val: i32 = lvq_idx.as_ref().map(|x| x.profile as i32).unwrap_or(0);
+                    let (use_w4a8_g128, gate_qw, gate_sc, up_qw, up_sc, down_qw, down_sc) = if let Some(ref lidx) = lvq_idx {
+                        let upload_raw = |raw: &[u8]| -> Result<*mut u32, String> {
+                            let d = dev_alloc(raw.len())?;
+                            unsafe { v100_sm70_memcpy_h2d(d, raw.as_ptr() as *const c_void, raw.len(), st); }
+                            Ok(d as *mut u32)
+                        };
+                        let gb = lidx.read_layer_experts(l, 0, e_start, EXPERTS_PER_RANK)?;
+                        let ub = lidx.read_layer_experts(l, 1, e_start, EXPERTS_PER_RANK)?;
+                        let db = lidx.read_layer_experts(l, 2, e_start, EXPERTS_PER_RANK)?;
+                        (false, upload_raw(&gb)?, std::ptr::null_mut(), upload_raw(&ub)?, std::ptr::null_mut(), upload_raw(&db)?, std::ptr::null_mut())
+                    } else if let Some(ref fidx) = fitq_idx {
                         let upload_raw = |raw: &[u8]| -> Result<*mut u32, String> {
                             let d = dev_alloc(raw.len())?;
                             unsafe { v100_sm70_memcpy_h2d(d, raw.as_ptr() as *const c_void, raw.len(), st); }
@@ -1483,7 +1505,7 @@ mod cuda_impl {
                         sh_down: upload_w8a16(&slice_cols_u16(&sh_d_full, H, SHARED_INTER, r * SHARED_INTER_RANK, SHARED_INTER_RANK), H, SHARED_INTER_RANK, st)?,
                         sh_gate_scalar: upload_u16(&read_f16_u16_vec(&map, &format!("{}.mlp.shared_expert_gate.weight", p))?, st)?,
                         gate_qw, gate_qz, gate_sc, up_qw, up_qz, up_sc, down_qw, down_qz, down_sc,
-                        is_w4a8_g128: use_w4a8_g128,
+                        is_w4a8_g128: use_w4a8_g128, lvq_profile: lvq_profile_val,
                     };
                     layers.push(SrvW8Layer { ple, attn_hc, attn, mlp_hc, moe });
                 }
@@ -1782,7 +1804,21 @@ mod cuda_impl {
                     let mi = m as i32;
                     v100_sm70_w8a16_linear_f16(d_mixed, moe.router.i8p, moe.router.sc, d_router, mi, NUM_EXPERTS as i32, H as i32, st);
                     v100_sm70_qwen4_router_topk_f16(d_router, d_topk_ids, d_topk_w, mi, NUM_EXPERTS as i32, TOP_K as i32, st);
-                    if moe.gate_sc.is_null() {
+                    if moe.lvq_profile > 0 {
+                        let mut off = 0usize;
+                        while off < m {
+                            let sub = (m - off).min(512);
+                            v100_sm70_lucy_vq_moe_ep4_f16(
+                                (d_mixed as *const u8).add(off * H * 2) as *const c_void,
+                                moe.gate_qw as *const u8, moe.up_qw as *const u8, moe.down_qw as *const u8,
+                                d_topk_ids.add(off * TOP_K),
+                                d_topk_w.add(off * TOP_K),
+                                (out_buf as *mut u8).add(off * H * 2) as *mut c_void,
+                                sub as i32, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, moe.lvq_profile, st,
+                            );
+                            off += sub;
+                        }
+                    } else if moe.gate_sc.is_null() {
                         let mut off = 0usize;
                         while off < m {
                             let sub = (m - off).min(512);
