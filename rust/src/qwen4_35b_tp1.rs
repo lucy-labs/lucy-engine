@@ -1125,4 +1125,7 @@ mod cuda_impl {
 
 }
 
+#[cfg(feature = "cuda")]
 pub use cuda_impl::run_q35_tp1_mtp_generate;
+#[cfg(not(feature = "cuda"))]
+pub fn run_q35_tp1_mtp_generate(_: &str, _: usize, _: usize) -> Result<(), String> { Err("built without cuda feature".into()) }

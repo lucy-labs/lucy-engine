@@ -111,6 +111,18 @@ LUCY_KV_POOL_GB=5 LUCY_SERVE_MTP_K=4 LUCY_SUFFIX_DRAFT=1 \
   ./rust/target/release/lucy-engine --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18090 32 32768 lucy-qwen4-35b-a3b-tp2
 ```
 
+**단일 OpenAI 스마트 라우터 (`--serve-router`)** — 다중 백엔드 Prefix 고정 라우팅(HRW), 헬스체크 기반 장애 우회, 요청 우선순위 전달, 무지연 SSE 스트리밍 중계:
+```bash
+./rust/target/release/lucy-engine --serve-router 0.0.0.0:18088 \
+  --backend lucy-qwen4-flash-next=127.0.0.1:18089 \
+  --backend lucy-qwen4-35b-a3b-tp2=127.0.0.1:18090 \
+  --backend lucy-qwen4-35b-a3b-tp2=127.0.0.1:18091 \
+  --alias auto=lucy-qwen4-35b-a3b-tp2 --alias fast=lucy-qwen4-35b-a3b-tp2 --alias smart=lucy-qwen4-flash-next \
+  --default-model lucy-qwen4-35b-a3b-tp2
+```
+
+**사고 모델 본문 전용 `max_tokens` 분리**: 기본값(`LUCY_THINK_EXCLUDED_FROM_MAX_TOKENS=1`)에서 `<think>...</think>` 사고 토큰은 요청의 `max_tokens`를 차감하지 않고(`LUCY_MAX_THINK_SAFETY=16384` 안전 상한 유지), `</think>` 이후 본문 시작부터 `max_tokens`를 계산해 빈 답·중간 끊김을 방지합니다. 미지정 기본값은 `4096`(`LUCY_DEFAULT_MAX_TOKENS`)입니다.
+
 **125B CLI 생성 (`--gen-fn-mtp`) — 이중 CUDA Graph 하이브리드** (V100 4×32GB 실측: 파이썬 코드 `135.5 tok/s`, 한국어 JSON `115.4 tok/s`, 한국어 산문 `83.6 tok/s`):
 ```bash
 LUCY_FITQ_GGUF_DIR=./models/fn-fitq-5.1bpw \

@@ -179,15 +179,33 @@ impl RankSnapshot {
     pub fn allocate(prefix_len: usize) -> Self {
         let kv_all = GQA_NUM_LAYERS * prefix_len * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
         let sc_all = GQA_NUM_LAYERS * prefix_len * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
+        Self::allocate_sized(
+            prefix_len,
+            PLE_CONV_BYTES_PER_RANK,
+            GDN_NUM_LAYERS * GDN_CONV_BYTES_PER_LAYER,
+            GDN_NUM_LAYERS * GDN_REC_BYTES_PER_LAYER,
+            kv_all,
+            sc_all,
+        )
+    }
+
+    pub fn allocate_sized(
+        prefix_len: usize,
+        ple_bytes: usize,
+        gdn_conv_bytes: usize,
+        gdn_rec_bytes: usize,
+        gqa_kv_bytes: usize,
+        gqa_scale_bytes: usize,
+    ) -> Self {
         Self {
             prefix_len,
-            ple_conv_st: vec![0u8; PLE_CONV_BYTES_PER_RANK],
-            gdn_conv_st: vec![0u8; GDN_NUM_LAYERS * GDN_CONV_BYTES_PER_LAYER],
-            gdn_rec_st: vec![0u8; GDN_NUM_LAYERS * GDN_REC_BYTES_PER_LAYER],
-            gqa_k_cache: vec![0u8; kv_all],
-            gqa_v_cache: vec![0u8; kv_all],
-            gqa_k_scale: vec![0u8; sc_all],
-            gqa_v_scale: vec![0u8; sc_all],
+            ple_conv_st: vec![0u8; ple_bytes],
+            gdn_conv_st: vec![0u8; gdn_conv_bytes],
+            gdn_rec_st: vec![0u8; gdn_rec_bytes],
+            gqa_k_cache: vec![0u8; gqa_kv_bytes],
+            gqa_v_cache: vec![0u8; gqa_kv_bytes],
+            gqa_k_scale: vec![0u8; gqa_scale_bytes],
+            gqa_v_scale: vec![0u8; gqa_scale_bytes],
         }
     }
 

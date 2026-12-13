@@ -1922,6 +1922,8 @@ mod cuda_impl {
                     prompt_tokens: usize,
                     generated: Vec<i32>,
                     max_new: usize,
+                    in_thinking: bool,
+                    answer_tokens: usize,
                     stop_strs: Vec<String>,
                     emitted_bytes: usize,
                     sampling: SamplingParams,
@@ -1932,6 +1934,20 @@ mod cuda_impl {
                 let init_rng_state = |seed: u64, salt: u64| -> u64 {
                     let x = if seed != 0 { seed } else { 0x9E37_79B9_7F4A_7C15u64 ^ salt.wrapping_mul(0xBF58_476D_1CE4_E5B9) };
                     if x == 0 { 1 } else { x }
+                };
+                const THINK_END_ID: i32 = 248069;
+                let think_excl_max_new: bool = std::env::var("LUCY_THINK_EXCLUDED_FROM_MAX_TOKENS")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false")).unwrap_or(true);
+                let max_think_safety: usize = std::env::var("LUCY_MAX_THINK_SAFETY")
+                    .ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
+                let observe_tok = |in_th: &mut bool, ans: &mut usize, nt: i32| {
+                    if *in_th { if nt == THINK_END_ID { *in_th = false; } } else { *ans += 1; }
+                };
+                let hit_max_new = |in_th: bool, ans: usize, gl: usize, mn: usize| -> bool {
+                    if in_th { gl >= max_think_safety } else { ans >= mn }
+                };
+                let rem_budget = |in_th: bool, ans: usize, gl: usize, mn: usize| -> usize {
+                    if in_th { max_think_safety.saturating_sub(gl) } else { mn.saturating_sub(ans) }
                 };
                 struct PendingPrefill {
                     slot: usize,
@@ -2009,7 +2025,7 @@ mod cuda_impl {
                     }
                 };
                 let capture_slot_to_snapshot = |slot: usize, prefix_len: usize, pt: &[i32]| -> RankSnapshot {
-                    let mut snap = RankSnapshot::allocate(prefix_len);
+                    let mut snap = RankSnapshot::allocate_sized(prefix_len, PLE_CONV_BYTES_PER_RANK, GDN_NUM_LAYERS * GDN_CONV_BYTES_PER_LAYER, GDN_NUM_LAYERS * GDN_REC_BYTES_PER_LAYER, GQA_NUM_LAYERS * prefix_len * GQA_KV_BYTES_PER_TOKEN_PER_LAYER, GQA_NUM_LAYERS * prefix_len * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER);
                     unsafe {
                         let ple_slot = (d_ple_conv_st as *const u8).add(slot * PLE_CONV_BYTES_PER_RANK) as *const c_void;
                         v100_sm70_memcpy_d2h(snap.ple_conv_st.as_mut_ptr() as *mut c_void, ple_slot, PLE_CONV_BYTES_PER_RANK, st);
@@ -2262,14 +2278,14 @@ mod cuda_impl {
                                 if mtp_k > 0 && slots.len() == 1 {
                                     let si = slots[0] as usize;
                                     if let Some(st_s) = active_slots[si].as_ref() {
-                                        if st_s.has_last_hyper && st_s.sampling.is_greedy() && st_s.pos + mtp_vm < max_seq && st_s.generated.len() + mtp_vm <= st_s.max_new {
+                                        if st_s.has_last_hyper && st_s.sampling.is_greedy() && st_s.pos + mtp_vm < max_seq && rem_budget(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new) >= mtp_vm {
                                             let mut suf_drafts: Option<Vec<i64>> = None;
                                             if srv_use_suffix && srv_suf_max_k >= 2 && st_s.suffix_hist.len() >= 6 {
                                                 let sh = &st_s.suffix_hist;
                                                 let hlen = sh.len();
                                                 let max_n = 8usize.min(hlen - 2);
                                                 let max_by_seq = max_seq.saturating_sub(st_s.pos + 2);
-                                                let max_by_new = st_s.max_new.saturating_sub(st_s.generated.len() + 1);
+                                                let max_by_new = rem_budget(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new).saturating_sub(1);
                                                 let suf_cap = srv_suf_max_k.min(max_by_seq).min(max_by_new);
                                                 if suf_cap >= 2 {
                                                     'suf_q35: for n in (3..=max_n).rev() {
@@ -2356,12 +2372,15 @@ mod cuda_impl {
                                 let p_len = pf.req.prompt_ids.len();
                                 let is_eos = nt as i64 == EOS_ID || nt == 248046;
                                 let mut generated = Vec::with_capacity(pf.req.max_new.min(1024));
+                                    let mut in_thinking = think_excl_max_new && pf.req.enable_thinking;
+                                    let mut answer_tokens: usize = 0;
                                 let mut done_reason: Option<&'static str> = None;
                                 let mut emitted_bytes = 0usize;
                                 if is_eos {
                                     done_reason = Some("stop");
                                 } else {
                                     generated.push(nt);
+                                    observe_tok(&mut in_thinking, &mut answer_tokens, nt);
                                     let full_txt = tok.decode(&generated, false);
                                     let mut hit_stop = false;
                                     let mut out_txt = full_txt.clone();
@@ -2378,7 +2397,7 @@ mod cuda_impl {
                                         emitted_bytes = out_txt.len();
                                     }
                                     if hit_stop { done_reason = Some("stop"); }
-                                    else if generated.len() >= pf.req.max_new || p_len + 1 >= max_seq { done_reason = Some("length"); }
+                                    else if hit_max_new(in_thinking, answer_tokens, generated.len(), pf.req.max_new) || p_len + 1 >= max_seq { done_reason = Some("length"); }
                                 }
                                 if let Some(fr) = done_reason {
                                     let _ = pf.req.tx.send(TokEvent::Done { finish_reason: fr, prompt_tokens: p_len, completion_tokens: generated.len() });
@@ -2395,7 +2414,7 @@ mod cuda_impl {
                                         cur_tok: nt as i64,
                                         prompt_tokens: p_len,
                                         generated,
-                                        max_new: pf.req.max_new,
+                                        max_new: pf.req.max_new, in_thinking, answer_tokens,
                                         stop_strs: pf.req.stop_strs,
                                         emitted_bytes,
                                         sampling: pf.req.sampling,
@@ -2592,12 +2611,15 @@ mod cuda_impl {
                                     let p_len = pf.req.prompt_ids.len();
                                     let is_eos = nt as i64 == EOS_ID || nt == 248046;
                                     let mut generated = Vec::with_capacity(pf.req.max_new.min(1024));
+                                    let mut in_thinking = think_excl_max_new && pf.req.enable_thinking;
+                                    let mut answer_tokens: usize = 0;
                                     let mut done_reason: Option<&'static str> = None;
                                     let mut emitted_bytes = 0usize;
                                     if is_eos {
                                         done_reason = Some("stop");
                                     } else {
                                         generated.push(nt);
+                                        observe_tok(&mut in_thinking, &mut answer_tokens, nt);
                                         let full_txt = tok.decode(&generated, false);
                                         let mut hit_stop = false;
                                         let mut out_txt = full_txt.clone();
@@ -2614,7 +2636,7 @@ mod cuda_impl {
                                             emitted_bytes = out_txt.len();
                                         }
                                         if hit_stop { done_reason = Some("stop"); }
-                                        else if generated.len() >= pf.req.max_new || p_len + 1 >= max_seq { done_reason = Some("length"); }
+                                        else if hit_max_new(in_thinking, answer_tokens, generated.len(), pf.req.max_new) || p_len + 1 >= max_seq { done_reason = Some("length"); }
                                     }
                                     if let Some(fr) = done_reason {
                                         let _ = pf.req.tx.send(TokEvent::Done { finish_reason: fr, prompt_tokens: p_len, completion_tokens: generated.len() });
@@ -2630,7 +2652,7 @@ mod cuda_impl {
                                             cur_tok: nt as i64,
                                             prompt_tokens: p_len,
                                             generated,
-                                            max_new: pf.req.max_new,
+                                            max_new: pf.req.max_new, in_thinking, answer_tokens,
                                             stop_strs: pf.req.stop_strs,
                                             emitted_bytes,
                                             sampling: pf.req.sampling,
@@ -2948,6 +2970,7 @@ mod cuda_impl {
                                             remove_slot = true;
                                         } else {
                                             st_s.generated.push(nt);
+                                            observe_tok(&mut st_s.in_thinking, &mut st_s.answer_tokens, nt);
                                             st_s.cur_tok = nt as i64;
                                             st_s.suffix_hist.push(nt as i64);
                                             let full_txt = tok.decode(&st_s.generated, false);
@@ -2971,7 +2994,7 @@ mod cuda_impl {
                                             if !remove_slot && hit_stop {
                                                 let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
                                                 remove_slot = true;
-                                            } else if !remove_slot && (st_s.generated.len() >= st_s.max_new || st_s.pos + 1 >= max_seq) {
+                                            } else if !remove_slot && (hit_max_new(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new) || st_s.pos + 1 >= max_seq) {
                                                 let _ = st_s.tx.send(TokEvent::Done { finish_reason: "length", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
                                                 remove_slot = true;
                                             }
@@ -3494,6 +3517,7 @@ mod cuda_impl {
                                             break;
                                         }
                                         st_s.generated.push(nt);
+                                        observe_tok(&mut st_s.in_thinking, &mut st_s.answer_tokens, nt);
                                         st_s.cur_tok = nt as i64;
                                         st_s.suffix_hist.push(nt as i64);
                                         let full_txt = tok.decode(&st_s.generated, false);
@@ -3520,7 +3544,7 @@ mod cuda_impl {
                                             remove_slot = true;
                                             break;
                                         }
-                                        if st_s.generated.len() >= st_s.max_new || st_s.pos + 1 >= max_seq {
+                                        if hit_max_new(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new) || st_s.pos + 1 >= max_seq {
                                             let _ = st_s.tx.send(TokEvent::Done { finish_reason: "length", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
                                             remove_slot = true;
                                             break;

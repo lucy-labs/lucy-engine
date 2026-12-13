@@ -287,6 +287,7 @@ pub enum TokEvent {
 pub struct ServeReq {
     pub prompt_ids: Vec<i64>,
     pub max_new: usize,
+    pub enable_thinking: bool,
     pub stop_strs: Vec<String>,
     pub sampling: SamplingParams,
     pub priority: i32,
@@ -847,7 +848,7 @@ pub fn handle_openai_conn(
         .get("max_completion_tokens")
         .or_else(|| root.get("max_tokens"))
         .and_then(|v| v.as_usize())
-        .unwrap_or(1024)
+        .unwrap_or_else(|| std::env::var("LUCY_DEFAULT_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096))
         .clamp(1, max_seq.saturating_sub(16));
     let mut stop_strs: Vec<String> = Vec::new();
     if let Some(st) = root.get("stop") {
@@ -954,7 +955,8 @@ pub fn handle_openai_conn(
             .or(hdr_priority)
             .unwrap_or(0)
             .clamp(-100, 100);
-        push_req_by_priority(&mut q, ServeReq { prompt_ids, max_new, stop_strs, sampling, priority, tx });
+        let req_enable_thinking = is_chat && enable_thinking;
+        push_req_by_priority(&mut q, ServeReq { prompt_ids, max_new, enable_thinking: req_enable_thinking, stop_strs, sampling, priority, tx });
         queued_count.store(q.len(), Ordering::Relaxed);
     }
     let req_id = format!("chatcmpl-lucy-{}", req_num);
@@ -1248,7 +1250,7 @@ mod tests {
         let mut q = VecDeque::new();
         let mk = |id: i64, prio: i32| {
             let (tx, _rx) = mpsc::channel();
-            ServeReq { prompt_ids: vec![id], max_new: 8, stop_strs: vec![], sampling: SamplingParams::default(), priority: prio, tx }
+            ServeReq { prompt_ids: vec![id], max_new: 8, enable_thinking: false, stop_strs: vec![], sampling: SamplingParams::default(), priority: prio, tx }
         };
         push_req_by_priority(&mut q, mk(1, 0));
         push_req_by_priority(&mut q, mk(2, 10));

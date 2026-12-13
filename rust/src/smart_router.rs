@@ -1,0 +1,966 @@
+// Pure-Rust OpenAI-compatible smart router: prefix-affinity (HRW), health-checked failover, priority forwarding, and SSE streaming proxy.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::serve_http::{json_escape, JsonParser, JsonVal};
+
+#[derive(Debug, Clone)]
+pub struct BackendSpec {
+    pub model: String,
+    pub addr: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RouterConfig {
+    pub bind: String,
+    pub backends: Vec<BackendSpec>,
+    pub aliases: Vec<(String, String)>,
+    pub default_model: Option<String>,
+    pub health_interval_ms: u64,
+    pub connect_timeout_ms: u64,
+    pub read_timeout_secs: u64,
+    pub fail_threshold: u32,
+    pub overload_diff: usize,
+}
+
+impl RouterConfig {
+    pub fn from_cli_args(args: &[String]) -> Result<Self, String> {
+        let bind = args.first().cloned().unwrap_or_else(|| "0.0.0.0:18088".to_string());
+        let mut backends = Vec::new();
+        let mut aliases = Vec::new();
+        let mut default_model = None;
+
+        let mut i = 1usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--backend" | "-b" => {
+                    let spec = args.get(i + 1).ok_or("--backend requires <model>=<host:port>")?;
+                    let (m, a) = spec.split_once('=').ok_or("--backend format must be <model>=<host:port>")?;
+                    backends.push(BackendSpec { model: m.trim().to_string(), addr: a.trim().to_string() });
+                    i += 2;
+                }
+                "--alias" | "-a" => {
+                    let spec = args.get(i + 1).ok_or("--alias requires <from>=<to>")?;
+                    let (from, to) = spec.split_once('=').ok_or("--alias format must be <from>=<to>")?;
+                    aliases.push((from.trim().to_string(), to.trim().to_string()));
+                    i += 2;
+                }
+                "--default-model" | "-d" => {
+                    default_model = Some(args.get(i + 1).ok_or("--default-model requires <model>")?.trim().to_string());
+                    i += 2;
+                }
+                other => {
+                    if let Some((m, a)) = other.split_once('=') {
+                        backends.push(BackendSpec { model: m.trim().to_string(), addr: a.trim().to_string() });
+                    }
+                    i += 1;
+                }
+            }
+        }
+
+        if backends.is_empty() {
+            return Err("no backends configured; pass --backend <model>=<host:port>".into());
+        }
+        if default_model.is_none() {
+            default_model = Some(backends[0].model.clone());
+        }
+
+        let env_u64 = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let env_u32 = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let env_usize = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+
+        Ok(Self {
+            bind,
+            backends,
+            aliases,
+            default_model,
+            health_interval_ms: env_u64("LUCY_ROUTER_HEALTH_MS", 3000),
+            connect_timeout_ms: env_u64("LUCY_ROUTER_CONNECT_MS", 1500),
+            read_timeout_secs: env_u64("LUCY_ROUTER_READ_SECS", 600),
+            fail_threshold: env_u32("LUCY_ROUTER_FAIL_THRESHOLD", 2),
+            overload_diff: env_usize("LUCY_ROUTER_OVERLOAD_DIFF", 4),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteReason {
+    Single,
+    Affinity,
+    Spillover,
+    LeastLoaded,
+    Failover,
+    CrossModelFailover,
+}
+
+impl RouteReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RouteReason::Single => "single",
+            RouteReason::Affinity => "affinity",
+            RouteReason::Spillover => "spillover",
+            RouteReason::LeastLoaded => "least-loaded",
+            RouteReason::Failover => "failover",
+            RouteReason::CrossModelFailover => "cross-model-failover",
+        }
+    }
+}
+
+pub struct BackendState {
+    pub model: String,
+    pub addr: String,
+    pub healthy: AtomicBool,
+    pub consecutive_failures: AtomicU32,
+    pub inflight: AtomicUsize,
+    pub total_requests: AtomicU64,
+    pub affinity_hits: AtomicU64,
+    pub spillovers: AtomicU64,
+    pub failovers: AtomicU64,
+    pub errors: AtomicU64,
+}
+
+impl BackendState {
+    fn new(spec: &BackendSpec) -> Self {
+        Self {
+            model: spec.model.clone(),
+            addr: spec.addr.clone(),
+            healthy: AtomicBool::new(true),
+            consecutive_failures: AtomicU32::new(0),
+            inflight: AtomicUsize::new(0),
+            total_requests: AtomicU64::new(0),
+            affinity_hits: AtomicU64::new(0),
+            spillovers: AtomicU64::new(0),
+            failovers: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+        }
+    }
+}
+
+pub struct SmartRouter {
+    pub cfg: RouterConfig,
+    pub backends: Vec<BackendState>,
+    pub aliases: HashMap<String, String>,
+    pub started_at: Instant,
+    pub shutdown: AtomicBool,
+}
+
+impl SmartRouter {
+    pub fn new(cfg: RouterConfig) -> Arc<Self> {
+        let backends = cfg.backends.iter().map(BackendState::new).collect();
+        let mut aliases = HashMap::new();
+        for (k, v) in &cfg.aliases {
+            aliases.insert(k.clone(), v.clone());
+        }
+        Arc::new(Self {
+            cfg,
+            backends,
+            aliases,
+            started_at: Instant::now(),
+            shutdown: AtomicBool::new(false),
+        })
+    }
+
+    pub fn resolve_model(&self, requested: Option<&str>) -> (String, bool) {
+        let raw = requested.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let is_auto = matches!(raw, None | Some("auto"));
+        let resolved = match raw {
+            Some(r) => self.aliases.get(r).cloned().unwrap_or_else(|| r.to_string()),
+            None => self.cfg.default_model.clone().unwrap_or_else(|| self.backends[0].model.clone()),
+        };
+        (resolved, is_auto)
+    }
+
+    pub fn plan_candidates(
+        &self,
+        requested_model: Option<&str>,
+        prefix_hash: Option<u64>,
+        allow_cross_model_fallback: bool,
+    ) -> Vec<(usize, RouteReason)> {
+        let (target_model, is_auto) = self.resolve_model(requested_model);
+        let mut primary_idxs: Vec<usize> = self.backends.iter().enumerate()
+            .filter(|(_, b)| b.model == target_model)
+            .map(|(i, _)| i)
+            .collect();
+
+        if primary_idxs.is_empty() {
+            if let Some(def) = &self.cfg.default_model {
+                primary_idxs = self.backends.iter().enumerate()
+                    .filter(|(_, b)| &b.model == def)
+                    .map(|(i, _)| i)
+                    .collect();
+            }
+            if primary_idxs.is_empty() {
+                primary_idxs = (0..self.backends.len()).collect();
+            }
+        }
+
+        let mut healthy_idxs: Vec<usize> = primary_idxs.iter().copied()
+            .filter(|&i| self.backends[i].healthy.load(Ordering::Relaxed))
+            .collect();
+        let unhealthy_idxs: Vec<usize> = primary_idxs.iter().copied()
+            .filter(|&i| !self.backends[i].healthy.load(Ordering::Relaxed))
+            .collect();
+
+        let mut plan: Vec<(usize, RouteReason)> = Vec::new();
+
+        if healthy_idxs.len() == 1 {
+            plan.push((healthy_idxs[0], RouteReason::Single));
+        } else if healthy_idxs.len() > 1 {
+            if let Some(ph) = prefix_hash {
+                healthy_idxs.sort_by(|&a, &b| {
+                    let sa = hrw_score(ph, &self.backends[a].addr);
+                    let sb = hrw_score(ph, &self.backends[b].addr);
+                    sb.cmp(&sa)
+                });
+                let best = healthy_idxs[0];
+                let best_inf = self.backends[best].inflight.load(Ordering::Relaxed);
+                let min_pos = healthy_idxs.iter().enumerate()
+                    .min_by_key(|(_, &idx)| self.backends[idx].inflight.load(Ordering::Relaxed))
+                    .map(|(p, _)| p)
+                    .unwrap_or(0);
+                let min_idx = healthy_idxs[min_pos];
+                let min_inf = self.backends[min_idx].inflight.load(Ordering::Relaxed);
+
+                if best_inf > min_inf + self.cfg.overload_diff && min_idx != best {
+                    plan.push((min_idx, RouteReason::Spillover));
+                    for &idx in &healthy_idxs {
+                        if idx != min_idx {
+                            plan.push((idx, RouteReason::Failover));
+                        }
+                    }
+                } else {
+                    plan.push((best, RouteReason::Affinity));
+                    for &idx in &healthy_idxs[1..] {
+                        plan.push((idx, RouteReason::Failover));
+                    }
+                }
+            } else {
+                healthy_idxs.sort_by_key(|&i| self.backends[i].inflight.load(Ordering::Relaxed));
+                plan.push((healthy_idxs[0], RouteReason::LeastLoaded));
+                for &idx in &healthy_idxs[1..] {
+                    plan.push((idx, RouteReason::Failover));
+                }
+            }
+        }
+
+        if allow_cross_model_fallback || is_auto {
+            let mut cross: Vec<usize> = (0..self.backends.len())
+                .filter(|i| !primary_idxs.contains(i) && self.backends[*i].healthy.load(Ordering::Relaxed))
+                .collect();
+            cross.sort_by_key(|&i| self.backends[i].inflight.load(Ordering::Relaxed));
+            for idx in cross {
+                plan.push((idx, RouteReason::CrossModelFailover));
+            }
+        }
+
+        for idx in unhealthy_idxs {
+            plan.push((idx, RouteReason::Failover));
+        }
+
+        plan
+    }
+
+    pub fn mark_success(&self, idx: usize) {
+        let b = &self.backends[idx];
+        b.consecutive_failures.store(0, Ordering::Relaxed);
+        b.healthy.store(true, Ordering::Relaxed);
+    }
+
+    pub fn mark_failure(&self, idx: usize) {
+        let b = &self.backends[idx];
+        b.errors.fetch_add(1, Ordering::Relaxed);
+        let fails = b.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if fails >= self.cfg.fail_threshold {
+            b.healthy.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn probe_all_health(&self) {
+        let timeout = Duration::from_millis(self.cfg.connect_timeout_ms);
+        for (idx, b) in self.backends.iter().enumerate() {
+            if probe_backend_health(&b.addr, timeout) {
+                self.mark_success(idx);
+            } else {
+                let fails = b.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                if fails >= self.cfg.fail_threshold {
+                    b.healthy.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    pub fn health_json(&self) -> (bool, String) {
+        let mut healthy_cnt = 0usize;
+        let mut items = Vec::with_capacity(self.backends.len());
+        for b in &self.backends {
+            let ok = b.healthy.load(Ordering::Relaxed);
+            if ok { healthy_cnt += 1; }
+            items.push(format!(
+                "{{\"model\":\"{}\",\"addr\":\"{}\",\"healthy\":{},\"inflight\":{}}}",
+                json_escape(&b.model),
+                json_escape(&b.addr),
+                ok,
+                b.inflight.load(Ordering::Relaxed)
+            ));
+        }
+        let status = if healthy_cnt > 0 { "ok" } else { "degraded" };
+        let body = format!(
+            "{{\"status\":\"{}\",\"router\":\"lucy-smart-router\",\"healthy_backends\":{},\"total_backends\":{},\"backends\":[{}]}}",
+            status, healthy_cnt, self.backends.len(), items.join(",")
+        );
+        (healthy_cnt > 0, body)
+    }
+
+    pub fn models_json(&self) -> String {
+        let mut seen = HashSet::new();
+        let mut data = Vec::new();
+        for b in &self.backends {
+            if seen.insert(b.model.clone()) {
+                data.push(format!(
+                    "{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"lucy\"}}",
+                    json_escape(&b.model)
+                ));
+            }
+        }
+        for (alias, target) in &self.cfg.aliases {
+            if seen.insert(alias.clone()) {
+                data.push(format!(
+                    "{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"lucy-alias\",\"root\":\"{}\"}}",
+                    json_escape(alias),
+                    json_escape(target)
+                ));
+            }
+        }
+        format!("{{\"object\":\"list\",\"data\":[{}]}}", data.join(","))
+    }
+
+    pub fn stats_json(&self) -> String {
+        let mut items = Vec::with_capacity(self.backends.len());
+        for b in &self.backends {
+            items.push(format!(
+                "{{\"model\":\"{}\",\"addr\":\"{}\",\"healthy\":{},\"inflight\":{},\"total_requests\":{},\"affinity_hits\":{},\"spillovers\":{},\"failovers\":{},\"errors\":{}}}",
+                json_escape(&b.model),
+                json_escape(&b.addr),
+                b.healthy.load(Ordering::Relaxed),
+                b.inflight.load(Ordering::Relaxed),
+                b.total_requests.load(Ordering::Relaxed),
+                b.affinity_hits.load(Ordering::Relaxed),
+                b.spillovers.load(Ordering::Relaxed),
+                b.failovers.load(Ordering::Relaxed),
+                b.errors.load(Ordering::Relaxed)
+            ));
+        }
+        format!(
+            "{{\"uptime_secs\":{},\"default_model\":\"{}\",\"backends\":[{}]}}",
+            self.started_at.elapsed().as_secs(),
+            json_escape(self.cfg.default_model.as_deref().unwrap_or("")),
+            items.join(",")
+        )
+    }
+}
+
+struct InflightGuard<'a>(&'a AtomicUsize);
+impl<'a> Drop for InflightGuard<'a> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a_update(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+fn hrw_score(prefix_hash: u64, addr: &str) -> u64 {
+    let mut h = fnv1a_update(prefix_hash ^ 0x9e37_79b9_7f4a_7c15, addr.as_bytes());
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^= h >> 33;
+    h
+}
+
+fn extract_text_prefix<'a>(val: &'a JsonVal, max_bytes: usize, out: &mut Vec<u8>) {
+    match val {
+        JsonVal::Str(s) => {
+            let b = s.as_bytes();
+            let take = b.len().min(max_bytes);
+            out.extend_from_slice(&b[..take]);
+        }
+        JsonVal::Arr(parts) => {
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                    let rem = max_bytes.saturating_sub(out.len());
+                    if rem == 0 { break; }
+                    let b = t.as_bytes();
+                    out.extend_from_slice(&b[..b.len().min(rem)]);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn extract_prefix_hash(session_hdr: Option<&str>, json: Option<&JsonVal>) -> Option<u64> {
+    if let Some(sid) = session_hdr.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return Some(fnv1a64(sid.as_bytes()));
+    }
+    let root = json?;
+    let mut key_buf: Vec<u8> = Vec::with_capacity(512);
+
+    if let Some(tools) = root.get("tools").and_then(|v| v.as_arr()) {
+        if !tools.is_empty() {
+            key_buf.extend_from_slice(b"T:");
+            for t in tools {
+                if let Some(name) = t.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()) {
+                    key_buf.extend_from_slice(name.as_bytes());
+                    key_buf.push(b',');
+                }
+            }
+        }
+    }
+
+    if let Some(msgs) = root.get("messages").and_then(|v| v.as_arr()) {
+        for m in msgs {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if role == "system" || role == "developer" {
+                key_buf.extend_from_slice(b"|S:");
+                if let Some(c) = m.get("content") {
+                    extract_text_prefix(c, 1024, &mut key_buf);
+                }
+            } else if role == "user" {
+                key_buf.extend_from_slice(b"|U:");
+                if let Some(c) = m.get("content") {
+                    extract_text_prefix(c, 256, &mut key_buf);
+                }
+                break;
+            }
+        }
+    } else if let Some(prompt) = root.get("prompt") {
+        key_buf.extend_from_slice(b"|P:");
+        extract_text_prefix(prompt, 256, &mut key_buf);
+    }
+
+    if key_buf.is_empty() { None } else { Some(fnv1a64(&key_buf)) }
+}
+
+pub fn extract_priority(hdr_val: Option<&str>, json: Option<&JsonVal>) -> Option<i32> {
+    if let Some(s) = hdr_val {
+        if let Ok(v) = s.trim().parse::<i32>() {
+            return Some(v.clamp(-100, 100));
+        }
+    }
+    if let Some(root) = json {
+        if let Some(JsonVal::Num(n)) = root.get("priority") {
+            if n.is_finite() {
+                return Some((*n as i32).clamp(-100, 100));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_addr(addr: &str) -> Result<SocketAddr, String> {
+    addr.to_socket_addrs()
+        .map_err(|e| format!("resolve {} failed: {}", addr, e))?
+        .next()
+        .ok_or_else(|| format!("no socket addr for {}", addr))
+}
+
+fn probe_backend_health(addr: &str, timeout: Duration) -> bool {
+    let sock = match resolve_addr(addr) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let mut stream = match TcpStream::connect_timeout(&sock, timeout) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!("GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", addr);
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 12 => {
+            let line = String::from_utf8_lossy(&buf[..n]);
+            line.starts_with("HTTP/1.1 200") || line.starts_with("HTTP/1.0 200")
+        }
+        _ => false,
+    }
+}
+
+struct ParsedHttpReq {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl ParsedHttpReq {
+    fn header(&self, name: &str) -> Option<&str> {
+        for (k, v) in &self.headers {
+            if k.eq_ignore_ascii_case(name) {
+                return Some(v.as_str());
+            }
+        }
+        None
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpReq, String> {
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut req_line = String::new();
+    let n = reader.read_line(&mut req_line).map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err("eof".into());
+    }
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
+
+    let mut headers = Vec::new();
+    let mut content_len: usize = 0;
+    loop {
+        let mut line = String::new();
+        let rn = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if rn == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let kk = k.trim().to_string();
+            let vv = v.trim().to_string();
+            if kk.eq_ignore_ascii_case("content-length") {
+                content_len = vv.parse().unwrap_or(0);
+            }
+            headers.push((kk, vv));
+        }
+    }
+
+    if content_len > 32 * 1024 * 1024 {
+        return Err("request body too large".into());
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+    }
+
+    Ok(ParsedHttpReq { method, path, headers, body })
+}
+
+fn write_simple_resp(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n{}",
+        status, content_type, body.len(), body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+fn parse_status_code(hdr_bytes: &[u8]) -> u16 {
+    let s = String::from_utf8_lossy(hdr_bytes);
+    s.lines().next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
+fn proxy_attempt(
+    client: &mut TcpStream,
+    req: &ParsedHttpReq,
+    backend_addr: &str,
+    reason: RouteReason,
+    prefix_hash: Option<u64>,
+    priority: Option<i32>,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<u16, String> {
+    let sock = resolve_addr(backend_addr)?;
+    let mut upstream = TcpStream::connect_timeout(&sock, connect_timeout)
+        .map_err(|e| format!("connect {} failed: {}", backend_addr, e))?;
+    let _ = upstream.set_nodelay(true);
+    let _ = upstream.set_read_timeout(Some(read_timeout));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(30)));
+
+    let mut out = String::with_capacity(256);
+    out.push_str(&format!("{} {} HTTP/1.1\r\n", req.method, req.path));
+    out.push_str(&format!("Host: {}\r\n", backend_addr));
+    out.push_str("Connection: close\r\n");
+    if let Some(ct) = req.header("content-type") {
+        out.push_str(&format!("Content-Type: {}\r\n", ct));
+    } else if !req.body.is_empty() {
+        out.push_str("Content-Type: application/json\r\n");
+    }
+    if let Some(auth) = req.header("authorization") {
+        out.push_str(&format!("Authorization: {}\r\n", auth));
+    }
+    if let Some(p) = priority {
+        out.push_str(&format!("X-Lucy-Priority: {}\r\n", p));
+    }
+    out.push_str(&format!("Content-Length: {}\r\n\r\n", req.body.len()));
+
+    upstream.write_all(out.as_bytes()).map_err(|e| format!("write hdr: {}", e))?;
+    if !req.body.is_empty() {
+        upstream.write_all(&req.body).map_err(|e| format!("write body: {}", e))?;
+    }
+    upstream.flush().map_err(|e| format!("flush upstream: {}", e))?;
+
+    let mut hdr_buf: Vec<u8> = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 4096];
+    let hdr_end = loop {
+        let n = upstream.read(&mut tmp).map_err(|e| format!("read hdr: {}", e))?;
+        if n == 0 {
+            return Err("upstream eof before headers".into());
+        }
+        hdr_buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_header_end(&hdr_buf) {
+            break pos;
+        }
+        if hdr_buf.len() > 64 * 1024 {
+            return Err("upstream headers too large".into());
+        }
+    };
+
+    let status_code = parse_status_code(&hdr_buf[..hdr_end]);
+    if status_code == 0 || status_code >= 500 {
+        return Err(format!("upstream HTTP {}", status_code));
+    }
+
+    let mut client_hdr = Vec::with_capacity(hdr_end + 192);
+    client_hdr.extend_from_slice(&hdr_buf[..hdr_end - 2]);
+    client_hdr.extend_from_slice(format!("X-Lucy-Routed-Backend: {}\r\n", backend_addr).as_bytes());
+    client_hdr.extend_from_slice(format!("X-Lucy-Route-Reason: {}\r\n", reason.as_str()).as_bytes());
+    if let Some(ph) = prefix_hash {
+        client_hdr.extend_from_slice(format!("X-Lucy-Prefix-Hash: {:016x}\r\n", ph).as_bytes());
+    }
+    if let Some(p) = priority {
+        client_hdr.extend_from_slice(format!("X-Lucy-Priority: {}\r\n", p).as_bytes());
+    }
+    client_hdr.extend_from_slice(b"\r\n");
+
+    let _ = client.write_all(&client_hdr);
+    if hdr_buf.len() > hdr_end {
+        let _ = client.write_all(&hdr_buf[hdr_end..]);
+    }
+    let _ = client.flush();
+
+    loop {
+        match upstream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                if client.write_all(&tmp[..n]).is_err() {
+                    break;
+                }
+                let _ = client.flush();
+            }
+            Err(_) => break,
+        }
+    }
+
+    Ok(status_code)
+}
+
+fn handle_client(router: Arc<SmartRouter>, mut client: TcpStream) {
+    let _ = client.set_nodelay(true);
+    let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
+
+    let req = match read_http_request(&mut client) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+
+    if req.method == "OPTIONS" {
+        write_simple_resp(&mut client, "204 No Content", "text/plain", "");
+        return;
+    }
+
+    let path_only = req.path.split('?').next().unwrap_or("/");
+    if req.method == "GET" && path_only == "/health" {
+        let (ok, body) = router.health_json();
+        let status = if ok { "200 OK" } else { "503 Service Unavailable" };
+        write_simple_resp(&mut client, status, "application/json", &body);
+        return;
+    }
+    if req.method == "GET" && path_only == "/v1/models" {
+        let body = router.models_json();
+        write_simple_resp(&mut client, "200 OK", "application/json", &body);
+        return;
+    }
+    if req.method == "GET" && path_only == "/router/stats" {
+        let body = router.stats_json();
+        write_simple_resp(&mut client, "200 OK", "application/json", &body);
+        return;
+    }
+
+    let parsed_json = if !req.body.is_empty() {
+        JsonParser { s: &req.body, i: 0 }.parse_val().ok()
+    } else {
+        None
+    };
+
+    let req_model = parsed_json.as_ref().and_then(|j| j.get("model")).and_then(|v| v.as_str());
+    let session_hdr = req.header("x-lucy-session").or_else(|| req.header("x-session-id"));
+    let prefix_hash = extract_prefix_hash(session_hdr, parsed_json.as_ref());
+    let priority = extract_priority(req.header("x-lucy-priority"), parsed_json.as_ref());
+    let allow_cross = req.header("x-lucy-allow-cross-model-fallback")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let candidates = router.plan_candidates(req_model, prefix_hash, allow_cross);
+    let connect_timeout = Duration::from_millis(router.cfg.connect_timeout_ms);
+    let read_timeout = Duration::from_secs(router.cfg.read_timeout_secs);
+
+    let mut last_err = String::from("no backend candidates");
+    for (attempt, (idx, orig_reason)) in candidates.into_iter().enumerate() {
+        let reason = if attempt == 0 {
+            orig_reason
+        } else if orig_reason == RouteReason::CrossModelFailover {
+            RouteReason::CrossModelFailover
+        } else {
+            RouteReason::Failover
+        };
+
+        let b = &router.backends[idx];
+        b.inflight.fetch_add(1, Ordering::Relaxed);
+        let _guard = InflightGuard(&b.inflight);
+        b.total_requests.fetch_add(1, Ordering::Relaxed);
+        match reason {
+            RouteReason::Affinity => { b.affinity_hits.fetch_add(1, Ordering::Relaxed); }
+            RouteReason::Spillover => { b.spillovers.fetch_add(1, Ordering::Relaxed); }
+            RouteReason::Failover | RouteReason::CrossModelFailover => {
+                if attempt > 0 { b.failovers.fetch_add(1, Ordering::Relaxed); }
+            }
+            _ => {}
+        }
+
+        match proxy_attempt(&mut client, &req, &b.addr, reason, prefix_hash, priority, connect_timeout, read_timeout) {
+            Ok(_) => {
+                router.mark_success(idx);
+                return;
+            }
+            Err(e) => {
+                router.mark_failure(idx);
+                last_err = format!("{} ({})", b.addr, e);
+            }
+        }
+    }
+
+    let err_body = format!(
+        "{{\"error\":{{\"message\":\"all backends failed: {}\",\"type\":\"service_unavailable\"}}}}",
+        json_escape(&last_err)
+    );
+    write_simple_resp(&mut client, "503 Service Unavailable", "application/json", &err_body);
+}
+
+pub fn spawn_router_ephemeral(cfg: RouterConfig) -> Result<(SocketAddr, Arc<SmartRouter>), String> {
+    let listener = TcpListener::bind(&cfg.bind).map_err(|e| format!("bind {} failed: {}", cfg.bind, e))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let router = SmartRouter::new(cfg);
+    let r_accept = Arc::clone(&router);
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            if r_accept.shutdown.load(Ordering::Relaxed) { break; }
+            if let Ok(stream) = conn {
+                let r_conn = Arc::clone(&r_accept);
+                thread::spawn(move || handle_client(r_conn, stream));
+            }
+        }
+    });
+    Ok((addr, router))
+}
+
+pub fn run_smart_router(cfg: RouterConfig) -> Result<(), String> {
+    let listener = TcpListener::bind(&cfg.bind).map_err(|e| format!("bind {} failed: {}", cfg.bind, e))?;
+    let router = SmartRouter::new(cfg);
+    router.probe_all_health();
+
+    eprintln!("[SMART-ROUTER] listening on {} with {} backends", router.cfg.bind, router.backends.len());
+    for b in &router.backends {
+        eprintln!("  - model={} addr={} healthy={}", b.model, b.addr, b.healthy.load(Ordering::Relaxed));
+    }
+
+    let r_health = Arc::clone(&router);
+    thread::spawn(move || {
+        let interval = Duration::from_millis(r_health.cfg.health_interval_ms.max(500));
+        while !r_health.shutdown.load(Ordering::Relaxed) {
+            thread::sleep(interval);
+            r_health.probe_all_health();
+        }
+    });
+
+    for conn in listener.incoming() {
+        match conn {
+            Ok(stream) => {
+                let r_conn = Arc::clone(&router);
+                thread::spawn(move || handle_client(r_conn, stream));
+            }
+            Err(e) => eprintln!("[SMART-ROUTER] accept err: {}", e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_hash_stable_across_multiturn_and_session() {
+        let turn1 = br#"{"model":"m","messages":[{"role":"system","content":"You are Lucy."},{"role":"user","content":"Explain KV cache"}]}"#;
+        let turn2 = br#"{"model":"m","messages":[{"role":"system","content":"You are Lucy."},{"role":"user","content":"Explain KV cache"},{"role":"assistant","content":"Sure..."},{"role":"user","content":"Follow up"}]}"#;
+        let other = br#"{"model":"m","messages":[{"role":"system","content":"You are Lucy."},{"role":"user","content":"Write rust code"}]}"#;
+        let j1 = JsonParser { s: turn1, i: 0 }.parse_val().unwrap();
+        let j2 = JsonParser { s: turn2, i: 0 }.parse_val().unwrap();
+        let j3 = JsonParser { s: other, i: 0 }.parse_val().unwrap();
+
+        let h1 = extract_prefix_hash(None, Some(&j1)).unwrap();
+        let h2 = extract_prefix_hash(None, Some(&j2)).unwrap();
+        let h3 = extract_prefix_hash(None, Some(&j3)).unwrap();
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+
+        let hs1 = extract_prefix_hash(Some("sess-A"), Some(&j1)).unwrap();
+        let hs2 = extract_prefix_hash(Some("sess-A"), Some(&j3)).unwrap();
+        assert_eq!(hs1, hs2);
+    }
+
+    #[test]
+    fn hrw_affinity_and_overload_spillover() {
+        let cfg = RouterConfig {
+            bind: "127.0.0.1:0".into(),
+            backends: vec![
+                BackendSpec { model: "m35".into(), addr: "127.0.0.1:18090".into() },
+                BackendSpec { model: "m35".into(), addr: "127.0.0.1:18091".into() },
+            ],
+            aliases: vec![("fast".into(), "m35".into())],
+            default_model: Some("m35".into()),
+            health_interval_ms: 3000,
+            connect_timeout_ms: 500,
+            read_timeout_secs: 30,
+            fail_threshold: 2,
+            overload_diff: 3,
+        };
+        let router = SmartRouter::new(cfg);
+        let ph = Some(fnv1a64(b"conv-42"));
+        let p1 = router.plan_candidates(Some("fast"), ph, false);
+        let p2 = router.plan_candidates(Some("m35"), ph, false);
+        assert_eq!(p1[0].0, p2[0].0);
+        assert_eq!(p1[0].1, RouteReason::Affinity);
+
+        let primary = p1[0].0;
+        router.backends[primary].inflight.store(5, Ordering::Relaxed);
+        let p3 = router.plan_candidates(Some("m35"), ph, false);
+        assert_ne!(p3[0].0, primary);
+        assert_eq!(p3[0].1, RouteReason::Spillover);
+    }
+
+    fn spawn_mock_backend(tag: &'static str, sse_mode: bool) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let mut s = conn;
+                if let Ok(req) = read_http_request(&mut s) {
+                    if req.path == "/health" {
+                        write_simple_resp(&mut s, "200 OK", "application/json", "{\"status\":\"ok\"}");
+                    } else if sse_mode {
+                        let prio = req.header("x-lucy-priority").unwrap_or("none");
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(format!("data: {{\"backend\":\"{}\",\"prio\":\"{}\"}}\n\n", tag, prio).as_bytes());
+                        let _ = s.flush();
+                        let _ = s.write_all(b"data: [DONE]\n\n");
+                        let _ = s.flush();
+                    } else {
+                        let prio = req.header("x-lucy-priority").unwrap_or("none");
+                        let body = format!("{{\"backend\":\"{}\",\"prio\":\"{}\"}}", tag, prio);
+                        write_simple_resp(&mut s, "200 OK", "application/json", &body);
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    fn http_call(addr: SocketAddr, raw: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn e2e_affinity_priority_failover_and_sse() {
+        let b1 = spawn_mock_backend("b1", false);
+        let b2 = spawn_mock_backend("b2", false);
+        let sse_b = spawn_mock_backend("sse1", true);
+        let dead_addr = { TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap() };
+
+        let cfg = RouterConfig {
+            bind: "127.0.0.1:0".into(),
+            backends: vec![
+                BackendSpec { model: "m35".into(), addr: b1.to_string() },
+                BackendSpec { model: "m35".into(), addr: b2.to_string() },
+                BackendSpec { model: "mfail".into(), addr: dead_addr.to_string() },
+                BackendSpec { model: "mfail".into(), addr: b1.to_string() },
+                BackendSpec { model: "msse".into(), addr: sse_b.to_string() },
+            ],
+            aliases: vec![("fast".into(), "m35".into())],
+            default_model: Some("m35".into()),
+            health_interval_ms: 3000,
+            connect_timeout_ms: 400,
+            read_timeout_secs: 10,
+            fail_threshold: 1,
+            overload_diff: 4,
+        };
+        let (raddr, router) = spawn_router_ephemeral(cfg).unwrap();
+
+        let h = http_call(raddr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(h.contains("200 OK") && h.contains("lucy-smart-router"));
+        let m = http_call(raddr, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(m.contains("m35") && m.contains("fast"));
+
+        let body = r#"{"model":"fast","priority":25,"messages":[{"role":"user","content":"same prefix hello"}]}"#;
+        let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+        let r1 = http_call(raddr, &req);
+        let r2 = http_call(raddr, &req);
+        assert!(r1.contains("200 OK") && r1.contains("X-Lucy-Route-Reason: affinity"));
+        assert!(r1.contains("\"prio\":\"25\""));
+        let routed1 = r1.lines().find(|l| l.starts_with("X-Lucy-Routed-Backend:")).unwrap();
+        let routed2 = r2.lines().find(|l| l.starts_with("X-Lucy-Routed-Backend:")).unwrap();
+        assert_eq!(routed1, routed2);
+
+        let fbody = r#"{"model":"mfail","messages":[{"role":"user","content":"failover test"}]}"#;
+        let freq = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Lucy-Priority: 77\r\nContent-Length: {}\r\n\r\n{}", fbody.len(), fbody);
+        let fr = http_call(raddr, &freq);
+        assert!(fr.contains("200 OK") && fr.contains("\"backend\":\"b1\"") && fr.contains("\"prio\":\"77\""));
+
+        let sbody = r#"{"model":"msse","stream":true,"messages":[{"role":"user","content":"stream me"}]}"#;
+        let sreq = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}", sbody.len(), sbody);
+        let sr = http_call(raddr, &sreq);
+        assert!(sr.contains("text/event-stream") && sr.contains("data: [DONE]") && sr.contains("sse1"));
+
+        router.shutdown.store(true, Ordering::Relaxed);
+    }
+}

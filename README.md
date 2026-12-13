@@ -113,6 +113,18 @@ LUCY_KV_POOL_GB=5 LUCY_SERVE_MTP_K=4 LUCY_SUFFIX_DRAFT=1 \
   ./rust/target/release/lucy-engine --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18090 32 32768 lucy-qwen4-35b-a3b-tp2
 ```
 
+**Single OpenAI Smart Router (`--serve-router`)** — Prefix-affinity (HRW) routing across multiple backends, health-checked failover, priority forwarding, and zero-buffering SSE streaming:
+```bash
+./rust/target/release/lucy-engine --serve-router 0.0.0.0:18088 \
+  --backend lucy-qwen4-flash-next=127.0.0.1:18089 \
+  --backend lucy-qwen4-35b-a3b-tp2=127.0.0.1:18090 \
+  --backend lucy-qwen4-35b-a3b-tp2=127.0.0.1:18091 \
+  --alias auto=lucy-qwen4-35b-a3b-tp2 --alias fast=lucy-qwen4-35b-a3b-tp2 --alias smart=lucy-qwen4-flash-next \
+  --default-model lucy-qwen4-35b-a3b-tp2
+```
+
+**Answer-Scoped `max_tokens` for Thinking Models**: By default (`LUCY_THINK_EXCLUDED_FROM_MAX_TOKENS=1`), `<think>...</think>` reasoning tokens do not consume the caller's `max_tokens` budget (bounded by `LUCY_MAX_THINK_SAFETY=16384`), preventing empty or truncated answers when callers pass small `max_tokens`. Default `max_tokens` when omitted is `4096` (`LUCY_DEFAULT_MAX_TOKENS`).
+
 **125B CLI Generation (`--gen-fn-mtp`) — Dual CUDA-Graph Hybrid** (`135.5 tok/s` Python code, `115.4 tok/s` Korean JSON, `83.6 tok/s` Korean prose on 4× V100-32GB):
 ```bash
 LUCY_FITQ_GGUF_DIR=./models/fn-fitq-5.1bpw \

@@ -20,6 +20,8 @@ fn main() {
         println!("      Qwen4-35B-A3B (TP4, 4 GPUs)");
         println!("  --serve-q35-tp2 <model_dir> <g0,g1> <bind> <max_slots> <max_seq> <model_name>");
         println!("      Qwen4-35B-A3B (TP2, 2 GPUs — V100 PCIe/SXM2 or P100, run multiple instances for TP2x2 / TP2x4)");
+        println!("  --serve-router <bind> --backend <model>=<host:port> [--alias <from>=<to>] [--default-model <model>]");
+        println!("      Single OpenAI smart router (prefix-affinity, health failover, priority forwarding, SSE)");
         println!();
         println!("CLI Generation:");
         println!("  --gen-fn-mtp <model_dir> [mtp_k=3] [max_tokens=64]");
@@ -33,6 +35,14 @@ fn main() {
         println!("  CUDA_MODULE_LOADING=EAGER      Recommended for TP2 / multi-island startup");
         return;
     }
+    if let Some(pos) = cli_args.iter().position(|a| a == "--serve-router") {
+        let cfg = match lucy_engine::smart_router::RouterConfig::from_cli_args(&cli_args[pos + 1..]) {
+            Ok(c) => c,
+            Err(e) => { eprintln!("ERR: {}", e); std::process::exit(1); }
+        };
+        if let Err(e) = lucy_engine::smart_router::run_smart_router(cfg) { eprintln!("ERR: {}", e); std::process::exit(1); }
+        return;
+    }
     if let Some(pos) = cli_args.iter().position(|a| a == "--serve-q35-tp2") {
         let dir = cli_args.get(pos + 1).map(|s| s.as_str()).unwrap_or("./models/qwen4-35b-a3b-awq");
         let devs_s = cli_args.get(pos + 2).map(|s| s.as_str()).unwrap_or("0,1");
@@ -42,6 +52,7 @@ fn main() {
         let max_slots: usize = cli_args.get(pos + 4).and_then(|s| s.parse().ok()).unwrap_or(32);
         let max_seq: usize = cli_args.get(pos + 5).and_then(|s| s.parse().ok()).unwrap_or(131072);
         let model_name = cli_args.get(pos + 6).map(|s| s.as_str()).unwrap_or("lucy-qwen4-35b-a3b");
+        #[cfg(feature = "cuda")]
         if let Err(e) = lucy_engine::qwen4_35b_tp2::run_q35_tp2_serve(dir, devs, bind, model_name, max_slots, max_seq) { eprintln!("ERR: {}", e); std::process::exit(1); }
         return;
     }
@@ -49,6 +60,7 @@ fn main() {
         let dir = cli_args.get(pos + 1).map(|s| s.as_str()).unwrap_or("./models/qwen4-35b-a3b-awq");
         let kd: usize = cli_args.get(pos + 2).and_then(|s| s.parse().ok()).unwrap_or(3);
         let nt: usize = cli_args.get(pos + 3).and_then(|s| s.parse().ok()).unwrap_or(128);
+        #[cfg(feature = "cuda")]
         if let Err(e) = lucy_engine::qwen4_35b_tp2::run_q35_tp2_mtp_generate(dir, kd, nt) { eprintln!("ERR: {}", e); std::process::exit(1); }
         return;
     }
