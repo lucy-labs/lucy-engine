@@ -334,6 +334,13 @@ mod cuda_impl {
             ple_prev2: [i64; 2],
             suf_drafts: Option<Vec<i64>>,
         },
+        DecodeMtpBatch {
+            slots: Vec<i32>,
+            pos: Vec<i32>,
+            cur_toks: Vec<i64>,
+            ple_prev2s: Vec<[i64; 2]>,
+            bmtp_k: usize,
+        },
     }
 
     extern "C" {
@@ -413,6 +420,7 @@ mod cuda_impl {
         fn v100_sm70_f32_to_f16(src: *const f32, dst: *mut c_void, n: i32, st: *mut c_void) -> i32;
         fn v100_sm70_gdn_conv1d_silu_prefill_2d_f16(qi: *const c_void, cs: *mut c_void, cw: *const c_void, qo: *mut c_void, s: i32, c: i32, st: *mut c_void) -> i32;
         fn v100_sm70_q4_graph_destroy(exec: *mut c_void) -> i32;
+        fn v100_sm70_mem_free_mb() -> i32;
         fn v100_sm70_swiglu_f16(g: *const c_void, u: *const c_void, o: *mut c_void, n: i32, st: *mut c_void) -> i32;
         fn v100_sm70_qwen4_hc_mix_vec_f16(hn: *const c_void, ml: *const c_void, mo: *mut c_void, m: i32, dim: i32, st: *mut c_void) -> i32;
         fn v100_sm70_qwen4_moe_ep4_decode_f16(x: *const c_void, gqw: *const u32, gqz: *const u32, gsc: *const c_void, uqw: *const u32, uqz: *const u32, usc: *const c_void, dqw: *const u32, dqz: *const u32, dsc: *const c_void, ids: *const i32, ws: *const f32, mid: *mut c_void, y: *mut c_void, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, st: *mut c_void) -> i32;
@@ -427,6 +435,17 @@ mod cuda_impl {
         fn v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(qp: *const c_void, kp: *const c_void, vp: *const c_void, qn: *const c_void, kn: *const c_void, qo: *mut c_void, go: *mut c_void, kc: *mut c_void, vc: *mut c_void, ks: *mut c_void, vs: *mut c_void, pt: *const i32, slots: *const i32, pos: *const i32, b: i32, max_pages_per_slot: i32, nqh: i32, nkvh: i32, hd: i32, rdim: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
         fn v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8(q: *const c_void, g: *const c_void, kc: *const c_void, vc: *const c_void, ks: *const c_void, vs: *const c_void, pt: *const i32, slots: *const i32, pos: *const i32, out: *mut c_void, b: i32, max_pages_per_slot: i32, nqh: i32, nkvh: i32, hd: i32, scale: f32, st: *mut c_void) -> i32;
         fn v100_sm70_p2p128_hc_inject_2048_smallm_graph(hyper_io: *mut c_void, inject_raw: *const c_void, ps0: *const *mut c_void, ps1: *const *mut c_void, lf: *mut u32, pf: *const *mut u32, pdf: *const *mut u32, d_ar_seq: *mut u32, m: i32, bank: i32, rank: i32, ws: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_bmtp_gather_rows_f16(src: *const c_void, row_ids: *const i32, dst: *mut c_void, b: i32, dim: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_bmtp_scatter_accept_hyper_f16(verify_hyper: *const c_void, slot_ids_c: *const i32, keep_k: *const i32, dst_last_hyper_slots: *mut c_void, c: i32, vm: i32, dim: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen35_gqa_prep_kv_slots_f16(qp: *const c_void, kp: *const c_void, vp: *const c_void, qn: *const c_void, kn: *const c_void, qo: *mut c_void, go: *mut c_void, kc: *mut c_void, vc: *mut c_void, slot_ids: *const i32, pos_arr: *const i32, b: i32, max_seq: i32, nqh: i32, nkvh: i32, hd: i32, rdim: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen35_gqa_decode_gated_slots_f16(q: *const c_void, g: *const c_void, kc: *const c_void, vc: *const c_void, out: *mut c_void, slot_ids: *const i32, pos_arr: *const i32, b: i32, max_seq: i32, nqh: i32, nkvh: i32, hd: i32, scale: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen35_gqa_prep_kv_only_slots_f16(kp: *const c_void, vp: *const c_void, kn: *const c_void, kc: *mut c_void, vc: *mut c_void, slot_ids: *const i32, pos_arr: *const i32, b: i32, max_seq: i32, nkvh: i32, hd: i32, rdim: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_ple_dilated_conv_verify_batch_f16(gv: *const c_void, gn: *const c_void, cs: *const c_void, cw: *const c_void, hio: *mut c_void, slot_ids_c: *const i32, b_slots: i32, vm: i32, c: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_ple_conv_commit_batch_f16(gn: *const c_void, cs: *mut c_void, slot_ids_c: *const i32, keep_k: *const i32, b_slots: i32, vm: i32, c: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_conv1d_silu_verify_batch_f16(qi: *const c_void, cs: *const c_void, cw: *const c_void, qo: *mut c_void, slot_ids_c: *const i32, b_slots: i32, vm: i32, c: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_conv_commit_all30_f16(saved_qkv_in_ptrs: *const *const c_void, conv_state_ptrs: *const *mut c_void, slot_ids_c: *const i32, keep_k: *const i32, b_slots: i32, vm: i32, c: i32, num_layers: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(qo: *const c_void, zb: *const c_void, dec: *const f32, beta: *const f32, nw: *const c_void, sf: *const f32, out: *mut c_void, slot_ids_c: *const i32, b_slots: i32, vm: i32, nkh: i32, nvh: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_rec_commit_all30_f16(saved_qkv_out_ptrs: *const *const c_void, saved_dec_ptrs: *const *const f32, saved_beta_ptrs: *const *const f32, state_f32_ptrs: *const *mut f32, slot_ids_c: *const i32, keep_k: *const i32, b_slots: i32, vm: i32, nkh: i32, nvh: i32, num_layers: i32, st: *mut c_void) -> i32;
     }
 
     fn dev_alloc(bytes: usize) -> Result<*mut c_void, String> {
@@ -1333,7 +1352,7 @@ mod cuda_impl {
         let ring = P2pRing { s0, s1, flags: fl, done_flags: df };
         let bar = Arc::new(Barrier::new(2));
         let argmax_slots: Arc<Vec<[AtomicU64; 2]>> = Arc::new(
-            (0..max_slots).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect()
+            (0..max_slots.max(64)).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect()
         );
         let topk_slots: Arc<Vec<[[AtomicU64; 16]; 2]>> = Arc::new(
             (0..max_slots).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)))).collect()
@@ -1390,6 +1409,7 @@ mod cuda_impl {
         let use_dflash2 = dflash2_dir.is_some();
         let df_map: Option<Arc<HashMap<String, TensorLoc>>> = if let Some(ref dd) = dflash2_dir { Some(Arc::new(index_model_dir(std::path::Path::new(dd))?)) } else { None };
         let df_drafts_shared: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let graph_cap_flags: Arc<[std::sync::atomic::AtomicU32; 2]> = Arc::new([std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]);
         for r in 0..2 {
             let map = Arc::clone(&map);
             let tok = Arc::clone(&tok);
@@ -1410,6 +1430,7 @@ mod cuda_impl {
             let dflash2_dir = dflash2_dir.clone();
             let df_map = df_map.as_ref().map(Arc::clone);
             let df_drafts_shared = Arc::clone(&df_drafts_shared);
+            let graph_cap_flags = Arc::clone(&graph_cap_flags);
             let bind_s = bind_owned.clone();
             let model_s = model_owned.clone();
             let dev = devs[r];
@@ -1936,13 +1957,102 @@ mod cuda_impl {
                 let d_y_f32 = dev_alloc(chunk_cap * H * 4)? as *mut f32;
                 let d_gath_idx = dev_alloc(chunk_cap * TOP_K * 4)? as *mut i32;
                 let d_gath_w = dev_alloc(chunk_cap * TOP_K * 4)? as *mut f32;
-                let d_logits = dev_alloc(max_slots * vocab_rank * 2)?;
-                let d_arg_id = dev_alloc(max_slots * 4)? as *mut i32;
-                let d_arg_val = dev_alloc(max_slots * 4)? as *mut f32;
+                const BMTP_MAX_KV: usize = 512;
+                const BMTP_MAX_M: usize = 64;
+                let use_batch_mtp: bool = std::env::var("LUCY_BATCH_MTP").map(|v| v != "0").unwrap_or(true);
+                let bmtp_k_override: Option<usize> = std::env::var("LUCY_BATCH_MTP_K").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v >= 1 && v <= 7);
+                let logit_cap = if use_batch_mtp && srv_mtp.is_some() && max_slots > 1 { max_slots.max(BMTP_MAX_M) } else { max_slots };
+                let d_logits = dev_alloc(logit_cap * vocab_rank * 2)?;
+                let d_arg_id = dev_alloc(logit_cap * 4)? as *mut i32;
+                let d_arg_val = dev_alloc(logit_cap * 4)? as *mut f32;
                 let d_topk_id = dev_alloc(max_slots * 16 * 4)? as *mut i32;
                 let d_topk_val = dev_alloc(max_slots * 16 * 4)? as *mut f32;
+                struct BmtpState {
+                    k_cache: *mut c_void,
+                    v_cache: *mut c_void,
+                    d_verify_hyper: *mut c_void,
+                    d_in_h: *mut c_void,
+                    d_e: *mut c_void,
+                    d_en: *mut c_void,
+                    d_ef: *mut c_void,
+                    d_hn: *mut c_void,
+                    d_hf: *mut c_void,
+                    d_slot_c: *mut i32,
+                    d_pos_c: *mut i32,
+                    d_keep_k: *mut i32,
+                    d_ref_idx: *mut i32,
+                    d_ref_slot: *mut i32,
+                    d_ref_pos: *mut i32,
+                    saved_qkv_in: Vec<*mut c_void>,
+                    saved_qkv_out: Vec<*mut c_void>,
+                    saved_dec: Vec<*mut f32>,
+                    saved_beta: Vec<*mut f32>,
+                    d_saved_qkv_in_ptrs: *mut *const c_void,
+                    d_saved_qkv_out_ptrs: *mut *const c_void,
+                    d_saved_dec_ptrs: *mut *const f32,
+                    d_saved_beta_ptrs: *mut *const f32,
+                }
+                let bmtp_state: Option<BmtpState> = if use_batch_mtp && srv_mtp.is_some() && max_slots > 1 {
+                    let bmtp_kv_bytes = max_slots * BMTP_MAX_KV * GQA_NKVH_RANK * GQA_HD * 2;
+                    let k_cache = dev_alloc(bmtp_kv_bytes)?;
+                    let v_cache = dev_alloc(bmtp_kv_bytes)?;
+                    unsafe {
+                        v100_sm70_memset_zero(k_cache, bmtp_kv_bytes, st);
+                        v100_sm70_memset_zero(v_cache, bmtp_kv_bytes, st);
+                    }
+                    let mut saved_qkv_in = Vec::with_capacity(30);
+                    let mut saved_qkv_out = Vec::with_capacity(30);
+                    let mut saved_dec = Vec::with_capacity(30);
+                    let mut saved_beta = Vec::with_capacity(30);
+                    for _ in 0..30 {
+                        saved_qkv_in.push(dev_alloc(BMTP_MAX_M * GDN_CONV_CH_RANK * 2)?);
+                        saved_qkv_out.push(dev_alloc(BMTP_MAX_M * GDN_CONV_CH_RANK * 2)?);
+                        saved_dec.push(dev_alloc(BMTP_MAX_M * GDN_NVH_RANK * 4)? as *mut f32);
+                        saved_beta.push(dev_alloc(BMTP_MAX_M * GDN_NVH_RANK * 4)? as *mut f32);
+                    }
+                    let d_saved_qkv_in_ptrs = dev_alloc(30 * 8)? as *mut *const c_void;
+                    let d_saved_qkv_out_ptrs = dev_alloc(30 * 8)? as *mut *const c_void;
+                    let d_saved_dec_ptrs = dev_alloc(30 * 8)? as *mut *const f32;
+                    let d_saved_beta_ptrs = dev_alloc(30 * 8)? as *mut *const f32;
+                    let h_qin: Vec<*const c_void> = saved_qkv_in.iter().map(|&p| p as *const c_void).collect();
+                    let h_qout: Vec<*const c_void> = saved_qkv_out.iter().map(|&p| p as *const c_void).collect();
+                    let h_dec: Vec<*const f32> = saved_dec.iter().map(|&p| p as *const f32).collect();
+                    let h_beta: Vec<*const f32> = saved_beta.iter().map(|&p| p as *const f32).collect();
+                    unsafe {
+                        v100_sm70_memcpy_h2d(d_saved_qkv_in_ptrs as *mut c_void, h_qin.as_ptr() as *const c_void, 30 * 8, st);
+                        v100_sm70_memcpy_h2d(d_saved_qkv_out_ptrs as *mut c_void, h_qout.as_ptr() as *const c_void, 30 * 8, st);
+                        v100_sm70_memcpy_h2d(d_saved_dec_ptrs as *mut c_void, h_dec.as_ptr() as *const c_void, 30 * 8, st);
+                        v100_sm70_memcpy_h2d(d_saved_beta_ptrs as *mut c_void, h_beta.as_ptr() as *const c_void, 30 * 8, st);
+                    }
+                    Some(BmtpState {
+                        k_cache, v_cache,
+                        d_verify_hyper: dev_alloc(BMTP_MAX_M * HC_H * 2)?,
+                        d_in_h: dev_alloc(BMTP_MAX_M * HC_H * 2)?,
+                        d_e: dev_alloc(BMTP_MAX_M * H * 2)?,
+                        d_en: dev_alloc(BMTP_MAX_M * H * 2)?,
+                        d_ef: dev_alloc(BMTP_MAX_M * H * 2)?,
+                        d_hn: dev_alloc(BMTP_MAX_M * HC_H * 2)?,
+                        d_hf: dev_alloc(BMTP_MAX_M * HC_H * 2)?,
+                        d_slot_c: dev_alloc(logit_cap * 4)? as *mut i32,
+                        d_pos_c: dev_alloc(logit_cap * 4)? as *mut i32,
+                        d_keep_k: dev_alloc(logit_cap * 4)? as *mut i32,
+                        d_ref_idx: dev_alloc(BMTP_MAX_M * 4)? as *mut i32,
+                        d_ref_slot: dev_alloc(BMTP_MAX_M * 4)? as *mut i32,
+                        d_ref_pos: dev_alloc(BMTP_MAX_M * 4)? as *mut i32,
+                        saved_qkv_in, saved_qkv_out, saved_dec, saved_beta,
+                        d_saved_qkv_in_ptrs, d_saved_qkv_out_ptrs, d_saved_dec_ptrs, d_saved_beta_ptrs,
+                    })
+                } else {
+                    None
+                };
+                let mut bmtp_kv_pos: Vec<usize> = vec![0; max_slots];
+                let mut bmtp_kv_last_pos: Vec<usize> = vec![usize::MAX; max_slots];
+                let mut bmtp_draft_graphs: HashMap<(usize, i32), Option<*mut c_void>> = HashMap::new();
+                let mut bmtp_draft_warmed: HashMap<(usize, i32), usize> = HashMap::new();
+                let mut bmtp_verify_graphs: HashMap<(usize, usize, i32), Option<*mut c_void>> = HashMap::new();
+                let mut bmtp_verify_warmed: HashMap<(usize, usize, i32), usize> = HashMap::new();
                 let d_ar_seq = dev_alloc(4)? as *mut u32;
-                const GQA_SPLITK_MAX_M: usize = 16;
+                const GQA_SPLITK_MAX_M: usize = 64;
                 const GQA_SPLITK_SPLITS: usize = 8;
                 let d_gqa_part_o = dev_alloc(GQA_SPLITK_MAX_M * GQA_NQH_RANK * GQA_SPLITK_SPLITS * GQA_HD * 4)?;
                 let d_gqa_part_m = dev_alloc(GQA_SPLITK_MAX_M * GQA_NQH_RANK * GQA_SPLITK_SPLITS * 4)?;
@@ -1968,10 +2078,17 @@ mod cuda_impl {
                 let use_adaptive_k: bool = std::env::var("LUCY_SERVE_ADAPTIVE_K").map(|v| v != "0").unwrap_or(true);
                 let mut adaptive_k = crate::speculative::AdaptiveSpecController::new(2, mtp_k_max.max(2), mtp_k_max.max(2));
                 let mtp_vm: usize = 1 + mtp_k;
-                let mut decode_graph_warmed: std::collections::HashSet<(usize, i32, bool)> = std::collections::HashSet::new();
+                let mut decode_graph_warmed: HashMap<(usize, i32, bool), usize> = HashMap::new();
+                let sync_both_ok = |ok: bool| -> bool {
+                    graph_cap_flags[r].store(if ok { 1 } else { 0 }, Ordering::Release);
+                    bar.wait();
+                    let both = graph_cap_flags[0].load(Ordering::Acquire) != 0 && graph_cap_flags[1].load(Ordering::Acquire) != 0;
+                    bar.wait();
+                    both
+                };
                 let mut decode_graphs: HashMap<(usize, i32, bool), Option<*mut c_void>> = HashMap::new();
-                let d_slot_ids = dev_alloc(max_slots * 4)? as *mut i32;
-                let d_pos_arr = dev_alloc(max_slots * 4)? as *mut i32;
+                let d_slot_ids = dev_alloc(logit_cap * 4)? as *mut i32;
+                let d_pos_arr = dev_alloc(logit_cap * 4)? as *mut i32;
 
                 let mut gdn_conv_st = Vec::with_capacity(30);
                 let mut gdn_rec_st = Vec::with_capacity(30);
@@ -2072,7 +2189,7 @@ mod cuda_impl {
                     v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, hc.hc_norm, d_hnorm, m, HC as i32, H as i32, RMS_EPS, st);
                     let (ii, isc) = if need_inj { if let Some(inj) = hc.inject { (inj.i8p as *const c_void, inj.sc as *const c_void) } else { (std::ptr::null(), std::ptr::null()) } } else { (std::ptr::null(), std::ptr::null()) };
                     v100_sm70_w8a16_hc_down_silu_inj_f16(d_hnorm, hc.down.i8p, hc.down.sc, d_hc_lr, ii, isc, d_hc_inj, m, HC_LR as i32, HC as i32, HC_H as i32, st);
-                    if m <= 8 {
+                    if m <= 64 {
                         v100_sm70_w8a16_hc_up_mix_2048_multim_f16(d_hnorm, d_hc_lr, hc.up.i8p, hc.up.sc, d_mixed, m, st);
                     } else {
                         v100_sm70_w8a16_linear_f16(d_hc_lr, hc.up.i8p, hc.up.sc, d_hc_ml, m, HC_H as i32, HC_LR as i32, st);
@@ -2090,7 +2207,7 @@ mod cuda_impl {
                     if moe.lvq_profile > 0 {
                         let mut off = 0usize;
                         while off < m {
-                            let sub = (m - off).min(512);
+                            let sub = (m - off).min(2048);
                             v100_sm70_lucy_vq_moe_ep4_f16(
                                 (d_mixed as *const u8).add(off * H * 2) as *const c_void,
                                 moe.gate_qw as *const u8, moe.up_qw as *const u8, moe.down_qw as *const u8,
@@ -2104,7 +2221,7 @@ mod cuda_impl {
                     } else if moe.gate_sc.is_null() {
                         let mut off = 0usize;
                         while off < m {
-                            let sub = (m - off).min(512);
+                            let sub = (m - off).min(2048);
                             v100_sm70_fitq_t5_moe_ep4_f16(
                                 (d_mixed as *const u8).add(off * H * 2) as *const c_void,
                                 moe.gate_qw as *const u8, moe.up_qw as *const u8, moe.down_qw as *const u8,
@@ -2310,6 +2427,8 @@ mod cuda_impl {
                     rng_state: u64,
                     has_last_hyper: bool,
                     suffix_hist: Vec<i64>,
+                    bmtp_acc_num: f32,
+                    bmtp_acc_den: f32,
                 }
                 let init_rng_state = |seed: u64, salt: u64| -> u64 {
                     let x = if seed != 0 { seed } else { 0x9E37_79B9_7F4A_7C15u64 ^ salt.wrapping_mul(0xBF58_476D_1CE4_E5B9) };
@@ -2615,7 +2734,7 @@ mod cuda_impl {
                             let mut slots = Vec::new();
                             let mut pos = Vec::new();
                             let mut tokens = Vec::new();
-                            let mut ple_flat = Vec::new();
+                            let mut ple_prev2_before: Vec<[i64; 2]> = Vec::new();
                             let mut pt_changed = false;
                             let mut oom_slots: Vec<usize> = Vec::new();
                             {
@@ -2628,8 +2747,7 @@ mod cuda_impl {
                                                 slots.push(si as i32);
                                                 pos.push(st_s.pos as i32);
                                                 tokens.push(st_s.cur_tok);
-                                                let one_ple = ple_host.lookup_sequence(&mut st_s.ple_prev2, &[st_s.cur_tok]).unwrap_or_else(|_| vec![0u16; H]);
-                                                ple_flat.extend_from_slice(&one_ple);
+                                                ple_prev2_before.push(st_s.ple_prev2);
                                             }
                                             Err(()) => {
                                                 let _ = st_s.tx.send(TokEvent::Done {
@@ -2695,18 +2813,81 @@ mod cuda_impl {
                                                     kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
                                                     mark_pt_dirty();
                                                 }
-                                                let p2_before = if st_s.generated.len() >= 3 {
-                                                    [st_s.generated[st_s.generated.len() - 3] as i64, st_s.generated[st_s.generated.len() - 2] as i64]
-                                                } else {
-                                                    st_s.ple_prev2
+                                                cmd = StepCmd::DecodeMtp { slot: si, pos: st_s.pos, cur_tok: st_s.cur_tok, ple_prev2: ple_prev2_before[0], suf_drafts };
+                                                dispatched_mtp = true;
+                                            }
+                                        }
+                                    }
+                                } else if bmtp_state.is_some() && mtp_k > 0 && slots.len() >= 2 && slots.len() <= 16 {
+                                    let c_now = slots.len();
+                                    let max_k_by_m = (BMTP_MAX_M / c_now).saturating_sub(1).min(mtp_k_max);
+                                    let auto_k = {
+                                        let (mut sn, mut sd) = (0.0f32, 0.0f32);
+                                        for &si_i in &slots {
+                                            if let Some(st_s) = active_slots[si_i as usize].as_ref() {
+                                                sn += st_s.bmtp_acc_num; sd += st_s.bmtp_acc_den;
+                                            }
+                                        }
+                                        let p_hat = if sd > 0.0 { sn / sd } else { 0.80 };
+                                        let hi_th = if c_now <= 8 { 0.62 } else { 0.78 };
+                                        if p_hat >= hi_th { 3 } else if p_hat >= 0.50 { 2 } else if (decode_round & 15) == 0 { 1 } else { 0 }
+                                    };
+                                    let want_k = bmtp_k_override.unwrap_or(auto_k).min(max_k_by_m);
+                                    if want_k >= 1 {
+                                        let mut eff_k = want_k;
+                                        let mut all_ok = true;
+                                        for &si_i in &slots {
+                                            let si = si_i as usize;
+                                            if let Some(st_s) = active_slots[si].as_ref() {
+                                                if !st_s.has_last_hyper || !st_s.sampling.is_greedy() {
+                                                    all_ok = false;
+                                                    break;
+                                                }
+                                                let rb = rem_budget(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new);
+                                                let sr = max_seq.saturating_sub(st_s.pos + 1);
+                                                eff_k = eff_k.min(rb.saturating_sub(1)).min(sr.saturating_sub(1));
+                                                if eff_k == 0 { all_ok = false; break; }
+                                            } else {
+                                                all_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if all_ok && eff_k >= 1 {
+                                            let mut pt = shared_page_table.lock().unwrap();
+                                            let mut pages_ok = true;
+                                            let mut added_any = false;
+                                            for &si_i in &slots {
+                                                let si = si_i as usize;
+                                                let st_pos = active_slots[si].as_ref().unwrap().pos;
+                                                match kv_pool.ensure_pages(si, st_pos + 1 + eff_k, &mut pt) {
+                                                    Ok(added) => { if added { added_any = true; } }
+                                                    Err(()) => { pages_ok = false; break; }
+                                                }
+                                            }
+                                            if added_any {
+                                                kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
+                                                mark_pt_dirty();
+                                            }
+                                            if pages_ok {
+                                                cmd = StepCmd::DecodeMtpBatch {
+                                                    slots: slots.clone(),
+                                                    pos: pos.clone(),
+                                                    cur_toks: tokens.clone(),
+                                                    ple_prev2s: ple_prev2_before.clone(),
+                                                    bmtp_k: eff_k,
                                                 };
-                                                cmd = StepCmd::DecodeMtp { slot: si, pos: st_s.pos, cur_tok: st_s.cur_tok, ple_prev2: p2_before, suf_drafts };
                                                 dispatched_mtp = true;
                                             }
                                         }
                                     }
                                 }
                                 if !dispatched_mtp {
+                                    let mut ple_flat = Vec::with_capacity(slots.len() * H);
+                                    for &si_i in &slots {
+                                        let st_s = active_slots[si_i as usize].as_mut().unwrap();
+                                        let one_ple = ple_host.lookup_sequence(&mut st_s.ple_prev2, &[st_s.cur_tok]).unwrap_or_else(|_| vec![0u16; H]);
+                                        ple_flat.extend_from_slice(&one_ple);
+                                    }
                                     let use_topk = slots.iter().any(|&si| active_slots[si as usize].as_ref().map(|a| !a.sampling.is_greedy()).unwrap_or(false));
                                     cmd = StepCmd::Decode { slots, pos, tokens, ple_flat, use_topk };
                                 }
@@ -2736,6 +2917,8 @@ mod cuda_impl {
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
                         StepCmd::RestoreFull { slot, restore_cache_id } => {
+                            bmtp_kv_pos[slot] = 0;
+                            bmtp_kv_last_pos[slot] = usize::MAX;
                             if !rank_snapshots.contains_key(&restore_cache_id) {
                                 if let Some(ref d) = prefix_disk_dir {
                                     if let Some(snap) = RankSnapshot::load_from_disk(d, restore_cache_id, r) {
@@ -2805,12 +2988,17 @@ mod cuda_impl {
                                         rng_state,
                                         has_last_hyper: false,
                                         suffix_hist: { let mut sh = pf.req.prompt_ids.clone(); sh.push(nt as i64); sh },
+                                            bmtp_acc_num: 2.4, bmtp_acc_den: 3.0,
                                     });
                                     active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
                                 }
                             }
                         }
                         StepCmd::PrefillChunk { slot, start_pos, is_first, is_last, tokens, ple_flat, restore_cache_id, save_cache_id, evict_cache_ids, use_topk } => {
+                            if is_first {
+                                bmtp_kv_pos[slot] = 0;
+                                bmtp_kv_last_pos[slot] = usize::MAX;
+                            }
                             let clen = tokens.len();
                             let ci = clen as i32;
                             let mut h_emb = Vec::with_capacity(clen * H);
@@ -2870,14 +3058,20 @@ mod cuda_impl {
                                 let ar_in = cur_ar_src(ar_step);
                                 match &lg.attn {
                                     SrvW8Attn::Gdn(g) => {
+                                        let cs_slot = unsafe { (gdn_conv_st[gi] as *mut u8).add(slot * 3 * GDN_CONV_CH_RANK * 2) as *mut c_void };
+                                        let rs_slot = unsafe { gdn_rec_st[gi].add(slot * GDN_NVH_RANK * 128 * 128) };
                                         unsafe {
-                                            let cs_slot = (gdn_conv_st[gi] as *mut u8).add(slot * 3 * GDN_CONV_CH_RANK * 2) as *mut c_void;
-                                            let rs_slot = gdn_rec_st[gi].add(slot * GDN_NVH_RANK * 128 * 128);
                                             v100_sm70_w8a16_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, ci, GDN_CONV_CH_RANK as i32, H as i32, st);
                                             v100_sm70_w8a16_linear_f16(d_mixed, g.in_z.i8p, g.in_z.sc, d_z, ci, GDN_Z_RANK as i32, H as i32, st);
+                                        }
+                                        unsafe {
                                             v100_sm70_gdn_conv1d_silu_prefill_2d_f16(d_qkv, cs_slot, g.conv1d, d_qkv_out, ci, GDN_CONV_CH_RANK as i32, st);
                                             v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, ci, GDN_NVH_RANK as i32, H as i32, st);
+                                        }
+                                        unsafe {
                                             v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, rs_slot, d_gdn_out, ci, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                        }
+                                        unsafe {
                                             v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, ci, H as i32, GDN_Z_RANK as i32, st);
                                         }
                                         gi += 1;
@@ -2887,6 +3081,8 @@ mod cuda_impl {
                                             v100_sm70_w8a16_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, ci, (GQA_NQH_RANK * GQA_HD * 2) as i32, H as i32, st);
                                             v100_sm70_w8a16_linear_f16(d_mixed, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, ci, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
                                             v100_sm70_w8a16_linear_f16(d_mixed, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, ci, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
+                                        }
+                                        unsafe {
                                             v100_sm70_qwen35_gqa_prep_kv_prefill_paged_q8(
                                                 d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
                                                 d_gqa_q, d_gqa_gate,
@@ -2895,6 +3091,8 @@ mod cuda_impl {
                                                 ci, start_pos as i32, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
                                                 GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                             );
+                                        }
+                                        unsafe {
                                             v100_sm70_qwen35_gqa_prefill_causal_gated_paged_q8(
                                                 d_gqa_q, d_gqa_gate,
                                                 gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
@@ -2902,18 +3100,18 @@ mod cuda_impl {
                                                 d_gqa_out, ci, start_pos as i32, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
                                                 GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                             );
+                                        }
+                                        unsafe {
                                             v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, ci, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
                                         }
                                         qi += 1;
                                     }
                                 }
-                                do_allreduce(ci, ar_step); ar_step = ar_step.wrapping_add(1);
-                                unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, ci, HC as i32, H as i32, st); }
+                                do_allreduce(ci, ar_step); ar_step = ar_step.wrapping_add(1); unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, ci, HC as i32, H as i32, st); }
                                 run_hc_mix(&lg.mlp_hc, ci, true);
                                 let moe_in = cur_ar_src(ar_step);
                                 run_moe(&lg.moe, clen, moe_in);
-                                do_allreduce(ci, ar_step); ar_step = ar_step.wrapping_add(1);
-                                unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, ci, HC as i32, H as i32, st); }
+                                do_allreduce(ci, ar_step); ar_step = ar_step.wrapping_add(1); unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, ci, HC as i32, H as i32, st); }
                             }
                             if let Some(ref df) = df_state {
                                 if start_pos == 0 {
@@ -3102,6 +3300,7 @@ mod cuda_impl {
                                             rng_state,
                                             has_last_hyper: true,
                                             suffix_hist: { let mut sh = pf.req.prompt_ids.clone(); sh.push(nt as i64); sh },
+                                            bmtp_acc_num: 2.4, bmtp_acc_den: 3.0,
                                         });
                                         active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
                                     }
@@ -3146,12 +3345,15 @@ mod cuda_impl {
                             let bank1 = bank0 ^ 1;
                             let gkey = (m, bank0, use_topk);
                             let mut ran_graph = false;
-                            if use_serve_graph && m <= GQA_SPLITK_MAX_M && decode_graph_warmed.contains(&gkey) {
+                            let dgw_cnt = *decode_graph_warmed.get(&gkey).unwrap_or(&0);
+                            let dgw_ok = (m == 1 && dgw_cnt >= 1) || (m > 1 && dgw_cnt >= 4);
+                            if use_serve_graph && m <= GQA_SPLITK_MAX_M && dgw_ok {
                                 if !decode_graphs.contains_key(&gkey) {
                                     let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
                                     let ar_buf1 = if bank1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                    let can_cap = sync_both_ok((m == 1 || decode_graphs.len() < 8) && unsafe { v100_sm70_mem_free_mb() } >= 128);
                                     let mut exec: *mut c_void = std::ptr::null_mut();
-                                    let cap_ok = unsafe {
+                                    let cap_ok = if can_cap { unsafe {
                                         if v100_sm70_q4_graph_begin_capture(st) == 0 {
                                             v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, mi, HC as i32, H as i32, st);
                                             let mut gi = 0usize; let mut qi = 0usize;
@@ -3231,8 +3433,10 @@ mod cuda_impl {
                                         } else {
                                             false
                                         }
-                                    };
-                                    decode_graphs.insert(gkey, if cap_ok { Some(exec) } else { None });
+                                    } } else { false };
+                                    let both_ok = sync_both_ok(cap_ok);
+                                    if !both_ok && cap_ok && !exec.is_null() { unsafe { v100_sm70_q4_graph_destroy(exec); } }
+                                    decode_graphs.insert(gkey, if both_ok { Some(exec) } else { None });
                                 }
                                 if let Some(Some(exec)) = decode_graphs.get(&gkey).copied() {
                                     unsafe {
@@ -3245,7 +3449,7 @@ mod cuda_impl {
                             }
                             if !ran_graph {
                                 if use_serve_graph && m <= GQA_SPLITK_MAX_M {
-                                    decode_graph_warmed.insert(gkey);
+                                    *decode_graph_warmed.entry(gkey).or_insert(0) += 1;
                                 }
                                 unsafe { v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, mi, HC as i32, H as i32, st); }
                                 let mut gi = 0usize; let mut qi = 0usize;
@@ -3270,7 +3474,11 @@ mod cuda_impl {
                                                 v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mi, H as i32, st);
                                                 v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, mi, GDN_NVH_RANK as i32, H as i32, st);
                                                 v100_sm70_gdn_conv1d_silu_slots_f16(d_qkv, gdn_conv_st[gi], g.conv1d, d_qkv_out, d_slot_ids, mi, GDN_CONV_CH_RANK as i32, st);
+                                            }
+                                            unsafe {
                                                 v100_sm70_gdn_delta_rule_gated_norm_sigmoid_slots_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, gdn_rec_st[gi], d_gdn_out, d_slot_ids, mi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                            }
+                                            unsafe {
                                                 v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, mi, H as i32, GDN_Z_RANK as i32, st);
                                             }
                                             gi += 1;
@@ -3286,6 +3494,8 @@ mod cuda_impl {
                                                     GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
                                                     GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                                 );
+                                            }
+                                            unsafe {
                                                 if use_gqa_splitk && m <= GQA_SPLITK_MAX_M {
                                                     v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8_splitk(
                                                         d_gqa_q, d_gqa_gate,
@@ -3305,22 +3515,24 @@ mod cuda_impl {
                                                         GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                                     );
                                                 }
+                                            }
+                                            unsafe {
                                                 v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, mi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
                                             }
                                             qi += 1;
                                         }
                                     }
-                                    do_allreduce(mi, ar_step); ar_step = ar_step.wrapping_add(1);
-                                    unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
+                                    do_allreduce(mi, ar_step); ar_step = ar_step.wrapping_add(1); unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
                                     run_hc_mix(&lg.mlp_hc, mi, true);
                                     let moe_in = cur_ar_src(ar_step);
                                     run_moe(&lg.moe, m, moe_in);
-                                    do_allreduce(mi, ar_step); ar_step = ar_step.wrapping_add(1);
-                                    unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
+                                    do_allreduce(mi, ar_step); ar_step = ar_step.wrapping_add(1); unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
                                 }
                                 run_hc_mix(&final_hc, mi, false);
                                 unsafe {
                                     v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, mi, vocab_rank as i32, H as i32, st);
+                                }
+                                unsafe {
                                     if use_topk {
                                         v100_sm70_topk16_batch_f16(d_logits, mi, vocab_rank as i32, d_topk_id, d_topk_val, st);
                                     } else {
@@ -4164,6 +4376,576 @@ mod cuda_impl {
                                     active_slots[slot] = None;
                                     let mut pt = shared_page_table.lock().unwrap();
                                     kv_pool.free_slot(slot, &mut pt);
+                                    kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
+                                    mark_pt_dirty();
+                                }
+                                active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
+                            }
+                            bar.wait();
+                        }
+                        StepCmd::DecodeMtpBatch { slots, pos, cur_toks, ple_prev2s, bmtp_k } => {
+                            let mtp = srv_mtp.as_ref().unwrap();
+                            let bmtp = bmtp_state.as_ref().unwrap();
+                            let c = slots.len();
+                            let ci = c as i32;
+                            let vm = 1 + bmtp_k;
+                            let vmi = vm as i32;
+                            let m = c * vm;
+                            let mi = m as i32;
+                            for bi in 0..c {
+                                let s = slots[bi] as usize;
+                                if bmtp_kv_last_pos[s] != pos[bi] as usize || bmtp_kv_pos[s] + vm >= BMTP_MAX_KV {
+                                    bmtp_kv_pos[s] = 0;
+                                }
+                            }
+                            unsafe {
+                                v100_sm70_memcpy_h2d(bmtp.d_slot_c as *mut c_void, slots.as_ptr() as *const c_void, c * 4, st);
+                                v100_sm70_bmtp_gather_rows_f16(d_last_hyper_slots, bmtp.d_slot_c, bmtp.d_in_h, ci, HC_H as i32, st);
+                            }
+                            let mut cur_d = cur_toks.clone();
+                            let mut drafts: Vec<Vec<i64>> = (0..c).map(|_| Vec::with_capacity(bmtp_k)).collect();
+                            let mut h_e_step = vec![0u16; c * H];
+                            let mut pos_step = vec![0i32; c];
+                            for dk in 0..bmtp_k {
+                                for bi in 0..c {
+                                    let idx = (cur_d[bi] as usize).min(VOCAB - 1);
+                                    h_e_step[bi * H..(bi + 1) * H].copy_from_slice(&embed_host[idx * H..(idx + 1) * H]);
+                                    pos_step[bi] = (bmtp_kv_pos[slots[bi] as usize] + dk) as i32;
+                                }
+                                let b0 = (ar_step & 1) as i32;
+                                let b1 = b0 ^ 1;
+                                unsafe {
+                                    v100_sm70_memcpy_h2d(bmtp.d_e, h_e_step.as_ptr() as *const c_void, c * H * 2, st);
+                                    v100_sm70_memcpy_h2d(bmtp.d_pos_c as *mut c_void, pos_step.as_ptr() as *const c_void, c * 4, st);
+                                    if dk > 0 {
+                                        v100_sm70_memcpy_d2d(bmtp.d_in_h, d_hyper, c * HC_H * 2, st);
+                                    }
+                                }
+                                let dg_key = (c, b0);
+                                let mut ran_dg = false;
+                                if use_serve_graph && *bmtp_draft_warmed.get(&dg_key).unwrap_or(&0) >= 4 {
+                                    if !bmtp_draft_graphs.contains_key(&dg_key) {
+                                        let ar_b0 = if b0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                        let ar_b1 = if b1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                        let can_cap = sync_both_ok(bmtp_draft_graphs.len() < 8 && unsafe { v100_sm70_mem_free_mb() } >= 128);
+                                        let mut exec: *mut c_void = std::ptr::null_mut();
+                                        let cap_ok = if can_cap { unsafe {
+                                            if v100_sm70_q4_graph_begin_capture(st) == 0 {
+                                                v100_sm70_qwen4_hc_group_rmsnorm_f16(bmtp.d_e, mtp.norm_emb, bmtp.d_en, ci, 1, H as i32, RMS_EPS, st);
+                                                v100_sm70_w8a16_linear_f16(bmtp.d_en, mtp.fc_emb.i8p, mtp.fc_emb.sc, bmtp.d_ef, ci, H as i32, H as i32, st);
+                                                v100_sm70_qwen4_hc_group_rmsnorm_f16(bmtp.d_in_h, mtp.norm_hid, bmtp.d_hn, ci, HC as i32, H as i32, RMS_EPS, st);
+                                                v100_sm70_w8a16_linear_f16(bmtp.d_hn, mtp.fc_hid.i8p, mtp.fc_hid.sc, bmtp.d_hf, (c * HC) as i32, H as i32, H as i32, st);
+                                                v100_sm70_qwen4_mtp_add_embed_batch_f16(bmtp.d_hf, bmtp.d_ef, d_hyper, ci, H as i32, st);
+                                                run_hc_mix(&mtp.attn_hc, ci, true);
+                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, mtp.gqa.q_proj.i8p, mtp.gqa.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, ci, H as i32, st);
+                                                v100_sm70_qwen35_gqa_prep_kv_slots_f16(
+                                                    d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, mtp.gqa.q_norm, mtp.gqa.k_norm,
+                                                    d_gqa_q, d_gqa_gate, bmtp.k_cache, bmtp.v_cache,
+                                                    bmtp.d_slot_c, bmtp.d_pos_c, ci, BMTP_MAX_KV as i32,
+                                                    GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                                );
+                                                v100_sm70_qwen35_gqa_decode_gated_slots_f16(
+                                                    d_gqa_q, d_gqa_gate, bmtp.k_cache, bmtp.v_cache, d_gqa_out,
+                                                    bmtp.d_slot_c, bmtp.d_pos_c, ci, BMTP_MAX_KV as i32,
+                                                    GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                );
+                                                v100_sm70_w8a16_linear_f16(d_gqa_out, mtp.gqa.o_proj.i8p, mtp.gqa.o_proj.sc, ar_b0, ci, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
+                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, ci, b0, r as i32, 2, st,
+                                                );
+                                                run_hc_mix(&mtp.mlp_hc, ci, true);
+                                                if c <= 8 && NUM_EXPERTS == 256 && TOP_K == 8 {
+                                                    v100_sm70_w8a16_router_topk256_f16(d_mixed, mtp.router.i8p, mtp.router.sc, d_topk_ids, d_topk_w, ci, H as i32, st);
+                                                } else {
+                                                    v100_sm70_w8a16_linear_f16(d_mixed, mtp.router.i8p, mtp.router.sc, d_router, ci, NUM_EXPERTS as i32, H as i32, st);
+                                                    v100_sm70_qwen4_router_topk_f16(d_router, d_topk_ids, d_topk_w, ci, NUM_EXPERTS as i32, TOP_K as i32, st);
+                                                }
+                                                v100_sm70_w4a8_g128_moe_ep4_f16(d_mixed, mtp.gate_qw, mtp.gate_sc, mtp.up_qw, mtp.up_sc, mtp.down_qw, mtp.down_sc, d_topk_ids, d_topk_w, ar_b1, ci, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st);
+                                                if c <= 8 {
+                                                    v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, mtp.sh_u.i8p, mtp.sh_u.sc, mtp.sh_gs, d_sh_g, d_sh_gs, ci, SHARED_INTER_RANK as i32, H as i32, st);
+                                                    v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_gs, ar_b1, ci, H as i32, SHARED_INTER_RANK as i32, st);
+                                                } else {
+                                                    v100_sm70_w8a16_linear_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, d_sh_g, ci, SHARED_INTER_RANK as i32, H as i32, st);
+                                                    v100_sm70_w8a16_linear_f16(d_mixed, mtp.sh_u.i8p, mtp.sh_u.sc, d_sh_u, ci, SHARED_INTER_RANK as i32, H as i32, st);
+                                                    v100_sm70_swiglu_f16(d_sh_g, d_sh_u, d_sh_g, ci * SHARED_INTER_RANK as i32, st);
+                                                    v100_sm70_f16_linear_f16(d_mixed, mtp.sh_gs, d_sh_gs, ci, 1, H as i32, st);
+                                                    v100_sm70_w8a16_linear_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_o, ci, H as i32, SHARED_INTER_RANK as i32, st);
+                                                    v100_sm70_qwen4_shared_gate_add_f16(ar_b1, d_sh_o, d_sh_gs, ci, H as i32, st);
+                                                }
+                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
+                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, ci, b1, r as i32, 2, st,
+                                                );
+                                                run_hc_mix(&mtp.final_hc, ci, false);
+                                                v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, ci, vocab_rank as i32, H as i32, st);
+                                                v100_sm70_argmax_batch_f16(d_logits, ci, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                                                v100_sm70_q4_graph_end_instantiate(st, &mut exec) == 0 && !exec.is_null()
+                                            } else { false }
+                                        } } else { false };
+                                        let both_ok = sync_both_ok(cap_ok);
+                                        if !both_ok && cap_ok && !exec.is_null() { unsafe { v100_sm70_q4_graph_destroy(exec); } }
+                                        bmtp_draft_graphs.insert(dg_key, if both_ok { Some(exec) } else { None });
+                                    }
+                                    if let Some(Some(exec)) = bmtp_draft_graphs.get(&dg_key).copied() {
+                                        unsafe {
+                                            v100_sm70_memcpy_h2d(d_ar_seq as *mut c_void, &ar_step as *const u32 as *const c_void, 4, st);
+                                            v100_sm70_q4_graph_launch(exec, st);
+                                        }
+                                        ar_step = ar_step.wrapping_add(2);
+                                        ran_dg = true;
+                                    }
+                                }
+                                if !ran_dg {
+                                    unsafe {
+                                        v100_sm70_qwen4_hc_group_rmsnorm_f16(bmtp.d_e, mtp.norm_emb, bmtp.d_en, ci, 1, H as i32, RMS_EPS, st);
+                                        v100_sm70_w8a16_linear_f16(bmtp.d_en, mtp.fc_emb.i8p, mtp.fc_emb.sc, bmtp.d_ef, ci, H as i32, H as i32, st);
+                                        v100_sm70_qwen4_hc_group_rmsnorm_f16(bmtp.d_in_h, mtp.norm_hid, bmtp.d_hn, ci, HC as i32, H as i32, RMS_EPS, st);
+                                        v100_sm70_w8a16_linear_f16(bmtp.d_hn, mtp.fc_hid.i8p, mtp.fc_hid.sc, bmtp.d_hf, (c * HC) as i32, H as i32, H as i32, st);
+                                        v100_sm70_qwen4_mtp_add_embed_batch_f16(bmtp.d_hf, bmtp.d_ef, d_hyper, ci, H as i32, st);
+                                        run_hc_mix(&mtp.attn_hc, ci, true);
+                                        let ar_in = cur_ar_src(ar_step);
+                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, mtp.gqa.q_proj.i8p, mtp.gqa.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, ci, H as i32, st);
+                                        v100_sm70_qwen35_gqa_prep_kv_slots_f16(
+                                            d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, mtp.gqa.q_norm, mtp.gqa.k_norm,
+                                            d_gqa_q, d_gqa_gate, bmtp.k_cache, bmtp.v_cache,
+                                            bmtp.d_slot_c, bmtp.d_pos_c, ci, BMTP_MAX_KV as i32,
+                                            GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                        );
+                                        v100_sm70_qwen35_gqa_decode_gated_slots_f16(
+                                            d_gqa_q, d_gqa_gate, bmtp.k_cache, bmtp.v_cache, d_gqa_out,
+                                            bmtp.d_slot_c, bmtp.d_pos_c, ci, BMTP_MAX_KV as i32,
+                                            GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                        );
+                                        v100_sm70_w8a16_linear_f16(d_gqa_out, mtp.gqa.o_proj.i8p, mtp.gqa.o_proj.sc, ar_in, ci, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                        do_allreduce(ci, ar_step); ar_step = ar_step.wrapping_add(1);
+                                        v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, ci, HC as i32, H as i32, st);
+                                        run_hc_mix(&mtp.mlp_hc, ci, true);
+                                        let ar_in2 = cur_ar_src(ar_step);
+                                        if c <= 8 && NUM_EXPERTS == 256 && TOP_K == 8 {
+                                            v100_sm70_w8a16_router_topk256_f16(d_mixed, mtp.router.i8p, mtp.router.sc, d_topk_ids, d_topk_w, ci, H as i32, st);
+                                        } else {
+                                            v100_sm70_w8a16_linear_f16(d_mixed, mtp.router.i8p, mtp.router.sc, d_router, ci, NUM_EXPERTS as i32, H as i32, st);
+                                            v100_sm70_qwen4_router_topk_f16(d_router, d_topk_ids, d_topk_w, ci, NUM_EXPERTS as i32, TOP_K as i32, st);
+                                        }
+                                        v100_sm70_w4a8_g128_moe_ep4_f16(d_mixed, mtp.gate_qw, mtp.gate_sc, mtp.up_qw, mtp.up_sc, mtp.down_qw, mtp.down_sc, d_topk_ids, d_topk_w, ar_in2, ci, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st);
+                                        if c <= 8 {
+                                            v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, mtp.sh_u.i8p, mtp.sh_u.sc, mtp.sh_gs, d_sh_g, d_sh_gs, ci, SHARED_INTER_RANK as i32, H as i32, st);
+                                            v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_gs, ar_in2, ci, H as i32, SHARED_INTER_RANK as i32, st);
+                                        } else {
+                                            v100_sm70_w8a16_linear_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, d_sh_g, ci, SHARED_INTER_RANK as i32, H as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, mtp.sh_u.i8p, mtp.sh_u.sc, d_sh_u, ci, SHARED_INTER_RANK as i32, H as i32, st);
+                                            v100_sm70_swiglu_f16(d_sh_g, d_sh_u, d_sh_g, ci * SHARED_INTER_RANK as i32, st);
+                                            v100_sm70_f16_linear_f16(d_mixed, mtp.sh_gs, d_sh_gs, ci, 1, H as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_o, ci, H as i32, SHARED_INTER_RANK as i32, st);
+                                            v100_sm70_qwen4_shared_gate_add_f16(ar_in2, d_sh_o, d_sh_gs, ci, H as i32, st);
+                                        }
+                                        do_allreduce(ci, ar_step); ar_step = ar_step.wrapping_add(1);
+                                        v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, ci, HC as i32, H as i32, st);
+                                        run_hc_mix(&mtp.final_hc, ci, false);
+                                        v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, ci, vocab_rank as i32, H as i32, st);
+                                        v100_sm70_argmax_batch_f16(d_logits, ci, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                                    }
+                                    if use_serve_graph { *bmtp_draft_warmed.entry(dg_key).or_insert(0) += 1; }
+                                }
+                                let mut loc_ids = vec![0i32; c];
+                                let mut loc_vals = vec![-1e30f32; c];
+                                unsafe {
+                                    v100_sm70_memcpy_d2h(loc_ids.as_mut_ptr() as *mut c_void, d_arg_id as *const c_void, c * 4, st);
+                                    v100_sm70_memcpy_d2h(loc_vals.as_mut_ptr() as *mut c_void, d_arg_val as *const c_void, c * 4, st);
+                                    v100_sm70_stream_sync(st);
+                                }
+                                for bi in 0..c {
+                                    let gid = (r * vocab_rank) as u32 + (loc_ids[bi] as u32);
+                                    argmax_slots[bi][r].store(((loc_vals[bi].to_bits() as u64) << 32) | (gid as u64), Ordering::Release);
+                                }
+                                bar.wait();
+                                for bi in 0..c {
+                                    let mut bv = -1e30f32; let mut best = 0i32;
+                                    for k in 0..2 {
+                                        let pv = argmax_slots[bi][k].load(Ordering::Acquire);
+                                        let v = f32::from_bits((pv >> 32) as u32);
+                                        let id = (pv & 0xFFFF_FFFF) as i32;
+                                        if v > bv { bv = v; best = id; }
+                                    }
+                                    drafts[bi].push(best as i64);
+                                    cur_d[bi] = best as i64;
+                                }
+                            }
+                            let mut cand_per_slot: Vec<Vec<i64>> = Vec::with_capacity(c);
+                            let mut h_emb = Vec::with_capacity(m * H);
+                            let mut h_ple = Vec::with_capacity(m * H);
+                            let mut slots_v = Vec::with_capacity(m);
+                            let mut pos_v = Vec::with_capacity(m);
+                            for bi in 0..c {
+                                let mut cand = Vec::with_capacity(vm);
+                                cand.push(cur_toks[bi]);
+                                cand.extend_from_slice(&drafts[bi]);
+                                for (k, &tid) in cand.iter().enumerate() {
+                                    let idx = (tid as usize).min(VOCAB - 1);
+                                    h_emb.extend_from_slice(&embed_host[idx * H..(idx + 1) * H]);
+                                    slots_v.push(slots[bi]);
+                                    pos_v.push(pos[bi] + k as i32);
+                                }
+                                let mut p2_work = ple_prev2s[bi];
+                                let s_ple = ple_host.lookup_sequence(&mut p2_work, &cand).unwrap_or_else(|_| vec![0u16; vm * H]);
+                                h_ple.extend_from_slice(&s_ple);
+                                cand_per_slot.push(cand);
+                            }
+                            unsafe {
+                                v100_sm70_memcpy_h2d(d_slot_ids as *mut c_void, slots_v.as_ptr() as *const c_void, m * 4, st);
+                                v100_sm70_memcpy_h2d(d_pos_arr as *mut c_void, pos_v.as_ptr() as *const c_void, m * 4, st);
+                                v100_sm70_memcpy_h2d(d_x_in, h_emb.as_ptr() as *const c_void, m * H * 2, st);
+                                v100_sm70_memcpy_h2d(d_ple_emb, h_ple.as_ptr() as *const c_void, m * H * 2, st);
+                            }
+                            let bank0 = (ar_step & 1) as i32;
+                            let bank1 = bank0 ^ 1;
+                            let vg_key = (c, bmtp_k, bank0);
+                            let mut ran_vg = false;
+                            if use_serve_graph && m <= GQA_SPLITK_MAX_M && *bmtp_verify_warmed.get(&vg_key).unwrap_or(&0) >= 4 {
+                                if !bmtp_verify_graphs.contains_key(&vg_key) {
+                                    let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                    let ar_buf1 = if bank1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                    let can_cap = sync_both_ok(bmtp_verify_graphs.len() < 8 && unsafe { v100_sm70_mem_free_mb() } >= 128);
+                                    let mut exec: *mut c_void = std::ptr::null_mut();
+                                    let cap_ok = if can_cap { unsafe {
+                                        if v100_sm70_q4_graph_begin_capture(st) == 0 {
+                                            v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, mi, HC as i32, H as i32, st);
+                                            let mut gi = 0usize; let mut qi = 0usize;
+                                            for l in 0..NUM_LAYERS {
+                                                let lg = &layers[l];
+                                                if let Some(ple) = &lg.ple {
+                                                    v100_sm70_f16_linear_f16(d_ple_emb, ple.key_proj, d_ple_k, mi, HC_H as i32, H as i32, st);
+                                                    v100_sm70_f16_linear_f16(d_ple_emb, ple.value_proj, d_ple_v, mi, H as i32, H as i32, st);
+                                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_k, ple.norm_key, d_ple_kn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, ple.norm_query, d_ple_qn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                                    v100_sm70_qwen4_ple_gate_f16(d_ple_kn, d_ple_qn, d_ple_v, d_ple_gv, mi, HC as i32, H as i32, st);
+                                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_gv, ple.norm_conv, d_ple_gn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                                    v100_sm70_qwen4_ple_dilated_conv_verify_batch_f16(d_ple_gv, d_ple_gn, d_ple_conv_st, ple.conv1d, d_hyper, bmtp.d_slot_c, ci, vmi, HC_H as i32, st);
+                                                }
+                                                run_hc_mix(&lg.attn_hc, mi, true);
+                                                match &lg.attn {
+                                                    SrvW8Attn::Gdn(g) => {
+                                                        v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, bmtp.saved_qkv_in[gi], GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mi, H as i32, st);
+                                                        v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, bmtp.saved_dec[gi], bmtp.saved_beta[gi], mi, GDN_NVH_RANK as i32, H as i32, st);
+                                                        v100_sm70_gdn_conv1d_silu_verify_batch_f16(bmtp.saved_qkv_in[gi], gdn_conv_st[gi], g.conv1d, bmtp.saved_qkv_out[gi], bmtp.d_slot_c, ci, vmi, GDN_CONV_CH_RANK as i32, st);
+                                                        v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(bmtp.saved_qkv_out[gi], d_z, bmtp.saved_dec[gi], bmtp.saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, bmtp.d_slot_c, ci, vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                        v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_buf0, mi, H as i32, GDN_Z_RANK as i32, st);
+                                                        gi += 1;
+                                                    }
+                                                    SrvW8Attn::Gqa(a) => {
+                                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mi, H as i32, st);
+                                                        v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(
+                                                            d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
+                                                            d_gqa_q, d_gqa_gate,
+                                                            gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                            d_page_table, d_slot_ids, d_pos_arr, mi, max_pages_per_slot as i32,
+                                                            GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                            GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                                        );
+                                                        if use_gqa_splitk {
+                                                            v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8_splitk(
+                                                                d_gqa_q, d_gqa_gate,
+                                                                gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                                d_page_table, d_slot_ids, d_pos_arr,
+                                                                d_gqa_part_o, d_gqa_part_m, d_gqa_part_l,
+                                                                d_gqa_out, mi, max_pages_per_slot as i32,
+                                                                GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                                GQA_HD as i32, GQA_SPLITK_SPLITS as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                            );
+                                                        } else {
+                                                            v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8(
+                                                                d_gqa_q, d_gqa_gate,
+                                                                gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                                d_page_table, d_slot_ids, d_pos_arr, d_gqa_out, mi, max_pages_per_slot as i32,
+                                                                GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                                GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                            );
+                                                        }
+                                                        v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_buf0, mi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                                        qi += 1;
+                                                    }
+                                                }
+                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
+                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank0, r as i32, 2, st,
+                                                );
+                                                run_hc_mix(&lg.mlp_hc, mi, true);
+                                                run_moe(&lg.moe, m, ar_buf1);
+                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
+                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank1, r as i32, 2, st,
+                                                );
+                                            }
+                                            v100_sm70_memcpy_d2d(bmtp.d_verify_hyper, d_hyper, m * HC_H * 2, st);
+                                            run_hc_mix(&final_hc, mi, false);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, mi, vocab_rank as i32, H as i32, st);
+                                            v100_sm70_argmax_batch_f16(d_logits, mi, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                                            v100_sm70_q4_graph_end_instantiate(st, &mut exec) == 0 && !exec.is_null()
+                                        } else { false }
+                                    } } else { false };
+                                    let both_ok = sync_both_ok(cap_ok);
+                                    if !both_ok && cap_ok && !exec.is_null() { unsafe { v100_sm70_q4_graph_destroy(exec); } }
+                                    bmtp_verify_graphs.insert(vg_key, if both_ok { Some(exec) } else { None });
+                                }
+                                if let Some(Some(exec)) = bmtp_verify_graphs.get(&vg_key).copied() {
+                                    unsafe {
+                                        v100_sm70_memcpy_h2d(d_ar_seq as *mut c_void, &ar_step as *const u32 as *const c_void, 4, st);
+                                        v100_sm70_q4_graph_launch(exec, st);
+                                    }
+                                    ar_step = ar_step.wrapping_add((NUM_LAYERS * 2) as u32);
+                                    ran_vg = true;
+                                }
+                            }
+                            if !ran_vg {
+                                if use_serve_graph && m <= GQA_SPLITK_MAX_M {
+                                    *bmtp_verify_warmed.entry(vg_key).or_insert(0) += 1;
+                                }
+                                unsafe { v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, mi, HC as i32, H as i32, st); }
+                                let mut gi = 0usize; let mut qi = 0usize;
+                                for l in 0..NUM_LAYERS {
+                                    let lg = &layers[l];
+                                    if let Some(ple) = &lg.ple {
+                                        unsafe {
+                                            v100_sm70_f16_linear_f16(d_ple_emb, ple.key_proj, d_ple_k, mi, HC_H as i32, H as i32, st);
+                                            v100_sm70_f16_linear_f16(d_ple_emb, ple.value_proj, d_ple_v, mi, H as i32, H as i32, st);
+                                            v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_k, ple.norm_key, d_ple_kn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                            v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, ple.norm_query, d_ple_qn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                            v100_sm70_qwen4_ple_gate_f16(d_ple_kn, d_ple_qn, d_ple_v, d_ple_gv, mi, HC as i32, H as i32, st);
+                                            v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_gv, ple.norm_conv, d_ple_gn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                            v100_sm70_qwen4_ple_dilated_conv_verify_batch_f16(d_ple_gv, d_ple_gn, d_ple_conv_st, ple.conv1d, d_hyper, bmtp.d_slot_c, ci, vmi, HC_H as i32, st);
+                                        }
+                                    }
+                                    run_hc_mix(&lg.attn_hc, mi, true);
+                                    let ar_in = cur_ar_src(ar_step);
+                                    match &lg.attn {
+                                        SrvW8Attn::Gdn(g) => {
+                                            unsafe {
+                                                v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, bmtp.saved_qkv_in[gi], GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mi, H as i32, st);
+                                                v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, bmtp.saved_dec[gi], bmtp.saved_beta[gi], mi, GDN_NVH_RANK as i32, H as i32, st);
+                                                v100_sm70_gdn_conv1d_silu_verify_batch_f16(bmtp.saved_qkv_in[gi], gdn_conv_st[gi], g.conv1d, bmtp.saved_qkv_out[gi], bmtp.d_slot_c, ci, vmi, GDN_CONV_CH_RANK as i32, st);
+                                                v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(bmtp.saved_qkv_out[gi], d_z, bmtp.saved_dec[gi], bmtp.saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, bmtp.d_slot_c, ci, vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, mi, H as i32, GDN_Z_RANK as i32, st);
+                                            }
+                                            gi += 1;
+                                        }
+                                        SrvW8Attn::Gqa(a) => {
+                                            unsafe {
+                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mi, H as i32, st);
+                                                v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(
+                                                    d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
+                                                    d_gqa_q, d_gqa_gate,
+                                                    gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                    d_page_table, d_slot_ids, d_pos_arr, mi, max_pages_per_slot as i32,
+                                                    GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                    GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                                );
+                                                if use_gqa_splitk {
+                                                    v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8_splitk(
+                                                        d_gqa_q, d_gqa_gate,
+                                                        gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                        d_page_table, d_slot_ids, d_pos_arr,
+                                                        d_gqa_part_o, d_gqa_part_m, d_gqa_part_l,
+                                                        d_gqa_out, mi, max_pages_per_slot as i32,
+                                                        GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                        GQA_HD as i32, GQA_SPLITK_SPLITS as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                    );
+                                                } else {
+                                                    v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8(
+                                                        d_gqa_q, d_gqa_gate,
+                                                        gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                        d_page_table, d_slot_ids, d_pos_arr, d_gqa_out, mi, max_pages_per_slot as i32,
+                                                        GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                        GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                    );
+                                                }
+                                                v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, mi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                            }
+                                            qi += 1;
+                                        }
+                                    }
+                                    do_allreduce(mi, ar_step); ar_step = ar_step.wrapping_add(1);
+                                    unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
+                                    run_hc_mix(&lg.mlp_hc, mi, true);
+                                    let ar_in2 = cur_ar_src(ar_step);
+                                    run_moe(&lg.moe, m, ar_in2);
+                                    do_allreduce(mi, ar_step); ar_step = ar_step.wrapping_add(1);
+                                    unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
+                                }
+                                unsafe {
+                                    v100_sm70_memcpy_d2d(bmtp.d_verify_hyper, d_hyper, m * HC_H * 2, st);
+                                    run_hc_mix(&final_hc, mi, false);
+                                    v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, mi, vocab_rank as i32, H as i32, st);
+                                    v100_sm70_argmax_batch_f16(d_logits, mi, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                                }
+                            }
+                            let mut loc_ids = vec![0i32; m];
+                            let mut loc_vals = vec![-1e30f32; m];
+                            unsafe {
+                                v100_sm70_memcpy_d2h(loc_ids.as_mut_ptr() as *mut c_void, d_arg_id as *const c_void, m * 4, st);
+                                v100_sm70_memcpy_d2h(loc_vals.as_mut_ptr() as *mut c_void, d_arg_val as *const c_void, m * 4, st);
+                                v100_sm70_stream_sync(st);
+                            }
+                            for row in 0..m {
+                                let gid = (r * vocab_rank) as u32 + (loc_ids[row] as u32);
+                                argmax_slots[row][r].store(((loc_vals[row].to_bits() as u64) << 32) | (gid as u64), Ordering::Release);
+                            }
+                            bar.wait();
+                            let mut na_vec = vec![0usize; c];
+                            let mut bonus_vec = vec![0i32; c];
+                            let mut keep_k = vec![1i32; c];
+                            for bi in 0..c {
+                                let mut t_outs = Vec::with_capacity(vm);
+                                for k in 0..vm {
+                                    let row = bi * vm + k;
+                                    let mut bv = -1e30f32; let mut best = 0i32;
+                                    for kr in 0..2 {
+                                        let pv = argmax_slots[row][kr].load(Ordering::Acquire);
+                                        let v = f32::from_bits((pv >> 32) as u32);
+                                        let id = (pv & 0xFFFF_FFFF) as i32;
+                                        if v > bv { bv = v; best = id; }
+                                    }
+                                    t_outs.push(best);
+                                }
+                                let mut na = 0usize;
+                                while na < bmtp_k && t_outs[na] as i64 == drafts[bi][na] { na += 1; }
+                                na_vec[bi] = na;
+                                bonus_vec[bi] = t_outs[na];
+                                keep_k[bi] = (na + 1) as i32;
+                            }
+                            unsafe {
+                                v100_sm70_memcpy_h2d(bmtp.d_keep_k as *mut c_void, keep_k.as_ptr() as *const c_void, c * 4, st);
+                                v100_sm70_bmtp_scatter_accept_hyper_f16(bmtp.d_verify_hyper, bmtp.d_slot_c, bmtp.d_keep_k, d_last_hyper_slots, ci, vmi, HC_H as i32, st);
+                                v100_sm70_qwen4_ple_conv_commit_batch_f16(d_ple_gn, d_ple_conv_st, bmtp.d_slot_c, bmtp.d_keep_k, ci, vmi, HC_H as i32, st);
+                                v100_sm70_gdn_conv_commit_all30_f16(bmtp.d_saved_qkv_in_ptrs, d_gdn_conv_ptrs as *const *mut c_void, bmtp.d_slot_c, bmtp.d_keep_k, ci, vmi, GDN_CONV_CH_RANK as i32, 30, st);
+                                v100_sm70_gdn_rec_commit_all30_f16(bmtp.d_saved_qkv_out_ptrs, bmtp.d_saved_dec_ptrs, bmtp.d_saved_beta_ptrs, d_gdn_rec_ptrs as *const *mut f32, bmtp.d_slot_c, bmtp.d_keep_k, ci, vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, 30, st);
+                            }
+                            let mut ref_rows: Vec<i32> = Vec::new();
+                            let mut ref_slots: Vec<i32> = Vec::new();
+                            let mut ref_pos: Vec<i32> = Vec::new();
+                            let mut ref_emb: Vec<u16> = Vec::new();
+                            for bi in 0..c {
+                                let s = slots[bi] as usize;
+                                let base_kv = bmtp_kv_pos[s];
+                                for j in 0..na_vec[bi] {
+                                    if base_kv + 1 + j < BMTP_MAX_KV {
+                                        ref_rows.push((bi * vm + j) as i32);
+                                        ref_slots.push(slots[bi]);
+                                        ref_pos.push((base_kv + 1 + j) as i32);
+                                        let idx = (drafts[bi][j] as usize).min(VOCAB - 1);
+                                        ref_emb.extend_from_slice(&embed_host[idx * H..(idx + 1) * H]);
+                                    }
+                                }
+                                bmtp_kv_pos[s] = base_kv + na_vec[bi] + 1;
+                                bmtp_kv_last_pos[s] = pos[bi] as usize + na_vec[bi] + 1;
+                            }
+                            let n_ref = ref_rows.len();
+                            if n_ref > 0 {
+                                let nri = n_ref as i32;
+                                unsafe {
+                                    v100_sm70_memcpy_h2d(bmtp.d_ref_idx as *mut c_void, ref_rows.as_ptr() as *const c_void, n_ref * 4, st);
+                                    v100_sm70_memcpy_h2d(bmtp.d_ref_slot as *mut c_void, ref_slots.as_ptr() as *const c_void, n_ref * 4, st);
+                                    v100_sm70_memcpy_h2d(bmtp.d_ref_pos as *mut c_void, ref_pos.as_ptr() as *const c_void, n_ref * 4, st);
+                                    v100_sm70_memcpy_h2d(bmtp.d_e, ref_emb.as_ptr() as *const c_void, n_ref * H * 2, st);
+                                    v100_sm70_bmtp_gather_rows_f16(bmtp.d_verify_hyper, bmtp.d_ref_idx, bmtp.d_in_h, nri, HC_H as i32, st);
+                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(bmtp.d_e, mtp.norm_emb, bmtp.d_en, nri, 1, H as i32, RMS_EPS, st);
+                                    v100_sm70_w8a16_linear_f16(bmtp.d_en, mtp.fc_emb.i8p, mtp.fc_emb.sc, bmtp.d_ef, nri, H as i32, H as i32, st);
+                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(bmtp.d_in_h, mtp.norm_hid, bmtp.d_hn, nri, HC as i32, H as i32, RMS_EPS, st);
+                                    let mut off_h = 0usize;
+                                    while off_h < n_ref {
+                                        let sub = (n_ref - off_h).min(16);
+                                        v100_sm70_w8a16_linear_f16(
+                                            (bmtp.d_hn as *const u8).add(off_h * HC_H * 2) as *const c_void,
+                                            mtp.fc_hid.i8p, mtp.fc_hid.sc,
+                                            (bmtp.d_hf as *mut u8).add(off_h * HC_H * 2) as *mut c_void,
+                                            (sub * HC) as i32, H as i32, H as i32, st,
+                                        );
+                                        off_h += sub;
+                                    }
+                                    v100_sm70_qwen4_mtp_add_embed_batch_f16(bmtp.d_hf, bmtp.d_ef, d_hyper, nri, H as i32, st);
+                                    run_hc_mix(&mtp.attn_hc, nri, false);
+                                    v100_sm70_w8a16_linear_f16(d_mixed, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, nri, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
+                                    v100_sm70_w8a16_linear_f16(d_mixed, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, nri, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
+                                    v100_sm70_qwen35_gqa_prep_kv_only_slots_f16(
+                                        d_gqa_kproj, d_gqa_vproj, mtp.gqa.k_norm,
+                                        bmtp.k_cache, bmtp.v_cache,
+                                        bmtp.d_ref_slot, bmtp.d_ref_pos, nri, BMTP_MAX_KV as i32,
+                                        GQA_NKVH_RANK as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                    );
+                                }
+                            }
+                            unsafe { v100_sm70_stream_sync(st); }
+                            if r == 0 {
+                                let mut freed_any = false;
+                                for bi in 0..c {
+                                    let slot = slots[bi] as usize;
+                                    let n_accept = na_vec[bi];
+                                    let bonus = bonus_vec[bi];
+                                    let mut remove_slot = false;
+                                    if let Some(st_s) = active_slots[slot].as_mut() {
+                                        let mut emitted_list: Vec<i32> = Vec::with_capacity(n_accept + 1);
+                                        for k in 0..n_accept { emitted_list.push(drafts[bi][k] as i32); }
+                                        emitted_list.push(bonus);
+                                        let mut p2_new = ple_prev2s[bi];
+                                        let _ = ple_host.lookup_sequence(&mut p2_new, &cand_per_slot[bi][0..=n_accept]);
+                                        st_s.ple_prev2 = p2_new;
+                                        st_s.pos += n_accept + 1;
+                                        st_s.has_last_hyper = true;
+                                        let trials = (n_accept + 1).min(bmtp_k) as f32;
+                                        st_s.bmtp_acc_num = st_s.bmtp_acc_num * 0.80 + (n_accept as f32);
+                                        st_s.bmtp_acc_den = st_s.bmtp_acc_den * 0.80 + trials;
+                                        for &nt in &emitted_list {
+                                            let is_eos = nt as i64 == EOS_ID || nt == 248046;
+                                            if is_eos {
+                                                let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                                remove_slot = true;
+                                                break;
+                                            }
+                                            st_s.generated.push(nt);
+                                            observe_tok(&mut st_s.in_thinking, &mut st_s.answer_tokens, nt);
+                                            st_s.cur_tok = nt as i64;
+                                            st_s.suffix_hist.push(nt as i64);
+                                            let mut hit_stop = false;
+                                            if st_s.stop_strs.is_empty() {
+                                                let chunk = tok.decode(&st_s.generated[st_s.emitted_tok_idx..], false);
+                                                if !chunk.is_empty() && !chunk.ends_with('\u{FFFD}') {
+                                                    st_s.emitted_bytes += chunk.len();
+                                                    st_s.emitted_tok_idx = st_s.generated.len();
+                                                    if st_s.tx.send(TokEvent::Delta(chunk)).is_err() { remove_slot = true; break; }
+                                                }
+                                            } else {
+                                                let mut out_txt = tok.decode(&st_s.generated, false);
+                                                for stp in &st_s.stop_strs {
+                                                    if !stp.is_empty() {
+                                                        if let Some(idx) = out_txt.find(stp) { out_txt.truncate(idx); hit_stop = true; }
+                                                    }
+                                                }
+                                                let safe_end = if out_txt.ends_with('\u{FFFD}') { st_s.emitted_bytes } else { out_txt.len() };
+                                                if safe_end > st_s.emitted_bytes {
+                                                    if st_s.tx.send(TokEvent::Delta(out_txt[st_s.emitted_bytes..safe_end].to_string())).is_err() { remove_slot = true; break; }
+                                                    st_s.emitted_bytes = safe_end;
+                                                }
+                                            }
+                                            if hit_stop {
+                                                let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                                remove_slot = true;
+                                                break;
+                                            }
+                                            if hit_max_new(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new) || st_s.pos + 1 >= max_seq {
+                                                let _ = st_s.tx.send(TokEvent::Done { finish_reason: "length", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                                remove_slot = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if remove_slot {
+                                        active_slots[slot] = None;
+                                        let mut pt = shared_page_table.lock().unwrap();
+                                        kv_pool.free_slot(slot, &mut pt);
+                                        freed_any = true;
+                                    }
+                                }
+                                if freed_any {
                                     kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
                                     mark_pt_dirty();
                                 }

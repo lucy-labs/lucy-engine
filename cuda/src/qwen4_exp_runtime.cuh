@@ -548,6 +548,198 @@ __global__ void sm70_f32_to_f16_kernel(const float* __restrict__ src, __half* __
     if (i < n) dst[i] = __float2half(src[i]);
 }
 
+__global__ void sm70_f16_gemv_skinny_batch_kernel(
+    const __half* __restrict__ x,
+    const __half* __restrict__ w,
+    __half* __restrict__ y,
+    int32_t M, int32_t N, int32_t K
+) {
+    const int32_t n = blockIdx.x;
+    const int32_t m = blockIdx.y;
+    const int32_t tid = threadIdx.x;
+    if (n >= N || m >= M) return;
+    const int32_t k8 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(x + (size_t)m * K);
+    const uint4* w4 = reinterpret_cast<const uint4*>(w + (size_t)n * K);
+    float acc = 0.0f;
+    for (int32_t i = tid; i < k8; i += 256) {
+        uint4 xv = __ldg(&x4[i]);
+        uint4 wv = __ldg(&w4[i]);
+        const __half2* xh = reinterpret_cast<const __half2*>(&xv);
+        const __half2* wh = reinterpret_cast<const __half2*>(&wv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __half22float2(xh[j]);
+            float2 wf = __half22float2(wh[j]);
+            acc = fmaf(xf.x, wf.x, acc);
+            acc = fmaf(xf.y, wf.y, acc);
+        }
+    }
+    acc = warp_reduce_sum(acc);
+    __shared__ float s_w[8];
+    if ((tid & 31) == 0) s_w[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w_i = 0; w_i < 8; ++w_i) tot += s_w[w_i];
+        y[(size_t)m * N + n] = __float2half(tot);
+    }
+}
+
+#ifndef LUCY_TARGET_SM60
+__global__ void __launch_bounds__(128, 4)
+sm70_f16_wmma_m16_kernel(
+    const __half* __restrict__ X,
+    const __half* __restrict__ W,
+    __half* __restrict__ Y,
+    int32_t M, int32_t N, int32_t K
+) {
+    using namespace nvcuda;
+    const int n0 = blockIdx.x * 32;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int wn = wid & 1;
+    const int wk = wid >> 1;
+    const int k_tiles = K >> 6;
+
+    __shared__ union {
+        struct {
+            __half A[16][72];
+            __half B[32][72];
+        } ab;
+        float C[2][2][16][16];
+    } sm;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> fc;
+    wmma::fill_fragment(fc, 0.0f);
+
+    const int a_m = tid >> 3;
+    const int a_c = (tid & 7) << 3;
+    const int b_r0 = tid >> 3;
+    const int b_r1 = b_r0 + 16;
+    const int b_c = (tid & 7) << 3;
+
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        const int k0 = kt << 6;
+        uint4 xv = make_uint4(0, 0, 0, 0);
+        if (a_m < M) xv = __ldg(reinterpret_cast<const uint4*>(X + (size_t)a_m * K + k0 + a_c));
+        *reinterpret_cast<uint4*>(&sm.ab.A[a_m][a_c]) = xv;
+
+        uint4 w0 = make_uint4(0, 0, 0, 0);
+        if (n0 + b_r0 < N) w0 = __ldg(reinterpret_cast<const uint4*>(W + (size_t)(n0 + b_r0) * K + k0 + b_c));
+        *reinterpret_cast<uint4*>(&sm.ab.B[b_r0][b_c]) = w0;
+
+        uint4 w1 = make_uint4(0, 0, 0, 0);
+        if (n0 + b_r1 < N) w1 = __ldg(reinterpret_cast<const uint4*>(W + (size_t)(n0 + b_r1) * K + k0 + b_c));
+        *reinterpret_cast<uint4*>(&sm.ab.B[b_r1][b_c]) = w1;
+
+        __syncthreads();
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fa, &sm.ab.A[0][wk * 32 + ks], 72);
+            wmma::load_matrix_sync(fb, &sm.ab.B[wn * 16][wk * 32 + ks], 72);
+            wmma::mma_sync(fc, fa, fb, fc);
+        }
+        __syncthreads();
+    }
+    wmma::store_matrix_sync(&sm.C[wk][wn][0][0], fc, 16, wmma::mem_row_major);
+    __syncthreads();
+    if (wk == 0) {
+        const int r_loc = lane >> 1;
+        const int c_off = (lane & 1) << 3;
+        if (r_loc < M) {
+            const int nb = n0 + wn * 16 + c_off;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int n = nb + j;
+                if (n < N) {
+                    float v = sm.C[0][wn][r_loc][c_off + j] + sm.C[1][wn][r_loc][c_off + j];
+                    Y[(size_t)r_loc * N + n] = __float2half(v);
+                }
+            }
+        }
+    }
+}
+
+template <int BM_W>
+__global__ void __launch_bounds__(BM_W * 64, 3)
+sm70_f16_wmma_mn32_kernel(
+    const __half* __restrict__ X,
+    const __half* __restrict__ W,
+    __half* __restrict__ Y,
+    int32_t M, int32_t N, int32_t K
+) {
+    using namespace nvcuda;
+    constexpr int BM = BM_W * 16;
+    const int n0 = blockIdx.x * 32;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = wid >> 1;
+    const int wn = wid & 1;
+    const int k_tiles = K >> 5;
+
+    __shared__ union {
+        struct {
+            __half A[BM][40];
+            __half B[32][40];
+        } ab;
+        float C[BM_W * 2][16][16];
+    } sm;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> fc;
+    wmma::fill_fragment(fc, 0.0f);
+
+    const int a_m = tid >> 2;
+    const int a_c = (tid & 3) << 3;
+    const int b_r = tid >> 2;
+    const int b_c = (tid & 3) << 3;
+
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        const int k0 = kt << 5;
+        uint4 xv = make_uint4(0, 0, 0, 0);
+        if (a_m < M) xv = __ldg(reinterpret_cast<const uint4*>(X + (size_t)a_m * K + k0 + a_c));
+        *reinterpret_cast<uint4*>(&sm.ab.A[a_m][a_c]) = xv;
+
+        if (tid < 128) {
+            uint4 wv = make_uint4(0, 0, 0, 0);
+            if (n0 + b_r < N) wv = __ldg(reinterpret_cast<const uint4*>(W + (size_t)(n0 + b_r) * K + k0 + b_c));
+            *reinterpret_cast<uint4*>(&sm.ab.B[b_r][b_c]) = wv;
+        }
+        __syncthreads();
+
+        if (wm * 16 < M) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa0, fa1;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb0, fb1;
+            wmma::load_matrix_sync(fa0, &sm.ab.A[wm * 16][0], 40);
+            wmma::load_matrix_sync(fb0, &sm.ab.B[wn * 16][0], 40);
+            wmma::mma_sync(fc, fa0, fb0, fc);
+            wmma::load_matrix_sync(fa1, &sm.ab.A[wm * 16][16], 40);
+            wmma::load_matrix_sync(fb1, &sm.ab.B[wn * 16][16], 40);
+            wmma::mma_sync(fc, fa1, fb1, fc);
+        }
+        __syncthreads();
+    }
+    wmma::store_matrix_sync(&sm.C[wid][0][0], fc, 16, wmma::mem_row_major);
+    __syncwarp();
+    const int r_loc = lane >> 1;
+    const int c_off = (lane & 1) << 3;
+    const int m = wm * 16 + r_loc;
+    if (m < M) {
+        const int nb = n0 + wn * 16 + c_off;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int n = nb + j;
+            if (n < N) Y[(size_t)m * N + n] = __float2half(sm.C[wid][r_loc][c_off + j]);
+        }
+    }
+}
+#endif
+
 extern "C" {
 v100_status_t v100_sm70_f16_linear_f16(
     const void* x_f16, const void* w_f16, void* y_f16,
@@ -572,7 +764,28 @@ v100_status_t v100_sm70_f16_linear_f16(
         }
         return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
     }
-    if (M <= 4) {
+    if (M <= 64) {
+        if (N <= 8 && (K & 7) == 0) {
+            sm70_f16_gemv_skinny_batch_kernel<<<dim3(N, M), 256, 0, cst>>>(
+                (const __half*)x_f16, (const __half*)w_f16, (__half*)y_f16, M, N, K);
+            return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+        }
+#ifndef LUCY_TARGET_SM60
+        if (M > 8 && (K & 63) == 0) {
+            int32_t gn = (N + 31) >> 5;
+            if (M <= 16) {
+                sm70_f16_wmma_m16_kernel<<<gn, 128, 0, cst>>>(
+                    (const __half*)x_f16, (const __half*)w_f16, (__half*)y_f16, M, N, K);
+            } else if (M <= 32) {
+                sm70_f16_wmma_mn32_kernel<2><<<gn, 128, 0, cst>>>(
+                    (const __half*)x_f16, (const __half*)w_f16, (__half*)y_f16, M, N, K);
+            } else {
+                sm70_f16_wmma_mn32_kernel<4><<<gn, 256, 0, cst>>>(
+                    (const __half*)x_f16, (const __half*)w_f16, (__half*)y_f16, M, N, K);
+            }
+            return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+        }
+#endif
         dim3 b(32, 4);
         dim3 g((N + 3) / 4, M);
         sm70_f16_gemv_smallm_kernel<<<g, b, 0, cst>>>(
@@ -1020,8 +1233,15 @@ v100_status_t v100_sm70_q4_graph_end_instantiate(void* st, void** out_exec) {
     return V100_OK;
 }
 v100_status_t v100_sm70_q4_graph_launch(void* exec, void* st) {
+    if (!exec) return V100_ERR_CUDA;
     return (cudaGraphLaunch(static_cast<cudaGraphExec_t>(exec), static_cast<cudaStream_t>(st)) == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
+int v100_sm70_mem_free_mb(void) {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
+    return (int)(free_b >> 20);
+}
+
 v100_status_t v100_sm70_q4_graph_destroy(void* exec) {
     if (!exec) return V100_OK;
     return (cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(exec)) == cudaSuccess) ? V100_OK : V100_ERR_CUDA;

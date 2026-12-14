@@ -3279,8 +3279,24 @@ v100_status_t v100_sm70_gdn_delta_rule_prefill_smem64k_f16(
 ) {
     cudaStream_t cst = static_cast<cudaStream_t>(st);
     #ifndef LUCY_TARGET_SM60
-    if (S >= 128 && (S & 31) == 0) {
-        return run_gdn_chunkwise_wy_tc((const __half*)qkv_out, (const __half*)z_buf, dec, beta, (const __half*)norm_w, state_f32, (__half*)out_f16, S, nkh, nvh, false, cst);
+    if (S >= 128) {
+        int32_t s_wy = S & ~31;
+        v100_status_t st_wy = run_gdn_chunkwise_wy_tc((const __half*)qkv_out, (const __half*)z_buf, dec, beta, (const __half*)norm_w, state_f32, (__half*)out_f16, s_wy, nkh, nvh, false, cst);
+        if (st_wy != V100_OK) return st_wy;
+        int32_t s_rem = S - s_wy;
+        if (s_rem > 0) {
+            size_t conv_dim = (size_t)(nkh * 2 + nvh) * 128;
+            size_t v_dim = (size_t)nvh * 128;
+            dim3 g1(nvh, 4); dim3 b1(32, 8);
+            sm70_gdn_delta_rule_prefill_coal32x8_kernel<<<g1, b1, 0, cst>>>(
+                (const __half*)qkv_out + (size_t)s_wy * conv_dim, dec + (size_t)s_wy * nvh, beta + (size_t)s_wy * nvh,
+                state_f32, (__half*)out_f16 + (size_t)s_wy * v_dim, s_rem, nkh, nvh);
+            dim3 g2(nvh, s_rem);
+            sm70_gdn_gated_rmsnorm_prefill_kernel<false><<<g2, 128, 0, cst>>>(
+                (__half*)out_f16 + (size_t)s_wy * v_dim, (const __half*)z_buf + (size_t)s_wy * v_dim, (const __half*)norm_w, s_rem, nvh);
+            return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+        }
+        return V100_OK;
     }
 #endif
     dim3 g1(nvh, 4);
@@ -3298,8 +3314,24 @@ v100_status_t v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(
 ) {
     cudaStream_t cst = static_cast<cudaStream_t>(st);
     #ifndef LUCY_TARGET_SM60
-    if (S >= 128 && (S & 31) == 0) {
-        return run_gdn_chunkwise_wy_tc((const __half*)qkv_out, (const __half*)z_buf, dec, beta, (const __half*)norm_w, state_f32, (__half*)out_f16, S, nkh, nvh, true, cst);
+    if (S >= 128) {
+        int32_t s_wy = S & ~31;
+        v100_status_t st_wy = run_gdn_chunkwise_wy_tc((const __half*)qkv_out, (const __half*)z_buf, dec, beta, (const __half*)norm_w, state_f32, (__half*)out_f16, s_wy, nkh, nvh, true, cst);
+        if (st_wy != V100_OK) return st_wy;
+        int32_t s_rem = S - s_wy;
+        if (s_rem > 0) {
+            size_t conv_dim = (size_t)(nkh * 2 + nvh) * 128;
+            size_t v_dim = (size_t)nvh * 128;
+            dim3 g1(nvh, 4); dim3 b1(32, 8);
+            sm70_gdn_delta_rule_prefill_coal32x8_kernel<<<g1, b1, 0, cst>>>(
+                (const __half*)qkv_out + (size_t)s_wy * conv_dim, dec + (size_t)s_wy * nvh, beta + (size_t)s_wy * nvh,
+                state_f32, (__half*)out_f16 + (size_t)s_wy * v_dim, s_rem, nkh, nvh);
+            dim3 g2(nvh, s_rem);
+            sm70_gdn_gated_rmsnorm_prefill_kernel<true><<<g2, 128, 0, cst>>>(
+                (__half*)out_f16 + (size_t)s_wy * v_dim, (const __half*)z_buf + (size_t)s_wy * v_dim, (const __half*)norm_w, s_rem, nvh);
+            return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+        }
+        return V100_OK;
     }
 #endif
     dim3 g1(nvh, 4);
@@ -3936,3 +3968,4 @@ v100_status_t v100_sm70_awq_g32_expert_gemv_f16(
 #include "lucy_v14_kernels.cuh"
 #include "qwen4_moe_fitq_t5.cuh"
 #include "qwen4_moe_lucy_vq.cuh"
+#include "bmtp_kernels.cuh"

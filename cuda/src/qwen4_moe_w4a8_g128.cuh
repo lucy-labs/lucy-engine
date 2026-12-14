@@ -222,7 +222,11 @@ static bool sm70_ensure_w4a8_ws(sm70_w4a8_ws& ws, int32_t M, int32_t top_k, int3
     if (ws.y_f32) cudaFree(ws.y_f32);
     if (ws.groups) cudaFree(ws.groups);
     if (ws.d_num_groups) cudaFree(ws.d_num_groups);
-    int32_t cm = M > 64 ? M : 64;
+#ifdef LUCY_TARGET_SM60
+    int32_t cm = M > 512 ? M : 512;
+#else
+    int32_t cm = M > 128 ? M : 128;
+#endif
     int32_t cs = cm * top_k;
     int32_t ch = H > 2560 ? H : 2560;
     int32_t ci = inter > 512 ? inter : 512;

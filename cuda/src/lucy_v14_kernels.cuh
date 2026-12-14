@@ -201,6 +201,76 @@ __global__ void sm70_w8a16_hc_up_mix_2048_hmma_kernel(
         mixed_out[(size_t)m * 2048 + d] = __float2half(mixed * 0.25f);
     }
 }
+
+__global__ void sm70_w8a16_hc_up_mix_2048_hmma_batch_kernel(
+    const __half* __restrict__ hnorm,
+    const __half* __restrict__ hc_lr,
+    const int8_t* __restrict__ up_w_i8,
+    const __half* __restrict__ up_w_sc,
+    __half* __restrict__ mixed_out,
+    int32_t M
+) {
+    using namespace nvcuda;
+    __shared__ __half s_lr[16][264];
+    __shared__ union {
+        __half w[4][16][24];
+        float c[4][16][16];
+    } sm;
+    const int wid = threadIdx.y;
+    const int lane = threadIdx.x;
+    const int tid = wid * 32 + lane;
+    const int d0 = blockIdx.x * 16;
+    const int m_base = blockIdx.y * 16;
+    const int m_cnt = min(16, M - m_base);
+    if (m_cnt <= 0) return;
+    for (int idx = tid; idx < 16 * 32; idx += 128) {
+        int m = idx >> 5;
+        int k8 = idx & 31;
+        uint4 z = {0, 0, 0, 0};
+        if (m < m_cnt) z = __ldg(reinterpret_cast<const uint4*>(hc_lr + (size_t)(m_base + m) * 256) + k8);
+        *reinterpret_cast<uint4*>(&s_lr[m][k8 * 8]) = z;
+    }
+    __syncthreads();
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> fc;
+    wmma::fill_fragment(fc, 0.0f);
+    const int s = wid;
+    const size_t base_row = (size_t)s * 2048 + d0;
+    const int r_loc = lane >> 1;
+    const int c_half = (lane & 1) * 8;
+    const int8_t* w_row = up_w_i8 + (base_row + r_loc) * 256 + c_half;
+    for (int k0 = 0; k0 < 256; k0 += 16) {
+        uint2 wi = __ldg(reinterpret_cast<const uint2*>(w_row + k0));
+        __half2 h0, h1, h2, h3;
+        lucy_i8x4_to_h2x2(wi.x, h0, h1);
+        lucy_i8x4_to_h2x2(wi.y, h2, h3);
+        __half2* dst = reinterpret_cast<__half2*>(&sm.w[s][r_loc][c_half]);
+        dst[0] = h0; dst[1] = h1; dst[2] = h2; dst[3] = h3;
+        __syncwarp();
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+        wmma::load_matrix_sync(fa, &s_lr[0][k0], 264);
+        wmma::load_matrix_sync(fb, &sm.w[s][0][0], 24);
+        wmma::mma_sync(fc, fa, fb, fc);
+        __syncwarp();
+    }
+    __syncthreads();
+    wmma::store_matrix_sync(&sm.c[s][0][0], fc, 16, wmma::mem_row_major);
+    __syncthreads();
+    for (int idx = tid; idx < m_cnt * 16; idx += 128) {
+        int m = idx >> 4;
+        int dl = idx & 15;
+        int d = d0 + dl;
+        float mixed = 0.0f;
+        #pragma unroll
+        for (int ss = 0; ss < 4; ++ss) {
+            float sc = __half2float(__ldg(&up_w_sc[(size_t)ss * 2048 + d]));
+            float a = sm.c[ss][m][dl] * sc;
+            float g = 1.0f / (1.0f + __expf(-a));
+            mixed = fmaf(g, __half2float(hnorm[((size_t)(m_base + m) * 4 + ss) * 2048 + d]), mixed);
+        }
+        mixed_out[(size_t)(m_base + m) * 2048 + d] = __float2half(mixed * 0.25f);
+    }
+}
 #endif
 
 template <int TM>
@@ -721,7 +791,12 @@ v100_status_t v100_sm70_w8a16_hc_up_mix_2048_multim_f16(
         case 6: sm70_w8a16_hc_up_mix_2048_hmma_kernel<6><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
         case 7: sm70_w8a16_hc_up_mix_2048_hmma_kernel<7><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
         case 8: sm70_w8a16_hc_up_mix_2048_hmma_kernel<8><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        default: return V100_ERR_CUDA;
+        default:
+            if (M >= 9 && M <= 64) {
+                dim3 gb(128, (M + 15) >> 4);
+                sm70_w8a16_hc_up_mix_2048_hmma_batch_kernel<<<gb, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out, M);
+            } else return V100_ERR_CUDA;
+            break;
     }
 #else
     dim3 g(2048 / 4, 1);
@@ -1148,7 +1223,7 @@ __global__ void sm70_p2p128_hc_inject_2048_smallm_graph_kernel(
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
     __shared__ uint32_t s_seq;
 #endif
-    __shared__ float s_iw[64];
+    __shared__ float s_iw[256];
     const int tid = threadIdx.x;
     if (tid == 0) {
         uint32_t seq = *d_ar_seq;
@@ -1172,9 +1247,9 @@ __global__ void sm70_p2p128_hc_inject_2048_smallm_graph_kernel(
 #endif
         }
     }
-    if (tid < M * 4) {
-        float rw = __half2float(inject_raw[tid]) * 0.25f;
-        s_iw[tid] = 2.0f / (1.0f + __expf(-rw));
+    for (int i = tid; i < M * 4; i += blockDim.x) {
+        float rw = __half2float(inject_raw[i]) * 0.25f;
+        s_iw[i] = 2.0f / (1.0f + __expf(-rw));
     }
     __syncthreads();
     const int m_step = blockDim.x >> 8;
@@ -1231,11 +1306,11 @@ __global__ void sm60_hc_inject_2048_smallm_pure_kernel(
     const __half* const* __restrict__ peer_srcs,
     int32_t M, int32_t world_size
 ) {
-    __shared__ float s_iw[128];
+    __shared__ float s_iw[256];
     const int tid = threadIdx.x;
-    if (tid < M * 4) {
-        float rw = __half2float(inject_raw[tid]) * 0.25f;
-        s_iw[tid] = 2.0f / (1.0f + expf(-rw));
+    for (int i = tid; i < M * 4; i += blockDim.x) {
+        float rw = __half2float(inject_raw[i]) * 0.25f;
+        s_iw[i] = 2.0f / (1.0f + expf(-rw));
     }
     __syncthreads();
     for (int m = 0; m < M; ++m) {
