@@ -225,13 +225,60 @@ fn read_i64_vec(map: &HashMap<String, TensorLoc>, key: &str) -> Result<Vec<i64>,
     Ok(out)
 }
 
+#[cfg(unix)]
+struct PleMmap {
+    ptr: *const u8,
+    len: usize,
+}
+#[cfg(unix)]
+unsafe impl Send for PleMmap {}
+#[cfg(unix)]
+unsafe impl Sync for PleMmap {}
+#[cfg(unix)]
+impl PleMmap {
+    fn map_file(f: &File) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
+        }
+        let len = f.metadata().ok()?.len() as usize;
+        if len == 0 { return None; }
+        let p = unsafe { mmap(std::ptr::null_mut(), len, 1 /* PROT_READ */, 2 /* MAP_PRIVATE */, f.as_raw_fd(), 0) };
+        if p.is_null() || (p as isize) == -1 { return None; }
+        Some(Self { ptr: p as *const u8, len })
+    }
+    #[inline(always)]
+    fn slice(&self, off: usize, n: usize) -> Option<&[u8]> {
+        if off.checked_add(n)? <= self.len {
+            Some(unsafe { std::slice::from_raw_parts(self.ptr.add(off), n) })
+        } else {
+            None
+        }
+    }
+}
+#[cfg(unix)]
+impl Drop for PleMmap {
+    fn drop(&mut self) {
+        extern "C" {
+            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+        }
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe { munmap(self.ptr as *mut std::ffi::c_void, self.len); }
+        }
+    }
+}
+
 struct HostPleTable35 {
     multipliers: [i64; 3],
     vocab_sizes: [i64; PLE_NGRAM_HEADS],
     offsets: [i64; PLE_NGRAM_HEADS],
-    weight_scale: f32,
+    fp8_lut: [u16; 256],
     shard_locs: Vec<TensorLoc>,
     shard_files: Vec<File>,
+    #[cfg(unix)]
+    mmaps: Vec<PleMmap>,
+    #[cfg(unix)]
+    shard_mmap_idx: Vec<Option<usize>>,
 }
 
 impl HostPleTable35 {
@@ -244,6 +291,11 @@ impl HostPleTable35 {
         let mut multipliers = [0i64; 3]; multipliers.copy_from_slice(&m_v);
         let mut vocab_sizes = [0i64; PLE_NGRAM_HEADS]; vocab_sizes.copy_from_slice(&vs_v);
         let mut offsets = [0i64; PLE_NGRAM_HEADS]; offsets.copy_from_slice(&off_v);
+        let weight_scale = ws_v[0];
+        let mut fp8_lut = [0u16; 256];
+        for b in 0..256usize {
+            fp8_lut[b] = f32_to_f16_u16(fp8_e4m3_to_f32(b as u8) * weight_scale);
+        }
         let mut shard_locs = Vec::with_capacity(PLE_SHARDS);
         for s in 0..PLE_SHARDS {
             let k = format!("{}.ngram_embedding.shard_{}.weight", pref, s);
@@ -251,7 +303,40 @@ impl HostPleTable35 {
         }
         let mut shard_files = Vec::with_capacity(shard_locs.len());
         for loc in &shard_locs { shard_files.push(File::open(&loc.file).map_err(|e| e.to_string())?); }
-        Ok(Self { multipliers, vocab_sizes, offsets, weight_scale: ws_v[0], shard_locs, shard_files })
+        #[cfg(unix)]
+        let (mmaps, shard_mmap_idx) = {
+            let mut mmaps: Vec<PleMmap> = Vec::new();
+            let mut path_to_idx: HashMap<PathBuf, Option<usize>> = HashMap::new();
+            let mut shard_mmap_idx: Vec<Option<usize>> = Vec::with_capacity(shard_locs.len());
+            for (si, loc) in shard_locs.iter().enumerate() {
+                let midx = *path_to_idx.entry(loc.file.clone()).or_insert_with(|| {
+                    PleMmap::map_file(&shard_files[si]).map(|mm| {
+                        let idx = mmaps.len();
+                        mmaps.push(mm);
+                        idx
+                    })
+                });
+                shard_mmap_idx.push(midx);
+            }
+            (mmaps, shard_mmap_idx)
+        };
+        Ok(Self {
+            multipliers, vocab_sizes, offsets, fp8_lut, shard_locs, shard_files,
+            #[cfg(unix)] mmaps,
+            #[cfg(unix)] shard_mmap_idx,
+        })
+    }
+
+    #[inline]
+    fn advance_prev2(prev2: &mut [i64; 2], input_ids: &[i64]) {
+        let n = input_ids.len();
+        if n >= 2 {
+            prev2[0] = input_ids[n - 2];
+            prev2[1] = input_ids[n - 1];
+        } else if n == 1 {
+            prev2[0] = prev2[1];
+            prev2[1] = input_ids[0];
+        }
     }
 
     fn lookup_sequence(&self, prev2: &mut [i64; 2], input_ids: &[i64]) -> Result<Vec<u16>, String> {
@@ -272,6 +357,7 @@ impl HostPleTable35 {
         };
         let mut out = vec![0u16; input_ids.len() * H];
         let mut row_buf = [0u8; PLE_HEAD_DIM];
+        let lut = &self.fp8_lut;
         for (ti, pos) in (2..total).enumerate() {
             let t0 = shift_at(pos, 0); let t1 = shift_at(pos, 1); let t2 = shift_at(pos, 2);
             let mix2 = t0.wrapping_mul(self.multipliers[0]) ^ t1.wrapping_mul(self.multipliers[1]);
@@ -282,10 +368,19 @@ impl HostPleTable35 {
                 let shard_id = gid / PLE_SHARD_ROWS;
                 let local_row = gid % PLE_SHARD_ROWS;
                 let byte_off = self.shard_locs[shard_id].data_start + (local_row * PLE_HEAD_DIM) as u64;
-                self.shard_files[shard_id].read_exact_at(&mut row_buf, byte_off).map_err(|e| e.to_string())?;
                 let dst = &mut out[ti * H + h_idx * PLE_HEAD_DIM..ti * H + (h_idx + 1) * PLE_HEAD_DIM];
+                #[cfg(unix)]
+                if let Some(midx) = self.shard_mmap_idx[shard_id] {
+                    if let Some(src_bytes) = self.mmaps[midx].slice(byte_off as usize, PLE_HEAD_DIM) {
+                        for d in 0..PLE_HEAD_DIM {
+                            dst[d] = lut[src_bytes[d] as usize];
+                        }
+                        continue;
+                    }
+                }
+                self.shard_files[shard_id].read_exact_at(&mut row_buf, byte_off).map_err(|e| e.to_string())?;
                 for d in 0..PLE_HEAD_DIM {
-                    dst[d] = f32_to_f16_u16(fp8_e4m3_to_f32(row_buf[d]) * self.weight_scale);
+                    dst[d] = lut[row_buf[d] as usize];
                 }
             }
         }
@@ -380,6 +475,15 @@ mod cuda_impl {
         fn v100_sm70_dflash2_dyn_conv_f32_add_f32(x: *const f32, dyn_p: *const f32, base: *const c_void, res: *mut f32, b: i32, h: i32, gs: i32, dyn_stride: i32, dyn_off: i32, st: *mut c_void) -> i32;
         fn v100_sm70_dflash2_swiglu_f16(gate: *const c_void, up: *const c_void, out: *mut c_void, n: i32, st: *mut c_void) -> i32;
         fn v100_sm70_dflash2_topk16_mapped_f16(logits: *const c_void, v: i32, vmap: *const i32, part_v: *mut f32, part_i: *mut i32, top_v: *mut f32, top_i: *mut i32, b: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_rmsnorm_f16_to_f16(x: *const c_void, w: *const c_void, y: *mut c_void, b: i32, h: i32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_t1_prep_f16(h_f32: *const f32, mtp_hid: *const c_void, norm1: *const c_void, norm2: *const c_void, cat_out: *mut c_void, c_loc: i32, b_blk: i32, h: i32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_t1_add_f16_to_f32(h_f32: *mut f32, delta: *const c_void, c_loc: i32, b_blk: i32, h: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_dyn_conv_f16_to_f16(x: *const c_void, dyn_p: *const c_void, base: *const c_void, out: *mut c_void, c_loc: i32, b_blk: i32, h: i32, gs: i32, dyn_stride: i32, dyn_off: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_dyn_conv_f16_add_f32(x: *const c_void, dyn_p: *const c_void, base: *const c_void, res: *mut f32, c_loc: i32, b_blk: i32, h: i32, gs: i32, dyn_stride: i32, dyn_off: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_qk_norm_rope_batch_f16(qk: *mut c_void, nw: *const c_void, c_loc: i32, b_blk: i32, nh: i32, hd: i32, d_meta: *const i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_attn_ring_batch_f16(q: *const c_void, kc: *const c_void, vc: *const c_void, kn: *const c_void, vn: *const c_void, out: *mut c_void, c_loc: i32, b_blk: i32, d_meta: *const i32, win: i32, nh: i32, nkv: i32, hd: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_gather_pred_rows_f16(src: *const c_void, dst: *mut c_void, c_loc: i32, b_blk: i32, h: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_kv_write_ring_batch_f16(k_in: *const c_void, v_in: *const c_void, k_norm: *const c_void, kc_all: *mut c_void, vc_all: *mut c_void, d_slots: *const i32, d_pos: *const i32, n_tok: i32, win: i32, nkv: i32, hd: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
         fn v100_sm70_gdn_conv1d_silu_prefill_f16(qi: *const c_void, cs: *mut c_void, cw: *const c_void, qo: *mut c_void, s: i32, c: i32, st: *mut c_void) -> i32;
         fn v100_sm70_gdn_ab_batch_f16(x: *const c_void, wa: *const c_void, wb: *const c_void, al: *const f32, db: *const f32, dec: *mut f32, beta: *mut f32, b: i32, nvh: i32, dim: i32, st: *mut c_void) -> i32;
         fn v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(qo: *const c_void, zb: *const c_void, dec: *const f32, beta: *const f32, nw: *const c_void, st32: *mut f32, out: *mut c_void, s: i32, nkh: i32, nvh: i32, st: *mut c_void) -> i32;
@@ -1230,7 +1334,7 @@ mod cuda_impl {
                     if n_accept < k_draft {
                         ple_prev2 = ple_p2_snap;
                         let keep_m = (n_accept + 1) as i32;
-                        let _ = ple_host.lookup_sequence(&mut ple_prev2, &cand[0..=n_accept])?;
+                        HostPleTable35::advance_prev2(&mut ple_prev2, &cand[0..=n_accept]);
                         unsafe {
                             v100_sm70_memcpy_d2d(d_ple_conv_st, d_ple_conv_snap, 9 * HC_H * 2, st);
                             if let Some(ple) = &layers[PLE_LAYER].ple {
@@ -1352,7 +1456,7 @@ mod cuda_impl {
         let ring = P2pRing { s0, s1, flags: fl, done_flags: df };
         let bar = Arc::new(Barrier::new(2));
         let argmax_slots: Arc<Vec<[AtomicU64; 2]>> = Arc::new(
-            (0..max_slots.max(64)).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect()
+            (0..max_slots.max(128)).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect()
         );
         let topk_slots: Arc<Vec<[[AtomicU64; 16]; 2]>> = Arc::new(
             (0..max_slots).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)))).collect()
@@ -1409,6 +1513,7 @@ mod cuda_impl {
         let use_dflash2 = dflash2_dir.is_some();
         let df_map: Option<Arc<HashMap<String, TensorLoc>>> = if let Some(ref dd) = dflash2_dir { Some(Arc::new(index_model_dir(std::path::Path::new(dd))?)) } else { None };
         let df_drafts_shared: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let bdf_drafts_shared: Arc<Mutex<Vec<Vec<i64>>>> = Arc::new(Mutex::new(vec![Vec::new(); 16]));
         let graph_cap_flags: Arc<[std::sync::atomic::AtomicU32; 2]> = Arc::new([std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]);
         for r in 0..2 {
             let map = Arc::clone(&map);
@@ -1430,6 +1535,7 @@ mod cuda_impl {
             let dflash2_dir = dflash2_dir.clone();
             let df_map = df_map.as_ref().map(Arc::clone);
             let df_drafts_shared = Arc::clone(&df_drafts_shared);
+            let bdf_drafts_shared = Arc::clone(&bdf_drafts_shared);
             let graph_cap_flags = Arc::clone(&graph_cap_flags);
             let bind_s = bind_owned.clone();
             let model_s = model_owned.clone();
@@ -1648,19 +1754,19 @@ mod cuda_impl {
                     if fidx.tensors.contains_key("output.weight") {
                         let lm_full = fidx.read_q8_0_as_f16("output.weight")?;
                         let sh = slice_rows_u16(&lm_full, H, r * vocab_rank, vocab_rank);
-                        if r == 0 && use_dflash2 { lm_full_r0 = Some(lm_full); }
+                        if use_dflash2 { lm_full_r0 = Some(lm_full); }
                         sh
                     } else {
                         let lm_full = read_f16_u16_vec(&map, "lm_head.weight")?;
                         let sh = slice_rows_u16(&lm_full, H, r * vocab_rank, vocab_rank);
-                        if r == 0 && use_dflash2 { lm_full_r0 = Some(lm_full); }
+                        if use_dflash2 { lm_full_r0 = Some(lm_full); }
                         sh
                     }
                 } else {
                     let lm_full = read_f16_u16_vec(&map, "lm_head.weight")?;
                     let mut sh = slice_rows_u16(&lm_full, H, r * vocab_rank, vocab_rank);
                     maybe_merge_lm_head_lora_shard(&mut sh, r * vocab_rank, vocab_rank, H)?;
-                    if r == 0 && use_dflash2 { lm_full_r0 = Some(lm_full); }
+                    if use_dflash2 { lm_full_r0 = Some(lm_full); }
                     sh
                 };
                 let lm_head = upload_w8a16(&lm_sh, vocab_rank, H, st)?;
@@ -1676,15 +1782,18 @@ mod cuda_impl {
                     fc: W8Mat, hidden_norm: *mut c_void, norm: *mut c_void, hp_w: W8Mat,
                     t1_norm1: *mut c_void, t1_norm2: *mut c_void, t1_fc: Option<W8Mat>,
                     has_t1: bool,
-                    d_t1_cat: *mut c_void, d_mtp_hid_f32: *mut f32,
-                    d_t1_delta_f32: *mut f32, d_t1_delta_f16: *mut c_void,
+                    d_t1_cat: *mut c_void, d_t1_delta_f16: *mut c_void, d_mtp_hid_save: *mut c_void,
                     layers: Vec<DfLayer>,
                     kc: Vec<*mut c_void>, vc: Vec<*mut c_void>,
-                    d_tap: *mut c_void, d_ctx_f32: *mut f32, d_ctx_hn: *mut c_void,
+                    d_tap: *mut c_void, d_tap_compact: *mut c_void, d_tap_idx: *mut i32,
+                    d_ctx_f16: *mut c_void, d_ctx_hn: *mut c_void,
+                    d_ctx_k: *mut c_void, d_ctx_v: *mut c_void,
+                    d_ctx_slots: *mut i32, d_ctx_pos: *mut i32,
                     d_h: *mut c_void, d_h_f32: *mut f32, d_x: *mut c_void, d_x2: *mut c_void,
-                    d_dyn_f32: *mut f32, d_q: *mut c_void, d_kn: *mut c_void, d_vn: *mut c_void,
-                    d_ao: *mut c_void, d_o_f32: *mut f32,
-                    d_mid: *mut c_void, d_out: *mut c_void, d_hp: *mut c_void,
+                    d_dyn_f16: *mut c_void, d_q: *mut c_void, d_kn: *mut c_void, d_vn: *mut c_void,
+                    d_ao: *mut c_void, d_o_f16: *mut c_void,
+                    d_gate: *mut c_void, d_up: *mut c_void, d_mid: *mut c_void,
+                    d_out: *mut c_void, d_pred_in: *mut c_void, d_hp: *mut c_void,
                     head_64k: W8Mat, d_vocab_map: *mut i32, vocab_n: i32,
                     d_df_logits: *mut c_void, d_part_v: *mut f32, d_part_i: *mut i32,
                     d_top_v: *mut f32, d_top_i: *mut i32, d_meta: *mut i32,
@@ -1694,7 +1803,10 @@ mod cuda_impl {
                 const DF_B: usize = 8;
                 const DF_K: usize = 7;
                 const DF_MASK_ID: i64 = 248077;
-                let df_state: Option<DfState> = if use_dflash2 && r == 0 {
+                const BDF_MAX_C_LOC: usize = 8;
+                const BDF_MAX_N: usize = BDF_MAX_C_LOC * DF_B;
+                const BDF_MAX_PRED: usize = BDF_MAX_C_LOC * (DF_B - 2);
+                let df_state: Option<DfState> = if use_dflash2 {
                     let dm = df_map.as_ref().unwrap();
                     let dd = dflash2_dir.as_deref().unwrap();
                     let fc = upload_w8a16(&read_f16_u16_vec(dm, "fc.weight")?, H, 5 * H, st)?;
@@ -1738,8 +1850,8 @@ mod cuda_impl {
                             up: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.mlp.up_proj.weight", p))?, 6144, H, st)?,
                             down: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.mlp.down_proj.weight", p))?, H, 6144, st)?,
                         });
-                        kc.push(dev_alloc(DF_MAX_CTX * 256 * 2)?);
-                        vc.push(dev_alloc(DF_MAX_CTX * 256 * 2)?);
+                        kc.push(dev_alloc(max_slots * DF_MAX_CTX * 256 * 2)?);
+                        vc.push(dev_alloc(max_slots * DF_MAX_CTX * 256 * 2)?);
                     }
                     let vfile1 = format!("{}/qwen4_ko_vocab64k_ids.txt", dd);
                     let vfile2 = format!("{}/vocab64k_ko_en.txt", dd);
@@ -1760,65 +1872,129 @@ mod cuda_impl {
                     let head_64k = upload_w8a16(&h64, vmap.len(), H, st)?;
                     let d_vocab_map = dev_alloc(vmap.len() * 4)? as *mut i32;
                     unsafe { v100_sm70_memcpy_h2d(d_vocab_map as *mut c_void, vmap.as_ptr() as *const c_void, vmap.len() * 4, st); }
-                    let max_tap = 512usize.max(DF_B);
-                    let n_part = ((vmap.len() + 255) / 256).max(1);
-                    eprintln!("[Lucy 35B TP2 DMTP-v4] Loaded 5-layer drafter from {} (vocab_n={}, t1_cond={}, max_ctx={})", dd, vocab_n, has_t1, DF_MAX_CTX);
+                    let max_tap = chunk_cap.max(128);
+                    if r == 0 {
+                        eprintln!("[Lucy 35B TP2 DMTP-v4] Loaded 5-layer drafter on both ranks from {} (vocab_n={}, t1_cond={}, win={}, slots={})", dd, vocab_n, has_t1, DF_MAX_CTX, max_slots);
+                    }
                     Some(DfState {
                         fc, hidden_norm, norm, hp_w, t1_norm1, t1_norm2, t1_fc, has_t1,
-                        d_t1_cat: dev_alloc(2 * H * 2)?,
-                        d_mtp_hid_f32: dev_alloc(H * 4)? as *mut f32,
-                        d_t1_delta_f32: dev_alloc(H * 4)? as *mut f32,
-                        d_t1_delta_f16: dev_alloc(H * 2)?,
+                        d_t1_cat: dev_alloc(BDF_MAX_C_LOC * 2 * H * 2)?,
+                        d_t1_delta_f16: dev_alloc(BDF_MAX_C_LOC * H * 2)?,
+                        d_mtp_hid_save: dev_alloc(BDF_MAX_C_LOC * H * 2)?,
                         layers: df_layers, kc, vc,
                         d_tap: dev_alloc(max_tap * 5 * H * 2)?,
-                        d_ctx_f32: dev_alloc(max_tap * H * 4)? as *mut f32,
+                        d_tap_compact: dev_alloc(128 * 5 * H * 2)?,
+                        d_tap_idx: dev_alloc(128 * 4)? as *mut i32,
+                        d_ctx_f16: dev_alloc(max_tap * H * 2)?,
                         d_ctx_hn: dev_alloc(max_tap * H * 2)?,
-                        d_h: dev_alloc(DF_B * H * 2)?,
-                        d_h_f32: dev_alloc(DF_B * H * 4)? as *mut f32,
-                        d_x: dev_alloc(DF_B * H * 2)?,
-                        d_x2: dev_alloc(DF_B * H * 2)?,
-                        d_dyn_f32: dev_alloc(DF_B * 512 * 4)? as *mut f32,
-                        d_q: dev_alloc(DF_B * 2048 * 2)?,
-                        d_kn: dev_alloc(DF_B * 256 * 2)?,
-                        d_vn: dev_alloc(DF_B * 256 * 2)?,
-                        d_ao: dev_alloc(DF_B * 2048 * 2)?,
-                        d_o_f32: dev_alloc(DF_B * H * 4)? as *mut f32,
-                        d_mid: dev_alloc(DF_B * 6144 * 2)?,
-                        d_out: dev_alloc(DF_B * H * 2)?,
-                        d_hp: dev_alloc(DF_K * 256 * 2)?,
+                        d_ctx_k: dev_alloc(max_tap * 256 * 2)?,
+                        d_ctx_v: dev_alloc(max_tap * 256 * 2)?,
+                        d_ctx_slots: dev_alloc(max_tap * 4)? as *mut i32,
+                        d_ctx_pos: dev_alloc(max_tap * 4)? as *mut i32,
+                        d_h: dev_alloc(BDF_MAX_N * H * 2)?,
+                        d_h_f32: dev_alloc(BDF_MAX_N * H * 4)? as *mut f32,
+                        d_x: dev_alloc(BDF_MAX_N * H * 2)?,
+                        d_x2: dev_alloc(BDF_MAX_N * H * 2)?,
+                        d_dyn_f16: dev_alloc(BDF_MAX_N * 512 * 2)?,
+                        d_q: dev_alloc(BDF_MAX_N * 2048 * 2)?,
+                        d_kn: dev_alloc(BDF_MAX_N * 256 * 2)?,
+                        d_vn: dev_alloc(BDF_MAX_N * 256 * 2)?,
+                        d_ao: dev_alloc(BDF_MAX_N * 2048 * 2)?,
+                        d_o_f16: dev_alloc(BDF_MAX_N * H * 2)?,
+                        d_gate: dev_alloc(BDF_MAX_N * 6144 * 2)?,
+                        d_up: dev_alloc(BDF_MAX_N * 6144 * 2)?,
+                        d_mid: dev_alloc(BDF_MAX_N * 6144 * 2)?,
+                        d_out: dev_alloc(BDF_MAX_N * H * 2)?,
+                        d_pred_in: dev_alloc(BDF_MAX_PRED * H * 2)?,
+                        d_hp: dev_alloc(BDF_MAX_PRED * 256 * 2)?,
                         head_64k, d_vocab_map, vocab_n,
-                        d_df_logits: dev_alloc(DF_K * vmap.len() * 2)?,
-                        d_part_v: dev_alloc(DF_K * n_part * 16 * 4)? as *mut f32,
-                        d_part_i: dev_alloc(DF_K * n_part * 16 * 4)? as *mut i32,
-                        d_top_v: dev_alloc(DF_K * 16 * 4)? as *mut f32,
-                        d_top_i: dev_alloc(DF_K * 16 * 4)? as *mut i32,
-                        d_meta: dev_alloc(16)? as *mut i32,
+                        d_df_logits: dev_alloc(BDF_MAX_PRED * vmap.len() * 2)?,
+                        d_part_v: dev_alloc(BDF_MAX_PRED * 16 * 16 * 4)? as *mut f32,
+                        d_part_i: dev_alloc(BDF_MAX_PRED * 16 * 16 * 4)? as *mut i32,
+                        d_top_v: dev_alloc(BDF_MAX_PRED * 16 * 4)? as *mut f32,
+                        d_top_i: dev_alloc(BDF_MAX_PRED * 16 * 4)? as *mut i32,
+                        d_meta: dev_alloc(BDF_MAX_C_LOC * 4 * 4)? as *mut i32,
                         sel_a, sel_b,
                     })
                 } else { None };
-                let mut df_kv_owner: Option<usize> = None;
-                let mut df_ctx_len: usize = 0;
-                let mut df_graphs: std::collections::HashMap<usize, Option<*mut c_void>> = std::collections::HashMap::new();
-                let mut df_graph_warmed: std::collections::HashSet<usize> = std::collections::HashSet::new();
-                let df_append_ctx = |df: &DfState, n_tok: usize, pos_start: usize| {
-                    if n_tok == 0 || pos_start + n_tok > DF_MAX_CTX { return; }
+                let mut df_slot_ctx_start: Vec<usize> = vec![usize::MAX; max_slots];
+                let mut df_slot_ctx_end: Vec<usize> = vec![0; max_slots];
+                let mut bdf_graphs: std::collections::HashMap<usize, Option<*mut c_void>> = std::collections::HashMap::new();
+                let mut bdf_graph_warmed: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+                let df_append_ctx_ring = |df: &DfState, tap_src: *const c_void, slots_v: &[i32], pos_v: &[i32]| {
+                    let n_tok = slots_v.len();
+                    if n_tok == 0 || n_tok > chunk_cap { return; }
                     let nt = n_tok as i32;
                     unsafe {
-                        v100_sm70_w8a16_linear_f32_out(df.d_tap, df.fc.i8p, df.fc.sc, df.d_ctx_f32, nt, H as i32, (5 * H) as i32, st);
-                        v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_ctx_f32, df.hidden_norm, df.d_ctx_hn, nt, H as i32, RMS_EPS, st);
+                        v100_sm70_memcpy_h2d(df.d_ctx_slots as *mut c_void, slots_v.as_ptr() as *const c_void, n_tok * 4, st);
+                        v100_sm70_memcpy_h2d(df.d_ctx_pos as *mut c_void, pos_v.as_ptr() as *const c_void, n_tok * 4, st);
+                        v100_sm70_w8a16_linear_f16(tap_src, df.fc.i8p, df.fc.sc, df.d_ctx_f16, nt, H as i32, (5 * H) as i32, st);
+                        v100_sm70_bdf_rmsnorm_f16_to_f16(df.d_ctx_f16, df.hidden_norm, df.d_ctx_hn, nt, H as i32, RMS_EPS, st);
                         for dl in 0..5 {
-                            let off = pos_start * 256 * 2;
-                            let kdst = (df.kc[dl] as *mut u8).add(off) as *mut c_void;
-                            let vdst = (df.vc[dl] as *mut u8).add(off) as *mut c_void;
                             if n_tok <= 8 {
-                                v100_sm70_w8a16_dual_linear_f16(df.d_ctx_hn, df.layers[dl].k_proj.i8p, df.layers[dl].k_proj.sc, kdst, 256, df.layers[dl].v_proj.i8p, df.layers[dl].v_proj.sc, vdst, 256, nt, H as i32, st);
+                                v100_sm70_w8a16_dual_linear_f16(df.d_ctx_hn, df.layers[dl].k_proj.i8p, df.layers[dl].k_proj.sc, df.d_ctx_k, 256, df.layers[dl].v_proj.i8p, df.layers[dl].v_proj.sc, df.d_ctx_v, 256, nt, H as i32, st);
                             } else {
-                                v100_sm70_w8a16_linear_f16(df.d_ctx_hn, df.layers[dl].k_proj.i8p, df.layers[dl].k_proj.sc, kdst, nt, 256, H as i32, st);
-                                v100_sm70_w8a16_linear_f16(df.d_ctx_hn, df.layers[dl].v_proj.i8p, df.layers[dl].v_proj.sc, vdst, nt, 256, H as i32, st);
+                                v100_sm70_w8a16_linear_f16(df.d_ctx_hn, df.layers[dl].k_proj.i8p, df.layers[dl].k_proj.sc, df.d_ctx_k, nt, 256, H as i32, st);
+                                v100_sm70_w8a16_linear_f16(df.d_ctx_hn, df.layers[dl].v_proj.i8p, df.layers[dl].v_proj.sc, df.d_ctx_v, nt, 256, H as i32, st);
                             }
-                            v100_sm70_dflash2_qk_norm_rope_f16(kdst, df.layers[dl].k_norm, nt, 2, 128, pos_start as i32, 10_000_000.0, RMS_EPS, st);
+                            v100_sm70_bdf_kv_write_ring_batch_f16(
+                                df.d_ctx_k, df.d_ctx_v, df.layers[dl].k_norm,
+                                df.kc[dl], df.vc[dl],
+                                df.d_ctx_slots, df.d_ctx_pos,
+                                nt, DF_MAX_CTX as i32, 2, 128, 10_000_000.0, RMS_EPS, st,
+                            );
                         }
                     }
+                };
+                let run_bdf_body = |df: &DfState, c_loc: usize| unsafe {
+                    let ci = c_loc as i32;
+                    let bi = (c_loc * DF_B) as i32;
+                    let m_pred_tot = (c_loc * (DF_B - 2)) as i32;
+                    v100_sm70_dflash2_f16_to_f32(df.d_h, df.d_h_f32, bi * H as i32, st);
+                    if let Some(t1_fc) = df.t1_fc { if df.has_t1 {
+                        v100_sm70_bdf_t1_prep_f16(df.d_h_f32, df.d_mtp_hid_save, df.t1_norm1, df.t1_norm2, df.d_t1_cat, ci, DF_B as i32, H as i32, RMS_EPS, st);
+                        v100_sm70_w8a16_linear_f16(df.d_t1_cat, t1_fc.i8p, t1_fc.sc, df.d_t1_delta_f16, ci, H as i32, (2 * H) as i32, st);
+                        v100_sm70_bdf_t1_add_f16_to_f32(df.d_h_f32, df.d_t1_delta_f16, ci, DF_B as i32, H as i32, st);
+                    } }
+                    for dl in 0..5 {
+                        let lyr = &df.layers[dl];
+                        v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, lyr.in_ln, df.d_x, bi, H as i32, RMS_EPS, st);
+                        v100_sm70_w8a16_linear_f16(df.d_x, lyr.ac_kp.i8p, lyr.ac_kp.sc, df.d_dyn_f16, bi, 512, H as i32, st);
+                        v100_sm70_bdf_dyn_conv_f16_to_f16(df.d_x, df.d_dyn_f16, lyr.ac_b0, df.d_x2, ci, DF_B as i32, H as i32, 16, 512, 0, st);
+                        if c_loc == 1 {
+                            v100_sm70_w8a16_triple_linear_f16(df.d_x2, lyr.q_proj.i8p, lyr.q_proj.sc, df.d_q, 2048, lyr.k_proj.i8p, lyr.k_proj.sc, df.d_kn, 256, lyr.v_proj.i8p, lyr.v_proj.sc, df.d_vn, 256, bi, H as i32, st);
+                        } else {
+                            v100_sm70_w8a16_linear_f16(df.d_x2, lyr.q_proj.i8p, lyr.q_proj.sc, df.d_q, bi, 2048, H as i32, st);
+                            v100_sm70_w8a16_linear_f16(df.d_x2, lyr.k_proj.i8p, lyr.k_proj.sc, df.d_kn, bi, 256, H as i32, st);
+                            v100_sm70_w8a16_linear_f16(df.d_x2, lyr.v_proj.i8p, lyr.v_proj.sc, df.d_vn, bi, 256, H as i32, st);
+                        }
+                        v100_sm70_bdf_qk_norm_rope_batch_f16(df.d_q, lyr.q_norm, ci, DF_B as i32, 16, 128, df.d_meta, 10_000_000.0, RMS_EPS, st);
+                        v100_sm70_bdf_qk_norm_rope_batch_f16(df.d_kn, lyr.k_norm, ci, DF_B as i32, 2, 128, df.d_meta, 10_000_000.0, RMS_EPS, st);
+                        v100_sm70_bdf_attn_ring_batch_f16(df.d_q, df.kc[dl], df.vc[dl], df.d_kn, df.d_vn, df.d_ao, ci, DF_B as i32, df.d_meta, DF_MAX_CTX as i32, 16, 2, 128, st);
+                        v100_sm70_w8a16_linear_f16(df.d_ao, lyr.o_proj.i8p, lyr.o_proj.sc, df.d_o_f16, bi, H as i32, 2048, st);
+                        v100_sm70_bdf_dyn_conv_f16_add_f32(df.d_o_f16, df.d_dyn_f16, lyr.ac_b1, df.d_h_f32, ci, DF_B as i32, H as i32, 16, 512, 256, st);
+                        v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, lyr.post_ln, df.d_x, bi, H as i32, RMS_EPS, st);
+                        v100_sm70_w8a16_linear_f16(df.d_x, lyr.mc_kp.i8p, lyr.mc_kp.sc, df.d_dyn_f16, bi, 512, H as i32, st);
+                        v100_sm70_bdf_dyn_conv_f16_to_f16(df.d_x, df.d_dyn_f16, lyr.mc_b0, df.d_x2, ci, DF_B as i32, H as i32, 16, 512, 0, st);
+                        if c_loc == 1 {
+                            v100_sm70_w8a16_shared_gate_up_swiglu_multim_f16(df.d_x2, lyr.gate.i8p, lyr.gate.sc, lyr.up.i8p, lyr.up.sc, df.d_mid, bi, 6144, H as i32, st);
+                        } else {
+                            v100_sm70_w8a16_linear_f16(df.d_x2, lyr.gate.i8p, lyr.gate.sc, df.d_gate, bi, 6144, H as i32, st);
+                            v100_sm70_w8a16_linear_f16(df.d_x2, lyr.up.i8p, lyr.up.sc, df.d_up, bi, 6144, H as i32, st);
+                            v100_sm70_dflash2_swiglu_f16(df.d_gate, df.d_up, df.d_mid, bi * 6144, st);
+                        }
+                        v100_sm70_w8a16_linear_f16(df.d_mid, lyr.down.i8p, lyr.down.sc, df.d_o_f16, bi, H as i32, 6144, st);
+                        v100_sm70_bdf_dyn_conv_f16_add_f32(df.d_o_f16, df.d_dyn_f16, lyr.mc_b1, df.d_h_f32, ci, DF_B as i32, H as i32, 16, 512, 256, st);
+                    }
+                    v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, df.norm, df.d_out, bi, H as i32, RMS_EPS, st);
+                    v100_sm70_bdf_gather_pred_rows_f16(df.d_out, df.d_pred_in, ci, DF_B as i32, H as i32, st);
+                    if c_loc == 1 {
+                        v100_sm70_w8a16_dual_linear_f16(df.d_pred_in, df.hp_w.i8p, df.hp_w.sc, df.d_hp, 256, df.head_64k.i8p, df.head_64k.sc, df.d_df_logits, df.vocab_n, m_pred_tot, H as i32, st);
+                    } else {
+                        v100_sm70_w8a16_linear_f16(df.d_pred_in, df.hp_w.i8p, df.hp_w.sc, df.d_hp, m_pred_tot, 256, H as i32, st);
+                        v100_sm70_w8a16_linear_f16(df.d_pred_in, df.head_64k.i8p, df.head_64k.sc, df.d_df_logits, m_pred_tot, df.vocab_n, H as i32, st);
+                    }
+                    v100_sm70_dflash2_topk16_mapped_f16(df.d_df_logits, df.vocab_n, df.d_vocab_map, df.d_part_v, df.d_part_i, df.d_top_v, df.d_top_i, m_pred_tot, st);
                 };
                 struct SrvMtpWeights {
                     norm_emb: *mut c_void, norm_hid: *mut c_void, fc_emb: W8Mat, fc_hid: W8Mat,
@@ -1958,8 +2134,10 @@ mod cuda_impl {
                 let d_gath_idx = dev_alloc(chunk_cap * TOP_K * 4)? as *mut i32;
                 let d_gath_w = dev_alloc(chunk_cap * TOP_K * 4)? as *mut f32;
                 const BMTP_MAX_KV: usize = 512;
-                const BMTP_MAX_M: usize = 64;
+                const BMTP_MAX_M: usize = 128;
                 let use_batch_mtp: bool = std::env::var("LUCY_BATCH_MTP").map(|v| v != "0").unwrap_or(true);
+                let use_batch_dflash2: bool = use_dflash2 && std::env::var("LUCY_BATCH_DFLASH2").map(|v| v != "0").unwrap_or(true);
+                let bdf_k_override: Option<usize> = std::env::var("LUCY_BDF_K").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v >= 1 && v <= DF_K);
                 let bmtp_k_override: Option<usize> = std::env::var("LUCY_BATCH_MTP_K").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v >= 1 && v <= 7);
                 let logit_cap = if use_batch_mtp && srv_mtp.is_some() && max_slots > 1 { max_slots.max(BMTP_MAX_M) } else { max_slots };
                 let d_logits = dev_alloc(logit_cap * vocab_rank * 2)?;
@@ -2052,7 +2230,7 @@ mod cuda_impl {
                 let mut bmtp_verify_graphs: HashMap<(usize, usize, i32), Option<*mut c_void>> = HashMap::new();
                 let mut bmtp_verify_warmed: HashMap<(usize, usize, i32), usize> = HashMap::new();
                 let d_ar_seq = dev_alloc(4)? as *mut u32;
-                const GQA_SPLITK_MAX_M: usize = 64;
+                const GQA_SPLITK_MAX_M: usize = 128;
                 const GQA_SPLITK_SPLITS: usize = 8;
                 let d_gqa_part_o = dev_alloc(GQA_SPLITK_MAX_M * GQA_NQH_RANK * GQA_SPLITK_SPLITS * GQA_HD * 4)?;
                 let d_gqa_part_m = dev_alloc(GQA_SPLITK_MAX_M * GQA_NQH_RANK * GQA_SPLITK_SPLITS * 4)?;
@@ -2594,7 +2772,90 @@ mod cuda_impl {
                 let mut pending_prefill: Option<PendingPrefill> = None;
                 let df_conf_thresh: f32 = std::env::var("LUCY_DF_CONF_THRESH").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.50);
                 let mut prefix_index = HostPrefixIndex::new(prefix_cfg, Arc::clone(&prefix_metrics));
+                struct DfRingSnap {
+                    ctx_start: usize,
+                    ctx_end: usize,
+                    kc: Vec<u16>,
+                    vc: Vec<u16>,
+                }
+                const DF_SNAP_MAX: usize = 512;
                 let mut rank_snapshots: HashMap<u64, RankSnapshot> = HashMap::new();
+                let mut df_snapshots: HashMap<u64, DfRingSnap> = HashMap::new();
+                let capture_df_snap = |slot: usize, df: &DfState, c_start: usize, c_end: usize| -> Option<DfRingSnap> {
+                    if c_start == usize::MAX || c_end <= c_start { return None; }
+                    let lo = c_start.max(c_end.saturating_sub(DF_SNAP_MAX)).max(c_end.saturating_sub(DF_MAX_CTX));
+                    let cnt = c_end - lo;
+                    if cnt == 0 { return None; }
+                    let mut kc = vec![0u16; 5 * cnt * 256];
+                    let mut vc = vec![0u16; 5 * cnt * 256];
+                    let r0 = lo % DF_MAX_CTX;
+                    let seg1 = (DF_MAX_CTX - r0).min(cnt);
+                    let seg2 = cnt - seg1;
+                    unsafe {
+                        for dl in 0..5 {
+                            let slot_base = slot * DF_MAX_CTX * 256 * 2;
+                            let dst_off = dl * cnt * 256;
+                            v100_sm70_memcpy_d2h(
+                                kc[dst_off..].as_mut_ptr() as *mut c_void,
+                                (df.kc[dl] as *const u8).add(slot_base + r0 * 256 * 2) as *const c_void,
+                                seg1 * 256 * 2, st,
+                            );
+                            v100_sm70_memcpy_d2h(
+                                vc[dst_off..].as_mut_ptr() as *mut c_void,
+                                (df.vc[dl] as *const u8).add(slot_base + r0 * 256 * 2) as *const c_void,
+                                seg1 * 256 * 2, st,
+                            );
+                            if seg2 > 0 {
+                                v100_sm70_memcpy_d2h(
+                                    kc[dst_off + seg1 * 256..].as_mut_ptr() as *mut c_void,
+                                    (df.kc[dl] as *const u8).add(slot_base) as *const c_void,
+                                    seg2 * 256 * 2, st,
+                                );
+                                v100_sm70_memcpy_d2h(
+                                    vc[dst_off + seg1 * 256..].as_mut_ptr() as *mut c_void,
+                                    (df.vc[dl] as *const u8).add(slot_base) as *const c_void,
+                                    seg2 * 256 * 2, st,
+                                );
+                            }
+                        }
+                    }
+                    Some(DfRingSnap { ctx_start: lo, ctx_end: c_end, kc, vc })
+                };
+                let restore_df_snap = |slot: usize, df: &DfState, ds: &DfRingSnap| {
+                    let cnt = ds.ctx_end.saturating_sub(ds.ctx_start);
+                    if cnt == 0 { return; }
+                    let r0 = ds.ctx_start % DF_MAX_CTX;
+                    let seg1 = (DF_MAX_CTX - r0).min(cnt);
+                    let seg2 = cnt - seg1;
+                    unsafe {
+                        for dl in 0..5 {
+                            let slot_base = slot * DF_MAX_CTX * 256 * 2;
+                            let src_off = dl * cnt * 256;
+                            v100_sm70_memcpy_h2d(
+                                (df.kc[dl] as *mut u8).add(slot_base + r0 * 256 * 2) as *mut c_void,
+                                ds.kc[src_off..].as_ptr() as *const c_void,
+                                seg1 * 256 * 2, st,
+                            );
+                            v100_sm70_memcpy_h2d(
+                                (df.vc[dl] as *mut u8).add(slot_base + r0 * 256 * 2) as *mut c_void,
+                                ds.vc[src_off..].as_ptr() as *const c_void,
+                                seg1 * 256 * 2, st,
+                            );
+                            if seg2 > 0 {
+                                v100_sm70_memcpy_h2d(
+                                    (df.kc[dl] as *mut u8).add(slot_base) as *mut c_void,
+                                    ds.kc[src_off + seg1 * 256..].as_ptr() as *const c_void,
+                                    seg2 * 256 * 2, st,
+                                );
+                                v100_sm70_memcpy_h2d(
+                                    (df.vc[dl] as *mut u8).add(slot_base) as *mut c_void,
+                                    ds.vc[src_off + seg1 * 256..].as_ptr() as *const c_void,
+                                    seg2 * 256 * 2, st,
+                                );
+                            }
+                        }
+                    }
+                };
                 let prefix_disk_dir = crate::host_prefix_cache::disk_vault_dir_from_env();
                 if r == 0 {
                     if let Some(ref d) = prefix_disk_dir {
@@ -2820,7 +3081,8 @@ mod cuda_impl {
                                     }
                                 } else if bmtp_state.is_some() && mtp_k > 0 && slots.len() >= 2 && slots.len() <= 16 {
                                     let c_now = slots.len();
-                                    let max_k_by_m = (BMTP_MAX_M / c_now).saturating_sub(1).min(mtp_k_max);
+                                    let max_k_lim = if use_batch_dflash2 { DF_K } else { mtp_k_max };
+                                    let max_k_by_m = (BMTP_MAX_M / c_now).saturating_sub(1).min(max_k_lim);
                                     let auto_k = {
                                         let (mut sn, mut sd) = (0.0f32, 0.0f32);
                                         for &si_i in &slots {
@@ -2829,10 +3091,18 @@ mod cuda_impl {
                                             }
                                         }
                                         let p_hat = if sd > 0.0 { sn / sd } else { 0.80 };
-                                        let hi_th = if c_now <= 8 { 0.62 } else { 0.78 };
-                                        if p_hat >= hi_th { 3 } else if p_hat >= 0.50 { 2 } else if (decode_round & 15) == 0 { 1 } else { 0 }
+                                        if use_batch_dflash2 {
+                                            if p_hat >= 0.68 { DF_K }
+                                            else if p_hat >= 0.55 { if c_now <= 4 { DF_K } else { 4 } }
+                                            else if p_hat >= 0.35 { 2 }
+                                            else if (decode_round & 15) == 0 { 2 }
+                                            else { 0 }
+                                        } else {
+                                            let hi_th = if c_now <= 8 { 0.62 } else { 0.78 };
+                                            if p_hat >= hi_th { 3 } else if p_hat >= 0.50 { 2 } else if (decode_round & 15) == 0 { 1 } else { 0 }
+                                        }
                                     };
-                                    let want_k = bmtp_k_override.unwrap_or(auto_k).min(max_k_by_m);
+                                    let want_k = if use_batch_dflash2 { bdf_k_override.or(bmtp_k_override).unwrap_or(auto_k) } else { bmtp_k_override.unwrap_or(auto_k) }.min(max_k_by_m);
                                     if want_k >= 1 {
                                         let mut eff_k = want_k;
                                         let mut all_ok = true;
@@ -2919,6 +3189,8 @@ mod cuda_impl {
                         StepCmd::RestoreFull { slot, restore_cache_id } => {
                             bmtp_kv_pos[slot] = 0;
                             bmtp_kv_last_pos[slot] = usize::MAX;
+                            df_slot_ctx_start[slot] = usize::MAX;
+                            df_slot_ctx_end[slot] = 0;
                             if !rank_snapshots.contains_key(&restore_cache_id) {
                                 if let Some(ref d) = prefix_disk_dir {
                                     if let Some(snap) = RankSnapshot::load_from_disk(d, restore_cache_id, r) {
@@ -2929,6 +3201,11 @@ mod cuda_impl {
                             }
                             if let Some(snap) = rank_snapshots.get(&restore_cache_id) {
                                 restore_slot_from_snapshot(slot, snap, &local_page_table);
+                            }
+                            if let (Some(ref df), Some(ds)) = (&df_state, df_snapshots.get(&restore_cache_id)) {
+                                restore_df_snap(slot, df, ds);
+                                df_slot_ctx_start[slot] = ds.ctx_start;
+                                df_slot_ctx_end[slot] = ds.ctx_end;
                             }
                             unsafe { v100_sm70_stream_sync(st); }
                             bar.wait();
@@ -3019,6 +3296,14 @@ mod cuda_impl {
                                     if let Some(snap) = rank_snapshots.get(&cid) {
                                         restore_slot_from_snapshot(slot, snap, &local_page_table);
                                     }
+                                    if let (Some(ref df), Some(ds)) = (&df_state, df_snapshots.get(&cid)) {
+                                        restore_df_snap(slot, df, ds);
+                                        df_slot_ctx_start[slot] = ds.ctx_start;
+                                        df_slot_ctx_end[slot] = ds.ctx_end;
+                                    } else {
+                                        df_slot_ctx_start[slot] = usize::MAX;
+                                        df_slot_ctx_end[slot] = 0;
+                                    }
                                 } else if is_first {
                                     let ple_slot = (d_ple_conv_st as *mut u8).add(slot * 9 * HC_H * 2) as *mut c_void;
                                     v100_sm70_memset_zero(ple_slot, 9 * HC_H * 2, st);
@@ -3050,7 +3335,7 @@ mod cuda_impl {
                                 }
                                 run_hc_mix(&lg.attn_hc, ci, true);
                                 if let Some(ref df) = df_state {
-                                    if clen <= 512 && (l == 20 || l == 24 || l == 28 || l == 32 || l == 36) {
+                                    if clen <= chunk_cap && (l == 20 || l == 24 || l == 28 || l == 32 || l == 36) {
                                         let tidx = (l - 20) / 4;
                                         unsafe { v100_sm70_df_tap_copy_f16(d_mixed, df.d_tap, ci, tidx as i32, H as i32, st); }
                                     }
@@ -3115,13 +3400,20 @@ mod cuda_impl {
                             }
                             if let Some(ref df) = df_state {
                                 if start_pos == 0 {
-                                    df_kv_owner = Some(slot); df_ctx_len = 0;
+                                    df_slot_ctx_start[slot] = 0;
+                                    df_slot_ctx_end[slot] = 0;
+                                } else if restore_cache_id.is_some() && df_slot_ctx_end[slot] != start_pos {
+                                    df_slot_ctx_start[slot] = start_pos;
+                                    df_slot_ctx_end[slot] = start_pos;
                                 }
-                                if clen <= 512 && df_kv_owner == Some(slot) && start_pos == df_ctx_len && start_pos + clen <= DF_MAX_CTX {
-                                    df_append_ctx(df, clen, start_pos);
-                                    df_ctx_len = start_pos + clen;
+                                if clen <= chunk_cap && df_slot_ctx_start[slot] != usize::MAX && start_pos == df_slot_ctx_end[slot] {
+                                    let sv: Vec<i32> = vec![slot as i32; clen];
+                                    let pv: Vec<i32> = (0..clen).map(|k| (start_pos + k) as i32).collect();
+                                    df_append_ctx_ring(df, df.d_tap, &sv, &pv);
+                                    df_slot_ctx_end[slot] = start_pos + clen;
                                 }
                             }
+                            let pending_df_snap = save_cache_id.and_then(|sid| df_state.as_ref().and_then(|df| capture_df_snap(slot, df, df_slot_ctx_start[slot], df_slot_ctx_end[slot]).map(|ds| (sid, ds))));
                             let pending_snap = save_cache_id.map(|sid| (sid, capture_slot_to_snapshot(slot, start_pos + clen, &local_page_table)));
                             if srv_mtp.is_some() && start_pos > 0 && mtp_kv_owner == Some(slot) && mtp_kv_pos == start_pos - 1 {
                                 unsafe { v100_sm70_memcpy_d2d(d_mtp_in_h, (d_last_hyper_slots as *const u8).add(slot * HC_H * 2) as *const c_void, HC_H * 2, st); }
@@ -3205,8 +3497,12 @@ mod cuda_impl {
                                     }
                                     rank_snapshots.insert(sid, snap);
                                 }
+                                if let Some((sid, ds)) = pending_df_snap {
+                                    df_snapshots.insert(sid, ds);
+                                }
                                 for eid in &evict_cache_ids {
                                     rank_snapshots.remove(eid);
+                                    df_snapshots.remove(eid);
                                     if let Some(ref d) = prefix_disk_dir {
                                         RankSnapshot::remove_from_disk(d, *eid, r);
                                     }
@@ -3318,8 +3614,12 @@ mod cuda_impl {
                                     }
                                     rank_snapshots.insert(sid, snap);
                                 }
+                                if let Some((sid, ds)) = pending_df_snap {
+                                    df_snapshots.insert(sid, ds);
+                                }
                                 for eid in &evict_cache_ids {
                                     rank_snapshots.remove(eid);
+                                    df_snapshots.remove(eid);
                                     if let Some(ref d) = prefix_disk_dir {
                                         RankSnapshot::remove_from_disk(d, *eid, r);
                                     }
@@ -3669,7 +3969,7 @@ mod cuda_impl {
                         }
                         StepCmd::DecodeMtp { slot, pos, cur_tok, ple_prev2, suf_drafts } => {
                             let mtp = srv_mtp.as_ref().unwrap();
-                            let step_use_df = use_dflash2 && suf_drafts.is_none() && (pos + DF_B <= DF_MAX_CTX);
+                            let step_use_df = use_dflash2 && suf_drafts.is_none();
                             let mtp_k: usize = if let Some(ref sv) = suf_drafts { sv.len().max(1).min(mtp_vm_cap.saturating_sub(1)) } else if step_use_df { DF_K.min(mtp_vm_cap.saturating_sub(1)) } else if use_adaptive_k && mtp_k_max >= 2 { adaptive_k.current_k.min(mtp_k_max) } else { mtp_k_max };
                             let mtp_vm: usize = 1 + mtp_k;
                             if mtp_kv_owner != Some(slot) || mtp_kv_pos + mtp_vm >= mtp.max_kv {
@@ -3812,83 +4112,50 @@ mod cuda_impl {
                             } else if step_use_df {
                                 let slot_last_h = unsafe { (d_last_hyper_slots as *const u8).add(slot * HC_H * 2) as *const c_void };
                                 let t1 = run_mtp_step_srv(cur_tok, slot_last_h, mtp_kv_pos, true, &mut ar_step) as i64;
-                                if let Some(ref df) = df_state {
+                                if r == 0 { if let Some(ref df) = df_state {
                                     let df_k_max = DF_K.min(mtp_vm_cap.saturating_sub(1));
-                                    let b = 1 + df_k_max;
-                                    let bi = b as i32;
                                     let m_pred = df_k_max - 1;
-                                    let lo = pos.saturating_sub(DF_MAX_CTX - 1);
-                                    let c_len = df_ctx_len.min(pos).saturating_sub(lo);
-                                    let mut h_in = Vec::with_capacity(b * H);
+                                    let has_ctx = df_slot_ctx_start[slot] <= pos && df_slot_ctx_end[slot] > df_slot_ctx_start[slot];
+                                    let lo = if has_ctx { df_slot_ctx_start[slot].max(pos.saturating_sub(DF_MAX_CTX - 1)) } else { pos };
+                                    let c_len = if has_ctx { df_slot_ctx_end[slot].min(pos).saturating_sub(lo) } else { 0 };
+                                    let mut h_in = Vec::with_capacity(DF_B * H);
                                     let cidx = (cur_tok as usize).min(VOCAB - 1);
                                     let t1idx = (t1 as usize).min(VOCAB - 1);
                                     h_in.extend_from_slice(&embed_host[cidx * H..(cidx + 1) * H]);
                                     h_in.extend_from_slice(&embed_host[t1idx * H..(t1idx + 1) * H]);
                                     let midx = (DF_MASK_ID as usize).min(VOCAB - 1);
-                                    for _ in 2..b { h_in.extend_from_slice(&embed_host[midx * H..(midx + 1) * H]); }
-                                    let mut top_v = vec![0.0f32; m_pred * 16];
-                                    let mut top_i = vec![0i32; m_pred * 16];
-                                    let mut hp_u16 = vec![0u16; m_pred * 256];
-                                    let meta_h: [i32; 3] = [pos as i32, c_len as i32, lo as i32];
+                                    for _ in 2..DF_B { h_in.extend_from_slice(&embed_host[midx * H..(midx + 1) * H]); }
+                                    let mut top_v = vec![0.0f32; (DF_B - 2) * 16];
+                                    let mut top_i = vec![0i32; (DF_B - 2) * 16];
+                                    let mut hp_u16 = vec![0u16; (DF_B - 2) * 256];
+                                    let meta_h: [i32; 4] = [slot as i32, pos as i32, c_len as i32, lo as i32];
                                     unsafe {
-                                        v100_sm70_memcpy_h2d(df.d_meta as *mut c_void, meta_h.as_ptr() as *const c_void, 12, st);
-                                        v100_sm70_memcpy_h2d(df.d_h, h_in.as_ptr() as *const c_void, b * H * 2, st);
+                                        v100_sm70_memcpy_d2d(df.d_mtp_hid_save, d_mixed, H * 2, st);
+                                        v100_sm70_memcpy_h2d(df.d_meta as *mut c_void, meta_h.as_ptr() as *const c_void, 16, st);
+                                        v100_sm70_memcpy_h2d(df.d_h, h_in.as_ptr() as *const c_void, DF_B * H * 2, st);
                                     }
-                                    let run_df_body = || unsafe {
-                                        v100_sm70_dflash2_f16_to_f32(df.d_h, df.d_h_f32, bi * H as i32, st);
-                                        if let Some(t1_fc) = df.t1_fc { if df.has_t1 {
-                                            let row1_f32 = df.d_h_f32.add(H);
-                                            v100_sm70_dflash2_rmsnorm_f32_to_f16(row1_f32, df.t1_norm1, df.d_t1_cat, 1, H as i32, RMS_EPS, st);
-                                            v100_sm70_dflash2_f16_to_f32(d_mixed, df.d_mtp_hid_f32, H as i32, st);
-                                            let cat_hi = (df.d_t1_cat as *mut u8).add(H * 2) as *mut c_void;
-                                            v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_mtp_hid_f32, df.t1_norm2, cat_hi, 1, H as i32, RMS_EPS, st);
-                                            v100_sm70_w8a16_linear_f32_out(df.d_t1_cat, t1_fc.i8p, t1_fc.sc, df.d_t1_delta_f32, 1, H as i32, (2 * H) as i32, st);
-                                            v100_sm70_f32_to_f16(df.d_t1_delta_f32, df.d_t1_delta_f16, H as i32, st);
-                                            v100_sm70_dflash2_add_f16_to_f32(row1_f32, df.d_t1_delta_f16, H as i32, st);
-                                        } }
-                                        for dl in 0..5 {
-                                            let lyr = &df.layers[dl];
-                                            v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, lyr.in_ln, df.d_x, bi, H as i32, RMS_EPS, st);
-                                            v100_sm70_w8a16_linear_f32_out(df.d_x, lyr.ac_kp.i8p, lyr.ac_kp.sc, df.d_dyn_f32, bi, 512, H as i32, st);
-                                            v100_sm70_dflash2_dyn_conv_f32_to_f16(df.d_x, df.d_dyn_f32, lyr.ac_b0, df.d_x2, bi, H as i32, 16, 512, 0, st);
-                                            v100_sm70_w8a16_triple_linear_f16(df.d_x2, lyr.q_proj.i8p, lyr.q_proj.sc, df.d_q, 2048, lyr.k_proj.i8p, lyr.k_proj.sc, df.d_kn, 256, lyr.v_proj.i8p, lyr.v_proj.sc, df.d_vn, 256, bi, H as i32, st);
-                                            v100_sm70_dflash2_qk_norm_rope_dpos_f16(df.d_q, lyr.q_norm, bi, 16, 128, df.d_meta, 10_000_000.0, RMS_EPS, st);
-                                            v100_sm70_dflash2_qk_norm_rope_dpos_f16(df.d_kn, lyr.k_norm, bi, 2, 128, df.d_meta, 10_000_000.0, RMS_EPS, st);
-                                            v100_sm70_dflash2_attn_dpos_f16(df.d_q, df.kc[dl], df.vc[dl], df.d_kn, df.d_vn, df.d_ao, bi, df.d_meta, 2048, 16, 2, 128, st);
-                                            v100_sm70_w8a16_linear_f32_out(df.d_ao, lyr.o_proj.i8p, lyr.o_proj.sc, df.d_o_f32, bi, H as i32, 2048, st);
-                                            v100_sm70_dflash2_dyn_conv_f32_add_f32(df.d_o_f32, df.d_dyn_f32, lyr.ac_b1, df.d_h_f32, bi, H as i32, 16, 512, 256, st);
-                                            v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, lyr.post_ln, df.d_x, bi, H as i32, RMS_EPS, st);
-                                            v100_sm70_w8a16_linear_f32_out(df.d_x, lyr.mc_kp.i8p, lyr.mc_kp.sc, df.d_dyn_f32, bi, 512, H as i32, st);
-                                            v100_sm70_dflash2_dyn_conv_f32_to_f16(df.d_x, df.d_dyn_f32, lyr.mc_b0, df.d_x2, bi, H as i32, 16, 512, 0, st);
-                                            v100_sm70_w8a16_shared_gate_up_swiglu_multim_f16(df.d_x2, lyr.gate.i8p, lyr.gate.sc, lyr.up.i8p, lyr.up.sc, df.d_mid, bi, 6144, H as i32, st);
-                                            v100_sm70_w8a16_linear_f32_out(df.d_mid, lyr.down.i8p, lyr.down.sc, df.d_o_f32, bi, H as i32, 6144, st);
-                                            v100_sm70_dflash2_dyn_conv_f32_add_f32(df.d_o_f32, df.d_dyn_f32, lyr.mc_b1, df.d_h_f32, bi, H as i32, 16, 512, 256, st);
-                                        }
-                                        v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, df.norm, df.d_out, bi, H as i32, RMS_EPS, st);
-                                        let out2 = (df.d_out as *const u8).add(2 * H * 2) as *const c_void;
-                                        v100_sm70_w8a16_dual_linear_f16(out2, df.hp_w.i8p, df.hp_w.sc, df.d_hp, 256, df.head_64k.i8p, df.head_64k.sc, df.d_df_logits, df.vocab_n, m_pred as i32, H as i32, st);
-                                        v100_sm70_dflash2_topk16_mapped_f16(df.d_df_logits, df.vocab_n, df.d_vocab_map, df.d_part_v, df.d_part_i, df.d_top_v, df.d_top_i, m_pred as i32, st);
-                                    };
                                     let mut ran_df_g = false;
-                                    if use_serve_graph && df_graph_warmed.contains(&b) {
-                                        if !df_graphs.contains_key(&b) {
+                                    if use_serve_graph && *bdf_graph_warmed.get(&1).unwrap_or(&0) >= 2 {
+                                        if !bdf_graphs.contains_key(&1) {
                                             let mut exec: *mut c_void = std::ptr::null_mut();
-                                            let cap_ok = unsafe {
-                                                if v100_sm70_q4_graph_begin_capture(st) == 0 {
-                                                    run_df_body();
-                                                    v100_sm70_q4_graph_end_instantiate(st, &mut exec) == 0 && !exec.is_null()
-                                                } else { false }
-                                            };
-                                            df_graphs.insert(b, if cap_ok { Some(exec) } else { None });
+                                            let cap_ok = if bdf_graphs.len() < 8 && unsafe { v100_sm70_mem_free_mb() } >= 128 {
+                                                unsafe {
+                                                    if v100_sm70_q4_graph_begin_capture(st) == 0 {
+                                                        run_bdf_body(df, 1);
+                                                        v100_sm70_q4_graph_end_instantiate(st, &mut exec) == 0 && !exec.is_null()
+                                                    } else { false }
+                                                }
+                                            } else { false };
+                                            bdf_graphs.insert(1, if cap_ok { Some(exec) } else { None });
                                         }
-                                        if let Some(Some(exec)) = df_graphs.get(&b).copied() {
+                                        if let Some(Some(exec)) = bdf_graphs.get(&1).copied() {
                                             unsafe { v100_sm70_q4_graph_launch(exec, st); }
                                             ran_df_g = true;
                                         }
                                     }
                                     if !ran_df_g {
-                                        run_df_body();
-                                        if use_serve_graph { df_graph_warmed.insert(b); }
+                                        run_bdf_body(df, 1);
+                                        if use_serve_graph { *bdf_graph_warmed.entry(1).or_insert(0) += 1; }
                                     }
                                     unsafe {
                                         v100_sm70_memcpy_d2h(top_v.as_mut_ptr() as *mut c_void, df.d_top_v as *const c_void, m_pred * 16 * 4, st);
@@ -3932,7 +4199,7 @@ mod cuda_impl {
                                         path.push(best_id as i64);
                                     }
                                     *df_drafts_shared.lock().unwrap() = path;
-                                }
+                                } }
                                 bar.wait();
                                 df_drafts_shared.lock().unwrap().clone()
                             } else {
@@ -4298,10 +4565,14 @@ mod cuda_impl {
                                 }
                             }
                             if let Some(ref df) = df_state {
-                                if df_kv_owner == Some(slot) && pos == df_ctx_len && pos + n_accept + 1 <= DF_MAX_CTX {
-                                    df_append_ctx(df, n_accept + 1, pos);
-                                    df_ctx_len = pos + n_accept + 1;
+                                let na_tot = n_accept + 1;
+                                let sv: Vec<i32> = vec![slot as i32; na_tot];
+                                let pv: Vec<i32> = (0..na_tot).map(|k| (pos + k) as i32).collect();
+                                df_append_ctx_ring(df, df.d_tap, &sv, &pv);
+                                if df_slot_ctx_start[slot] == usize::MAX || df_slot_ctx_end[slot] != pos {
+                                    df_slot_ctx_start[slot] = pos;
                                 }
+                                df_slot_ctx_end[slot] = pos + na_tot;
                             }
                             if !used_suf {
                                 if n_accept > 0 {
@@ -4324,7 +4595,7 @@ mod cuda_impl {
                                     for k in 0..n_accept { emitted_list.push(drafts[k] as i32); }
                                     emitted_list.push(bonus);
                                     let mut p2_new = ple_prev2;
-                                    let _ = ple_host.lookup_sequence(&mut p2_new, &cand[0..=n_accept]);
+                                    HostPleTable35::advance_prev2(&mut p2_new, &cand[0..=n_accept]);
                                     st_s.ple_prev2 = p2_new;
                                     st_s.pos += n_accept + 1;
                                     st_s.has_last_hyper = true;
@@ -4403,10 +4674,12 @@ mod cuda_impl {
                                 v100_sm70_bmtp_gather_rows_f16(d_last_hyper_slots, bmtp.d_slot_c, bmtp.d_in_h, ci, HC_H as i32, st);
                             }
                             let mut cur_d = cur_toks.clone();
+                            let step_use_bdf = use_batch_dflash2 && df_state.is_some() && bmtp_k >= 2;
+                            let mtp_draft_steps = if step_use_bdf { 1 } else { bmtp_k };
                             let mut drafts: Vec<Vec<i64>> = (0..c).map(|_| Vec::with_capacity(bmtp_k)).collect();
                             let mut h_e_step = vec![0u16; c * H];
                             let mut pos_step = vec![0i32; c];
-                            for dk in 0..bmtp_k {
+                            for dk in 0..mtp_draft_steps {
                                 for bi in 0..c {
                                     let idx = (cur_d[bi] as usize).min(VOCAB - 1);
                                     h_e_step[bi * H..(bi + 1) * H].copy_from_slice(&embed_host[idx * H..(idx + 1) * H]);
@@ -4572,6 +4845,111 @@ mod cuda_impl {
                                     cur_d[bi] = best as i64;
                                 }
                             }
+                            if step_use_bdf {
+                                let df = df_state.as_ref().unwrap();
+                                let mid = (c + 1) / 2;
+                                let start_bi = if r == 0 { 0 } else { mid };
+                                let end_bi = if r == 0 { mid } else { c };
+                                let c_loc = end_bi - start_bi;
+                                if c_loc > 0 {
+                                    let m_pred_slot = DF_B - 2;
+                                    let need_more = (bmtp_k - 1).min(m_pred_slot);
+                                    let mut h_in = Vec::with_capacity(c_loc * DF_B * H);
+                                    let mut meta_h = Vec::with_capacity(c_loc * 4);
+                                    let midx = (DF_MASK_ID as usize).min(VOCAB - 1);
+                                    for bi in start_bi..end_bi {
+                                        let s = slots[bi] as usize;
+                                        let p_u = pos[bi] as usize;
+                                        let has_ctx = df_slot_ctx_start[s] <= p_u && df_slot_ctx_end[s] > df_slot_ctx_start[s];
+                                        let lo = if has_ctx { df_slot_ctx_start[s].max(p_u.saturating_sub(DF_MAX_CTX - 1)) } else { p_u };
+                                        let c_len = if has_ctx { df_slot_ctx_end[s].min(p_u).saturating_sub(lo) } else { 0 };
+                                        meta_h.push(s as i32);
+                                        meta_h.push(p_u as i32);
+                                        meta_h.push(c_len as i32);
+                                        meta_h.push(lo as i32);
+                                        let cidx = (cur_toks[bi] as usize).min(VOCAB - 1);
+                                        let t1idx = (drafts[bi][0] as usize).min(VOCAB - 1);
+                                        h_in.extend_from_slice(&embed_host[cidx * H..(cidx + 1) * H]);
+                                        h_in.extend_from_slice(&embed_host[t1idx * H..(t1idx + 1) * H]);
+                                        for _ in 2..DF_B { h_in.extend_from_slice(&embed_host[midx * H..(midx + 1) * H]); }
+                                    }
+                                    let tot_pred = c_loc * m_pred_slot;
+                                    let mut top_v = vec![0.0f32; tot_pred * 16];
+                                    let mut top_i = vec![0i32; tot_pred * 16];
+                                    let mut hp_u16 = vec![0u16; tot_pred * 256];
+                                    unsafe {
+                                        let mtp_src = (d_mixed as *const u8).add(start_bi * H * 2) as *const c_void;
+                                        v100_sm70_memcpy_d2d(df.d_mtp_hid_save, mtp_src, c_loc * H * 2, st);
+                                        v100_sm70_memcpy_h2d(df.d_meta as *mut c_void, meta_h.as_ptr() as *const c_void, c_loc * 16, st);
+                                        v100_sm70_memcpy_h2d(df.d_h, h_in.as_ptr() as *const c_void, c_loc * DF_B * H * 2, st);
+                                    }
+                                    let mut ran_bdf_g = false;
+                                    if use_serve_graph && *bdf_graph_warmed.get(&c_loc).unwrap_or(&0) >= 2 {
+                                        if !bdf_graphs.contains_key(&c_loc) {
+                                            let mut exec: *mut c_void = std::ptr::null_mut();
+                                            let cap_ok = if bdf_graphs.len() < 8 && unsafe { v100_sm70_mem_free_mb() } >= 128 {
+                                                unsafe {
+                                                    if v100_sm70_q4_graph_begin_capture(st) == 0 {
+                                                        run_bdf_body(df, c_loc);
+                                                        v100_sm70_q4_graph_end_instantiate(st, &mut exec) == 0 && !exec.is_null()
+                                                    } else { false }
+                                                }
+                                            } else { false };
+                                            bdf_graphs.insert(c_loc, if cap_ok { Some(exec) } else { None });
+                                        }
+                                        if let Some(Some(exec)) = bdf_graphs.get(&c_loc).copied() {
+                                            unsafe { v100_sm70_q4_graph_launch(exec, st); }
+                                            ran_bdf_g = true;
+                                        }
+                                    }
+                                    if !ran_bdf_g {
+                                        run_bdf_body(df, c_loc);
+                                        if use_serve_graph { *bdf_graph_warmed.entry(c_loc).or_insert(0) += 1; }
+                                    }
+                                    unsafe {
+                                        v100_sm70_memcpy_d2h(top_v.as_mut_ptr() as *mut c_void, df.d_top_v as *const c_void, tot_pred * 16 * 4, st);
+                                        v100_sm70_memcpy_d2h(top_i.as_mut_ptr() as *mut c_void, df.d_top_i as *const c_void, tot_pred * 16 * 4, st);
+                                        v100_sm70_memcpy_d2h(hp_u16.as_mut_ptr() as *mut c_void, df.d_hp, tot_pred * 256 * 2, st);
+                                        v100_sm70_stream_sync(st);
+                                    }
+                                    let mut loc_paths: Vec<Vec<i64>> = Vec::with_capacity(c_loc);
+                                    for loc_i in 0..c_loc {
+                                        let bi = start_bi + loc_i;
+                                        let mut pred = (drafts[bi][0] as usize).min(VOCAB - 1);
+                                        let mut path = Vec::with_capacity(bmtp_k);
+                                        path.push(drafts[bi][0]);
+                                        for step_j in 0..need_more {
+                                            let row_idx = loc_i * m_pred_slot + step_j;
+                                            let a_row = &df.sel_a[pred * 256..(pred + 1) * 256];
+                                            let hp_row = &hp_u16[row_idx * 256..(row_idx + 1) * 256];
+                                            let mut ah = [0.0f32; 256];
+                                            for d in 0..256 { ah[d] = bf16_to_f32(a_row[d]) * f16_to_f32(hp_row[d]); }
+                                            let mut best_sc = -1e30f32;
+                                            let mut best_id = top_i[row_idx * 16];
+                                            for j in 0..16 {
+                                                let unary = top_v[row_idx * 16 + j];
+                                                let cid = top_i[row_idx * 16 + j];
+                                                if cid < 0 || (cid as usize) >= VOCAB { continue; }
+                                                let b_row = &df.sel_b[(cid as usize) * 256..(cid as usize + 1) * 256];
+                                                let mut dot = 0.0f32;
+                                                for d in 0..256 { dot += bf16_to_f32(b_row[d]) * ah[d]; }
+                                                let sc = unary + dot;
+                                                if sc > best_sc { best_sc = sc; best_id = cid; }
+                                            }
+                                            pred = (best_id.max(0) as usize).min(VOCAB - 1);
+                                            path.push(best_id as i64);
+                                        }
+                                        loc_paths.push(path);
+                                    }
+                                    let mut sh = bdf_drafts_shared.lock().unwrap();
+                                    for loc_i in 0..c_loc { sh[start_bi + loc_i] = std::mem::take(&mut loc_paths[loc_i]); }
+                                }
+                                bar.wait();
+                                {
+                                    let sh = bdf_drafts_shared.lock().unwrap();
+                                    for bi in 0..c { drafts[bi] = sh[bi].clone(); }
+                                }
+                            }
                             let mut cand_per_slot: Vec<Vec<i64>> = Vec::with_capacity(c);
                             let mut h_emb = Vec::with_capacity(m * H);
                             let mut h_ple = Vec::with_capacity(m * H);
@@ -4606,7 +4984,7 @@ mod cuda_impl {
                                 if !bmtp_verify_graphs.contains_key(&vg_key) {
                                     let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
                                     let ar_buf1 = if bank1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
-                                    let can_cap = sync_both_ok(bmtp_verify_graphs.len() < 8 && unsafe { v100_sm70_mem_free_mb() } >= 128);
+                                    let can_cap = sync_both_ok(bmtp_verify_graphs.len() < 24 && unsafe { v100_sm70_mem_free_mb() } >= 256);
                                     let mut exec: *mut c_void = std::ptr::null_mut();
                                     let cap_ok = if can_cap { unsafe {
                                         if v100_sm70_q4_graph_begin_capture(st) == 0 {
@@ -4624,6 +5002,12 @@ mod cuda_impl {
                                                     v100_sm70_qwen4_ple_dilated_conv_verify_batch_f16(d_ple_gv, d_ple_gn, d_ple_conv_st, ple.conv1d, d_hyper, bmtp.d_slot_c, ci, vmi, HC_H as i32, st);
                                                 }
                                                 run_hc_mix(&lg.attn_hc, mi, true);
+                                                if let Some(ref df) = df_state {
+                                                    if l == 20 || l == 24 || l == 28 || l == 32 || l == 36 {
+                                                        let tidx = (l - 20) / 4;
+                                                        v100_sm70_df_tap_copy_f16(d_mixed, df.d_tap, mi, tidx as i32, H as i32, st);
+                                                    }
+                                                }
                                                 match &lg.attn {
                                                     SrvW8Attn::Gdn(g) => {
                                                         v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, bmtp.saved_qkv_in[gi], GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mi, H as i32, st);
@@ -4717,6 +5101,12 @@ mod cuda_impl {
                                         }
                                     }
                                     run_hc_mix(&lg.attn_hc, mi, true);
+                                    if let Some(ref df) = df_state {
+                                        if l == 20 || l == 24 || l == 28 || l == 32 || l == 36 {
+                                            let tidx = (l - 20) / 4;
+                                            unsafe { v100_sm70_df_tap_copy_f16(d_mixed, df.d_tap, mi, tidx as i32, H as i32, st); }
+                                        }
+                                    }
                                     let ar_in = cur_ar_src(ar_step);
                                     match &lg.attn {
                                         SrvW8Attn::Gdn(g) => {
@@ -4820,6 +5210,32 @@ mod cuda_impl {
                                 v100_sm70_gdn_conv_commit_all30_f16(bmtp.d_saved_qkv_in_ptrs, d_gdn_conv_ptrs as *const *mut c_void, bmtp.d_slot_c, bmtp.d_keep_k, ci, vmi, GDN_CONV_CH_RANK as i32, 30, st);
                                 v100_sm70_gdn_rec_commit_all30_f16(bmtp.d_saved_qkv_out_ptrs, bmtp.d_saved_dec_ptrs, bmtp.d_saved_beta_ptrs, d_gdn_rec_ptrs as *const *mut f32, bmtp.d_slot_c, bmtp.d_keep_k, ci, vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, 30, st);
                             }
+                            if let Some(ref df) = df_state {
+                                let mut acc_rows: Vec<i32> = Vec::with_capacity(m);
+                                let mut acc_slots: Vec<i32> = Vec::with_capacity(m);
+                                let mut acc_pos: Vec<i32> = Vec::with_capacity(m);
+                                for bi in 0..c {
+                                    let s = slots[bi] as usize;
+                                    let p0 = pos[bi] as usize;
+                                    let kk = na_vec[bi] + 1;
+                                    for j in 0..kk {
+                                        acc_rows.push((bi * vm + j) as i32);
+                                        acc_slots.push(slots[bi]);
+                                        acc_pos.push((p0 + j) as i32);
+                                    }
+                                    if df_slot_ctx_start[s] == usize::MAX || df_slot_ctx_end[s] != p0 {
+                                        df_slot_ctx_start[s] = p0;
+                                    }
+                                    df_slot_ctx_end[s] = p0 + kk;
+                                }
+                                if !acc_rows.is_empty() {
+                                    unsafe {
+                                        v100_sm70_memcpy_h2d(df.d_tap_idx as *mut c_void, acc_rows.as_ptr() as *const c_void, acc_rows.len() * 4, st);
+                                        v100_sm70_bmtp_gather_rows_f16(df.d_tap, df.d_tap_idx, df.d_tap_compact, acc_rows.len() as i32, (5 * H) as i32, st);
+                                    }
+                                    df_append_ctx_ring(df, df.d_tap_compact, &acc_slots, &acc_pos);
+                                }
+                            }
                             let mut ref_rows: Vec<i32> = Vec::new();
                             let mut ref_slots: Vec<i32> = Vec::new();
                             let mut ref_pos: Vec<i32> = Vec::new();
@@ -4887,7 +5303,7 @@ mod cuda_impl {
                                         for k in 0..n_accept { emitted_list.push(drafts[bi][k] as i32); }
                                         emitted_list.push(bonus);
                                         let mut p2_new = ple_prev2s[bi];
-                                        let _ = ple_host.lookup_sequence(&mut p2_new, &cand_per_slot[bi][0..=n_accept]);
+                                        HostPleTable35::advance_prev2(&mut p2_new, &cand_per_slot[bi][0..=n_accept]);
                                         st_s.ple_prev2 = p2_new;
                                         st_s.pos += n_accept + 1;
                                         st_s.has_last_hyper = true;
