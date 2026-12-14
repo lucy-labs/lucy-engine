@@ -1513,7 +1513,7 @@ mod cuda_impl {
         let use_dflash2 = dflash2_dir.is_some();
         let df_map: Option<Arc<HashMap<String, TensorLoc>>> = if let Some(ref dd) = dflash2_dir { Some(Arc::new(index_model_dir(std::path::Path::new(dd))?)) } else { None };
         let df_drafts_shared: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
-        let bdf_drafts_shared: Arc<Mutex<Vec<Vec<i64>>>> = Arc::new(Mutex::new(vec![Vec::new(); 16]));
+        let bdf_drafts_shared: Arc<Mutex<Vec<Vec<i64>>>> = Arc::new(Mutex::new(vec![Vec::new(); max_slots.max(32)]));
         let graph_cap_flags: Arc<[std::sync::atomic::AtomicU32; 2]> = Arc::new([std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]);
         for r in 0..2 {
             let map = Arc::clone(&map);
@@ -1803,7 +1803,7 @@ mod cuda_impl {
                 const DF_B: usize = 8;
                 const DF_K: usize = 7;
                 const DF_MASK_ID: i64 = 248077;
-                const BDF_MAX_C_LOC: usize = 8;
+                const BDF_MAX_C_LOC: usize = 16;
                 const BDF_MAX_N: usize = BDF_MAX_C_LOC * DF_B;
                 const BDF_MAX_PRED: usize = BDF_MAX_C_LOC * (DF_B - 2);
                 let df_state: Option<DfState> = if use_dflash2 {
@@ -2265,6 +2265,8 @@ mod cuda_impl {
                     both
                 };
                 let mut decode_graphs: HashMap<(usize, i32, bool), Option<*mut c_void>> = HashMap::new();
+                let mut bdf_ema_ms: [[f32; 8]; 33] = [[0.0f32; 8]; 33];
+                let mut bdf_ema_n: [[u32; 8]; 33] = [[0u32; 8]; 33];
                 let d_slot_ids = dev_alloc(logit_cap * 4)? as *mut i32;
                 let d_pos_arr = dev_alloc(logit_cap * 4)? as *mut i32;
 
@@ -3079,7 +3081,7 @@ mod cuda_impl {
                                             }
                                         }
                                     }
-                                } else if bmtp_state.is_some() && mtp_k > 0 && slots.len() >= 2 && slots.len() <= 16 {
+                                } else if bmtp_state.is_some() && mtp_k > 0 && slots.len() >= 2 && slots.len() <= max_slots.min(32) {
                                     let c_now = slots.len();
                                     let max_k_lim = if use_batch_dflash2 { DF_K } else { mtp_k_max };
                                     let max_k_by_m = (BMTP_MAX_M / c_now).saturating_sub(1).min(max_k_lim);
@@ -3090,16 +3092,59 @@ mod cuda_impl {
                                                 sn += st_s.bmtp_acc_num; sd += st_s.bmtp_acc_den;
                                             }
                                         }
-                                        let p_hat = if sd > 0.0 { sn / sd } else { 0.80 };
+                                        let p_hat = if sd > 0.0 { (sn / sd).clamp(0.0, 0.99) } else { 0.86 };
                                         if use_batch_dflash2 {
-                                            if p_hat >= 0.68 { DF_K }
-                                            else if p_hat >= 0.55 { if c_now <= 4 { DF_K } else { 4 } }
-                                            else if p_hat >= 0.35 { 2 }
-                                            else if (decode_round & 15) == 0 { 2 }
-                                            else { 0 }
+                                            let cands: &[usize] = if c_now <= 4 {
+                                                &[2, 4, 7]
+                                            } else if c_now <= 8 {
+                                                &[2, 4, 7]
+                                            } else if c_now <= 16 {
+                                                &[3, 5, 7]
+                                            } else {
+                                                &[2, 3]
+                                            };
+                                            let mut best_k = 0usize;
+                                            let mut best_score = 1.02f32;
+                                            let mut prev_k = 0usize;
+                                            for &raw_k in cands {
+                                                let k = raw_k.min(max_k_by_m);
+                                                if k == 0 || k == prev_k { continue; }
+                                                prev_k = k;
+                                                let p_eff = p_hat.powf(0.75);
+                                                let mut emit_k = 1.0f32;
+                                                let mut pw = p_eff;
+                                                for _ in 0..k {
+                                                    emit_k += pw;
+                                                    pw *= p_eff;
+                                                }
+                                                let cost_k = if c_now <= 32 && bdf_ema_n[c_now][0] >= 2 && bdf_ema_n[c_now][k] >= 2 && bdf_ema_ms[c_now][0] > 0.5 {
+                                                    (bdf_ema_ms[c_now][k] / bdf_ema_ms[c_now][0]).clamp(1.25, 5.0)
+                                                } else if c_now <= 4 {
+                                                    match k { 1 => 1.75, 2 => 2.00, 3 => 2.20, 4 => 2.40, 5 => 2.58, 6 => 2.72, _ => 2.85 }
+                                                } else if c_now <= 8 {
+                                                    match k { 1 => 1.85, 2 => 2.20, 3 => 2.45, 4 => 2.70, 5 => 2.95, 6 => 3.18, _ => 3.35 }
+                                                } else if c_now <= 16 {
+                                                    match k { 1 => 1.85, 2 => 2.40, 3 => 2.80, 4 => 3.20, 5 => 3.60, 6 => 3.95, _ => 4.28 }
+                                                } else {
+                                                    match k { 1 => 1.65, 2 => 2.10, 3 => 2.50, _ => 2.90 }
+                                                };
+                                                let sc = emit_k / cost_k;
+                                                if sc > best_score {
+                                                    best_score = sc;
+                                                    best_k = k;
+                                                }
+                                            }
+                                            if best_k > 0 {
+                                                best_k
+                                            } else if (decode_round & 31) == 0 {
+                                                let pk = if c_now <= 8 { 2usize } else { 3usize };
+                                                pk.min(max_k_by_m)
+                                            } else {
+                                                0
+                                            }
                                         } else {
                                             let hi_th = if c_now <= 8 { 0.62 } else { 0.78 };
-                                            if p_hat >= hi_th { 3 } else if p_hat >= 0.50 { 2 } else if (decode_round & 15) == 0 { 1 } else { 0 }
+                                            if p_hat >= hi_th { 3 } else if p_hat >= 0.50 { 2 } else if (decode_round & 31) == 0 { 1 } else { 0 }
                                         }
                                     };
                                     let want_k = if use_batch_dflash2 { bdf_k_override.or(bmtp_k_override).unwrap_or(auto_k) } else { bmtp_k_override.unwrap_or(auto_k) }.min(max_k_by_m);
@@ -3265,7 +3310,7 @@ mod cuda_impl {
                                         rng_state,
                                         has_last_hyper: false,
                                         suffix_hist: { let mut sh = pf.req.prompt_ids.clone(); sh.push(nt as i64); sh },
-                                            bmtp_acc_num: 2.4, bmtp_acc_den: 3.0,
+                                            bmtp_acc_num: 1.72, bmtp_acc_den: 2.0,
                                     });
                                     active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
                                 }
@@ -3596,7 +3641,7 @@ mod cuda_impl {
                                             rng_state,
                                             has_last_hyper: true,
                                             suffix_hist: { let mut sh = pf.req.prompt_ids.clone(); sh.push(nt as i64); sh },
-                                            bmtp_acc_num: 2.4, bmtp_acc_den: 3.0,
+                                            bmtp_acc_num: 1.72, bmtp_acc_den: 2.0,
                                         });
                                         active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
                                     }
@@ -3628,6 +3673,8 @@ mod cuda_impl {
                             }
                         }
                         StepCmd::Decode { slots, pos, tokens, ple_flat, use_topk } => {
+                            let step_t0 = if r == 0 { Some(std::time::Instant::now()) } else { None };
+                            let mut just_captured_dec = false;
                             let m = slots.len();
                             let mi = m as i32;
                             let mut h_emb = Vec::with_capacity(m * H);
@@ -3649,9 +3696,10 @@ mod cuda_impl {
                             let dgw_ok = (m == 1 && dgw_cnt >= 1) || (m > 1 && dgw_cnt >= 4);
                             if use_serve_graph && m <= GQA_SPLITK_MAX_M && dgw_ok {
                                 if !decode_graphs.contains_key(&gkey) {
+                                    just_captured_dec = true;
                                     let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
                                     let ar_buf1 = if bank1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
-                                    let can_cap = sync_both_ok((m == 1 || decode_graphs.len() < 8) && unsafe { v100_sm70_mem_free_mb() } >= 128);
+                                    let can_cap = sync_both_ok((m == 1 || decode_graphs.len() < 64) && unsafe { v100_sm70_mem_free_mb() } >= 128);
                                     let mut exec: *mut c_void = std::ptr::null_mut();
                                     let cap_ok = if can_cap { unsafe {
                                         if v100_sm70_q4_graph_begin_capture(st) == 0 {
@@ -3881,6 +3929,14 @@ mod cuda_impl {
                             }
                             bar.wait();
                             if r == 0 {
+                                if let Some(t0) = step_t0 {
+                                    if ran_graph && !just_captured_dec && m >= 2 && m <= 32 {
+                                        let dt_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                                        if bdf_ema_n[m][0] == 0 { bdf_ema_ms[m][0] = dt_ms; }
+                                        else { bdf_ema_ms[m][0] = bdf_ema_ms[m][0] * 0.75 + dt_ms * 0.25; }
+                                        bdf_ema_n[m][0] = bdf_ema_n[m][0].saturating_add(1);
+                                    }
+                                }
                                 for bi in 0..m {
                                     let si = slots[bi] as usize;
                                     let mut remove_slot = false;
@@ -4138,7 +4194,7 @@ mod cuda_impl {
                                     if use_serve_graph && *bdf_graph_warmed.get(&1).unwrap_or(&0) >= 2 {
                                         if !bdf_graphs.contains_key(&1) {
                                             let mut exec: *mut c_void = std::ptr::null_mut();
-                                            let cap_ok = if bdf_graphs.len() < 8 && unsafe { v100_sm70_mem_free_mb() } >= 128 {
+                                            let cap_ok = if bdf_graphs.len() < 24 && unsafe { v100_sm70_mem_free_mb() } >= 128 {
                                                 unsafe {
                                                     if v100_sm70_q4_graph_begin_capture(st) == 0 {
                                                         run_bdf_body(df, 1);
@@ -4655,6 +4711,9 @@ mod cuda_impl {
                             bar.wait();
                         }
                         StepCmd::DecodeMtpBatch { slots, pos, cur_toks, ple_prev2s, bmtp_k } => {
+                            let step_t0 = if r == 0 { Some(std::time::Instant::now()) } else { None };
+                            let mut step_bdf_graphed = true;
+                            let mut just_captured_any = false;
                             let mtp = srv_mtp.as_ref().unwrap();
                             let bmtp = bmtp_state.as_ref().unwrap();
                             let c = slots.len();
@@ -4698,9 +4757,10 @@ mod cuda_impl {
                                 let mut ran_dg = false;
                                 if use_serve_graph && *bmtp_draft_warmed.get(&dg_key).unwrap_or(&0) >= 4 {
                                     if !bmtp_draft_graphs.contains_key(&dg_key) {
+                                        just_captured_any = true;
                                         let ar_b0 = if b0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
                                         let ar_b1 = if b1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
-                                        let can_cap = sync_both_ok(bmtp_draft_graphs.len() < 8 && unsafe { v100_sm70_mem_free_mb() } >= 128);
+                                        let can_cap = sync_both_ok(bmtp_draft_graphs.len() < 48 && unsafe { v100_sm70_mem_free_mb() } >= 128);
                                         let mut exec: *mut c_void = std::ptr::null_mut();
                                         let cap_ok = if can_cap { unsafe {
                                             if v100_sm70_q4_graph_begin_capture(st) == 0 {
@@ -4886,8 +4946,9 @@ mod cuda_impl {
                                     let mut ran_bdf_g = false;
                                     if use_serve_graph && *bdf_graph_warmed.get(&c_loc).unwrap_or(&0) >= 2 {
                                         if !bdf_graphs.contains_key(&c_loc) {
+                                            just_captured_any = true;
                                             let mut exec: *mut c_void = std::ptr::null_mut();
-                                            let cap_ok = if bdf_graphs.len() < 8 && unsafe { v100_sm70_mem_free_mb() } >= 128 {
+                                            let cap_ok = if bdf_graphs.len() < 24 && unsafe { v100_sm70_mem_free_mb() } >= 128 {
                                                 unsafe {
                                                     if v100_sm70_q4_graph_begin_capture(st) == 0 {
                                                         run_bdf_body(df, c_loc);
@@ -4906,6 +4967,7 @@ mod cuda_impl {
                                         run_bdf_body(df, c_loc);
                                         if use_serve_graph { *bdf_graph_warmed.entry(c_loc).or_insert(0) += 1; }
                                     }
+                                    step_bdf_graphed = ran_bdf_g;
                                     unsafe {
                                         v100_sm70_memcpy_d2h(top_v.as_mut_ptr() as *mut c_void, df.d_top_v as *const c_void, tot_pred * 16 * 4, st);
                                         v100_sm70_memcpy_d2h(top_i.as_mut_ptr() as *mut c_void, df.d_top_i as *const c_void, tot_pred * 16 * 4, st);
@@ -4982,9 +5044,10 @@ mod cuda_impl {
                             let mut ran_vg = false;
                             if use_serve_graph && m <= GQA_SPLITK_MAX_M && *bmtp_verify_warmed.get(&vg_key).unwrap_or(&0) >= 4 {
                                 if !bmtp_verify_graphs.contains_key(&vg_key) {
+                                    just_captured_any = true;
                                     let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
                                     let ar_buf1 = if bank1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
-                                    let can_cap = sync_both_ok(bmtp_verify_graphs.len() < 24 && unsafe { v100_sm70_mem_free_mb() } >= 256);
+                                    let can_cap = sync_both_ok(bmtp_verify_graphs.len() < 64 && unsafe { v100_sm70_mem_free_mb() } >= 256);
                                     let mut exec: *mut c_void = std::ptr::null_mut();
                                     let cap_ok = if can_cap { unsafe {
                                         if v100_sm70_q4_graph_begin_capture(st) == 0 {
@@ -5292,6 +5355,14 @@ mod cuda_impl {
                             }
                             unsafe { v100_sm70_stream_sync(st); }
                             if r == 0 {
+                                if let Some(t0) = step_t0 {
+                                    if ran_vg && !just_captured_any && (!step_use_bdf || step_bdf_graphed) && c >= 2 && c <= 32 && bmtp_k <= 7 {
+                                        let dt_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                                        if bdf_ema_n[c][bmtp_k] == 0 { bdf_ema_ms[c][bmtp_k] = dt_ms; }
+                                        else { bdf_ema_ms[c][bmtp_k] = bdf_ema_ms[c][bmtp_k] * 0.75 + dt_ms * 0.25; }
+                                        bdf_ema_n[c][bmtp_k] = bdf_ema_n[c][bmtp_k].saturating_add(1);
+                                    }
+                                }
                                 let mut freed_any = false;
                                 for bi in 0..c {
                                     let slot = slots[bi] as usize;
@@ -5308,8 +5379,8 @@ mod cuda_impl {
                                         st_s.pos += n_accept + 1;
                                         st_s.has_last_hyper = true;
                                         let trials = (n_accept + 1).min(bmtp_k) as f32;
-                                        st_s.bmtp_acc_num = st_s.bmtp_acc_num * 0.80 + (n_accept as f32);
-                                        st_s.bmtp_acc_den = st_s.bmtp_acc_den * 0.80 + trials;
+                                        st_s.bmtp_acc_num = st_s.bmtp_acc_num * 0.65 + (n_accept as f32);
+                                        st_s.bmtp_acc_den = st_s.bmtp_acc_den * 0.65 + trials;
                                         for &nt in &emitted_list {
                                             let is_eos = nt as i64 == EOS_ID || nt == 248046;
                                             if is_eos {

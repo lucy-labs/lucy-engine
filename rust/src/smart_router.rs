@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -84,7 +84,7 @@ impl RouterConfig {
             connect_timeout_ms: env_u64("LUCY_ROUTER_CONNECT_MS", 1500),
             read_timeout_secs: env_u64("LUCY_ROUTER_READ_SECS", 600),
             fail_threshold: env_u32("LUCY_ROUTER_FAIL_THRESHOLD", 2),
-            overload_diff: env_usize("LUCY_ROUTER_OVERLOAD_DIFF", 4),
+            overload_diff: env_usize("LUCY_ROUTER_OVERLOAD_DIFF", 2),
         })
     }
 }
@@ -148,6 +148,8 @@ pub struct SmartRouter {
     pub aliases: HashMap<String, String>,
     pub started_at: Instant,
     pub shutdown: AtomicBool,
+    route_lock: Mutex<()>,
+    min_affinity_bytes: usize,
 }
 
 impl SmartRouter {
@@ -157,12 +159,16 @@ impl SmartRouter {
         for (k, v) in &cfg.aliases {
             aliases.insert(k.clone(), v.clone());
         }
+        let min_affinity_bytes = std::env::var("LUCY_ROUTER_MIN_AFFINITY_BYTES")
+            .ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(768);
         Arc::new(Self {
             cfg,
             backends,
             aliases,
             started_at: Instant::now(),
             shutdown: AtomicBool::new(false),
+            route_lock: Mutex::new(()),
+            min_affinity_bytes,
         })
     }
 
@@ -180,6 +186,17 @@ impl SmartRouter {
         &self,
         requested_model: Option<&str>,
         prefix_hash: Option<u64>,
+        allow_cross_model_fallback: bool,
+    ) -> Vec<(usize, RouteReason)> {
+        self.plan_candidates_ex(requested_model, prefix_hash, usize::MAX, false, allow_cross_model_fallback)
+    }
+
+    pub fn plan_candidates_ex(
+        &self,
+        requested_model: Option<&str>,
+        prefix_hash: Option<u64>,
+        prefix_bytes: usize,
+        has_session: bool,
         allow_cross_model_fallback: bool,
     ) -> Vec<(usize, RouteReason)> {
         let (target_model, is_auto) = self.resolve_model(requested_model);
@@ -227,7 +244,13 @@ impl SmartRouter {
                 let min_idx = healthy_idxs[min_pos];
                 let min_inf = self.backends[min_idx].inflight.load(Ordering::Relaxed);
 
-                if best_inf > min_inf + self.cfg.overload_diff && min_idx != best {
+                let cache_worthy = has_session || prefix_bytes >= self.min_affinity_bytes;
+                let eff_slack = if min_inf >= 1 || !cache_worthy {
+                    1usize
+                } else {
+                    self.cfg.overload_diff.max(1)
+                };
+                if best_inf >= min_inf + eff_slack && min_idx != best {
                     plan.push((min_idx, RouteReason::Spillover));
                     for &idx in &healthy_idxs {
                         if idx != min_idx {
@@ -264,6 +287,25 @@ impl SmartRouter {
         }
 
         plan
+    }
+
+    pub fn reserve_candidates(
+        &self,
+        requested_model: Option<&str>,
+        prefix_hash: Option<u64>,
+        prefix_bytes: usize,
+        has_session: bool,
+        allow_cross_model_fallback: bool,
+    ) -> (Vec<(usize, RouteReason)>, Option<usize>) {
+        let _lk = self.route_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = self.plan_candidates_ex(requested_model, prefix_hash, prefix_bytes, has_session, allow_cross_model_fallback);
+        let reserved = if let Some(&(first_idx, _)) = plan.first() {
+            self.backends[first_idx].inflight.fetch_add(1, Ordering::AcqRel);
+            Some(first_idx)
+        } else {
+            None
+        };
+        (plan, reserved)
     }
 
     pub fn mark_success(&self, idx: usize) {
@@ -416,10 +458,17 @@ fn extract_text_prefix<'a>(val: &'a JsonVal, max_bytes: usize, out: &mut Vec<u8>
 }
 
 pub fn extract_prefix_hash(session_hdr: Option<&str>, json: Option<&JsonVal>) -> Option<u64> {
+    extract_prefix_info(session_hdr, json).0
+}
+
+pub fn extract_prefix_info(session_hdr: Option<&str>, json: Option<&JsonVal>) -> (Option<u64>, usize, bool) {
     if let Some(sid) = session_hdr.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        return Some(fnv1a64(sid.as_bytes()));
+        return (Some(fnv1a64(sid.as_bytes())), sid.len(), true);
     }
-    let root = json?;
+    let root = match json {
+        Some(r) => r,
+        None => return (None, 0, false),
+    };
     let mut key_buf: Vec<u8> = Vec::with_capacity(512);
 
     if let Some(tools) = root.get("tools").and_then(|v| v.as_arr()) {
@@ -455,7 +504,7 @@ pub fn extract_prefix_hash(session_hdr: Option<&str>, json: Option<&JsonVal>) ->
         extract_text_prefix(prompt, 256, &mut key_buf);
     }
 
-    if key_buf.is_empty() { None } else { Some(fnv1a64(&key_buf)) }
+    if key_buf.is_empty() { (None, 0, false) } else { (Some(fnv1a64(&key_buf)), key_buf.len(), false) }
 }
 
 pub fn extract_priority(hdr_val: Option<&str>, json: Option<&JsonVal>) -> Option<i32> {
@@ -720,13 +769,14 @@ fn handle_client(router: Arc<SmartRouter>, mut client: TcpStream) {
 
     let req_model = parsed_json.as_ref().and_then(|j| j.get("model")).and_then(|v| v.as_str());
     let session_hdr = req.header("x-lucy-session").or_else(|| req.header("x-session-id"));
-    let prefix_hash = extract_prefix_hash(session_hdr, parsed_json.as_ref());
+    let (prefix_hash, prefix_bytes, has_session) = extract_prefix_info(session_hdr, parsed_json.as_ref());
     let priority = extract_priority(req.header("x-lucy-priority"), parsed_json.as_ref());
     let allow_cross = req.header("x-lucy-allow-cross-model-fallback")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let candidates = router.plan_candidates(req_model, prefix_hash, allow_cross);
+    let (candidates, first_reserved) = router.reserve_candidates(req_model, prefix_hash, prefix_bytes, has_session, allow_cross);
+    let mut pre_guard = first_reserved.map(|i| InflightGuard(&router.backends[i].inflight));
     let connect_timeout = Duration::from_millis(router.cfg.connect_timeout_ms);
     let read_timeout = Duration::from_secs(router.cfg.read_timeout_secs);
 
@@ -741,8 +791,12 @@ fn handle_client(router: Arc<SmartRouter>, mut client: TcpStream) {
         };
 
         let b = &router.backends[idx];
-        b.inflight.fetch_add(1, Ordering::Relaxed);
-        let _guard = InflightGuard(&b.inflight);
+        let _guard = if attempt == 0 && pre_guard.is_some() {
+            pre_guard.take().unwrap()
+        } else {
+            b.inflight.fetch_add(1, Ordering::AcqRel);
+            InflightGuard(&b.inflight)
+        };
         b.total_requests.fetch_add(1, Ordering::Relaxed);
         match reason {
             RouteReason::Affinity => { b.affinity_hits.fetch_add(1, Ordering::Relaxed); }
@@ -962,5 +1016,53 @@ mod tests {
         assert!(sr.contains("text/event-stream") && sr.contains("data: [DONE]") && sr.contains("sse1"));
 
         router.shutdown.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn balanced_burst_short_and_long_prefix() {
+        let cfg = RouterConfig {
+            bind: "127.0.0.1:0".into(),
+            backends: vec![
+                BackendSpec { model: "m35".into(), addr: "127.0.0.1:18090".into() },
+                BackendSpec { model: "m35".into(), addr: "127.0.0.1:18091".into() },
+            ],
+            aliases: vec![],
+            default_model: Some("m35".into()),
+            health_interval_ms: 3000,
+            connect_timeout_ms: 500,
+            read_timeout_secs: 30,
+            fail_threshold: 2,
+            overload_diff: 2,
+        };
+        let router = SmartRouter::new(cfg);
+        let ph = Some(fnv1a64(b"shared-system-prompt"));
+
+        let mut guards = Vec::new();
+        let mut counts = [0usize; 2];
+        for _ in 0..16 {
+            let (plan, res) = router.reserve_candidates(Some("m35"), ph, 64, false, false);
+            let idx = plan[0].0;
+            counts[idx] += 1;
+            guards.push(InflightGuard(&router.backends[res.unwrap()].inflight));
+        }
+        assert_eq!(counts, [8, 8]);
+        drop(guards);
+
+        let mut guards2 = Vec::new();
+        let mut counts2 = [0usize; 2];
+        let mut first_two = Vec::new();
+        for step in 0..32 {
+            let (plan, res) = router.reserve_candidates(Some("m35"), ph, 1024, false, false);
+            let idx = plan[0].0;
+            if step < 2 {
+                assert_eq!(plan[0].1, RouteReason::Affinity);
+                first_two.push(idx);
+            }
+            counts2[idx] += 1;
+            guards2.push(InflightGuard(&router.backends[res.unwrap()].inflight));
+        }
+        assert_eq!(first_two[0], first_two[1]);
+        assert_eq!(counts2, [16, 16]);
+        drop(guards2);
     }
 }
