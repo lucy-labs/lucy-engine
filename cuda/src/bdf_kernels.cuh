@@ -282,18 +282,17 @@ __global__ void sm70_bdf_attn_ring_batch_hd128_kernel(
     }
 }
 
-__global__ void sm70_bdf_gather_pred_rows_f16_kernel(
+__global__ void sm70_bdf_gather_pred_rows_off_f16_kernel(
     const __half* __restrict__ src,
     __half* __restrict__ dst,
-    int32_t C_loc, int32_t B_blk, int32_t dim8
+    int32_t C_loc, int32_t B_blk, int32_t pred_start, int32_t m_pred, int32_t dim8
 ) {
     int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     int32_t r_out = blockIdx.y;
-    int32_t m_pred = B_blk - 2;
     if (i >= dim8 || r_out >= C_loc * m_pred) return;
     int32_t bi = r_out / m_pred;
     int32_t j = r_out - bi * m_pred;
-    int32_t src_row = bi * B_blk + 2 + j;
+    int32_t src_row = bi * B_blk + pred_start + j;
     reinterpret_cast<uint4*>(dst)[(size_t)r_out * dim8 + i] =
         reinterpret_cast<const uint4*>(src)[(size_t)src_row * dim8 + i];
 }
@@ -409,15 +408,19 @@ v100_status_t v100_sm70_bdf_attn_ring_batch_f16(
         C_loc, B_blk, d_meta, win, NH, NKV);
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
+v100_status_t v100_sm70_bdf_gather_pred_rows_off_f16(
+    const void* src, void* dst, int32_t C_loc, int32_t B_blk, int32_t pred_start, int32_t m_pred, int32_t H, void* st
+) {
+    if (C_loc <= 0 || pred_start < 1 || m_pred <= 0 || pred_start + m_pred > B_blk || (H & 7) != 0) return V100_ERR_CUDA;
+    int32_t dim8 = H >> 3;
+    sm70_bdf_gather_pred_rows_off_f16_kernel<<<dim3((dim8 + 255) / 256, C_loc * m_pred), 256, 0, static_cast<cudaStream_t>(st)>>>(
+        (const __half*)src, (__half*)dst, C_loc, B_blk, pred_start, m_pred, dim8);
+    return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+}
 v100_status_t v100_sm70_bdf_gather_pred_rows_f16(
     const void* src, void* dst, int32_t C_loc, int32_t B_blk, int32_t H, void* st
 ) {
-    if (C_loc <= 0 || B_blk <= 2 || (H & 7) != 0) return V100_ERR_CUDA;
-    int32_t dim8 = H >> 3;
-    int32_t m_pred = B_blk - 2;
-    sm70_bdf_gather_pred_rows_f16_kernel<<<dim3((dim8 + 255) / 256, C_loc * m_pred), 256, 0, static_cast<cudaStream_t>(st)>>>(
-        (const __half*)src, (__half*)dst, C_loc, B_blk, dim8);
-    return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    return v100_sm70_bdf_gather_pred_rows_off_f16(src, dst, C_loc, B_blk, 2, B_blk - 2, H, st);
 }
 v100_status_t v100_sm70_bdf_kv_write_ring_batch_f16(
     const void* k_in, const void* v_in, const void* k_norm, void* kc_all, void* vc_all,
