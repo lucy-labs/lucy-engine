@@ -3163,9 +3163,9 @@ mod cuda_impl {
                                                 } else if c_now <= 8 {
                                                     match k { 1 => 1.85, 2 => 2.20, 3 => 2.45, 4 => 2.70, 5 => 2.95, 6 => 3.18, 7 => 3.35, 8..=11 => 4.70, _ => 5.75 }
                                                 } else if c_now <= 16 {
-                                                    match k { 1 => 1.85, 2 => 2.40, 3 => 2.80, 4 => 3.20, 5 => 3.60, 6 => 3.95, _ => 4.28 }
+                                                    match k { 1 => 1.75, 2 => 2.15, 3 => 2.45, 4 => 2.72, 5 => 2.95, 6 => 3.15, _ => 3.30 }
                                                 } else {
-                                                    match k { 1 => 1.65, 2 => 2.10, 3 => 2.50, _ => 2.90 }
+                                                    match k { 1 => 1.60, 2 => 1.95, 3 => 2.25, 4 => 2.55, 5 => 2.85, 6 => 3.10, _ => 3.35 }
                                                 };
                                                 let sc = emit_k / cost_k;
                                                 if sc > best_score {
@@ -5107,7 +5107,7 @@ mod cuda_impl {
                             let bank1 = bank0 ^ 1;
                             let vg_key = (c, bmtp_k, bank0);
                             let mut ran_vg = false;
-                            if use_serve_graph && m <= GQA_SPLITK_MAX_M && *bmtp_verify_warmed.get(&vg_key).unwrap_or(&0) >= 4 {
+                            if use_serve_graph && m <= GQA_SPLITK_MAX_M && *bmtp_verify_warmed.get(&vg_key).unwrap_or(&0) >= 2 {
                                 if !bmtp_verify_graphs.contains_key(&vg_key) {
                                     just_captured_any = true;
                                     let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };

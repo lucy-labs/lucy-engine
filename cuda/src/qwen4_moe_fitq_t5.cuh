@@ -919,6 +919,46 @@ sm70_moe_build_groups64_kernel(
 
 #ifndef LUCY_TARGET_SM60
 __global__ void __launch_bounds__(256)
+sm70_fitq_fwht128_f16_q8_rows_kernel(
+    const __half* __restrict__ x,
+    __half* __restrict__ dst_f16,
+    sm70_fitq_act128_blk* __restrict__ dst_q8,
+    int32_t M, int32_t K
+) {
+    int32_t nb = K >> 7;
+    int32_t idx = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (idx >= M * nb) return;
+    int32_t r = idx / nb, b = idx - r * nb;
+    int lane = threadIdx.x & 31;
+    size_t off = (size_t)r * K + b * 128 + lane * 4;
+    const __half2* xh = reinterpret_cast<const __half2*>(x + off);
+    float2 f01 = __half22float2(xh[0]);
+    float2 f23 = __half22float2(xh[1]);
+    float v0 = f01.x, v1 = f01.y, v2 = f23.x, v3 = f23.y;
+    fitq_fwht128_sign_in_reg(v0, v1, v2, v3, lane);
+    __half2* dh = reinterpret_cast<__half2*>(dst_f16 + off);
+    dh[0] = __floats2half2_rn(v0, v1);
+    dh[1] = __floats2half2_rn(v2, v3);
+    float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, m));
+    float sc = (mx > 1e-8f) ? (mx / 127.0f) : 0.0f;
+    float inv = (mx > 1e-8f) ? (127.0f / mx) : 0.0f;
+    int q0 = max(-127, min(127, __float2int_rn(v0 * inv)));
+    int q1 = max(-127, min(127, __float2int_rn(v1 * inv)));
+    int q2 = max(-127, min(127, __float2int_rn(v2 * inv)));
+    int q3 = max(-127, min(127, __float2int_rn(v3 * inv)));
+    uint32_t pk = (uint32_t)(uint8_t)(int8_t)q0 | ((uint32_t)(uint8_t)(int8_t)q1 << 8) |
+                  ((uint32_t)(uint8_t)(int8_t)q2 << 16) | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
+    sm70_fitq_act128_blk* blk = dst_q8 + idx;
+    blk->qs[lane] = (int32_t)pk;
+    int32_t lsum = q0 + q1 + q2 + q3;
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) lsum += __shfl_xor_sync(0xFFFFFFFFu, lsum, m);
+    if (lane == 0) { blk->scale = sc; blk->sum_a = (float)lsum; }
+}
+
+__global__ void __launch_bounds__(256)
 sm70_fitq_fwht128_f16_rows_kernel(const __half* __restrict__ x, __half* __restrict__ dst, int32_t M, int32_t K) {
     int32_t nb = K >> 7;
     int32_t idx = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -1253,8 +1293,7 @@ v100_status_t v100_sm70_fitq_t5_moe_ep4_f16(
         if (!sm70_ensure_fitq_wmma_ws(wws, M, top_k, H, inter)) return V100_ERR_CUDA;
         int32_t nb_h = H >> 7;
         int32_t nb_i = inter >> 7;
-        sm70_fitq_fwht128_q8_rows_kernel<<<(M * nb_h + 7) / 8, 256, 0, cst>>>((const __half*)x_f16, fws.x_fitq, M, H);
-        sm70_fitq_fwht128_f16_rows_kernel<<<(M * nb_h + 7) / 8, 256, 0, cst>>>((const __half*)x_f16, wws.x_rot_f16, M, H);
+        sm70_fitq_fwht128_f16_q8_rows_kernel<<<(M * nb_h + 7) / 8, 256, 0, cst>>>((const __half*)x_f16, wws.x_rot_f16, fws.x_fitq, M, H);
         sm70_moe_build_hybrid_kernel<<<1, 256, 0, cst>>>(
             topk_ids, topk_weights, fws.groups8, fws.d_num_groups8,
             wws.g_tok, wws.g_slot, wws.g_w, wws.grps, wws.d_num_grps,
@@ -1276,8 +1315,7 @@ v100_status_t v100_sm70_fitq_t5_moe_ep4_f16(
             fws.x_fitq, gate_t5, up_t5, fws.groups8, fws.d_num_groups8, ws.mid_f16, H, inter);
         sm70_fitq_t5_moe_wmma_gate_up_kernel<<<dim3((inter + 31) >> 5, gy64), b, 0, cst>>>(
             wws.x_rot_f16, gate_t5, up_t5, wws.g_tok, wws.g_slot, wws.grps, wws.d_num_grps, ws.mid_f16, H, inter);
-        sm70_fitq_fwht128_q8_rows_kernel<<<(M * top_k * nb_i + 7) / 8, 256, 0, cst>>>(ws.mid_f16, fws.mid_fitq, M * top_k, inter);
-        sm70_fitq_fwht128_f16_rows_kernel<<<(M * top_k * nb_i + 7) / 8, 256, 0, cst>>>(ws.mid_f16, wws.mid_f16, M * top_k, inter);
+        sm70_fitq_fwht128_f16_q8_rows_kernel<<<(M * top_k * nb_i + 7) / 8, 256, 0, cst>>>(ws.mid_f16, wws.mid_f16, fws.mid_fitq, M * top_k, inter);
         cudaMemsetAsync(ws.y_f32, 0, (size_t)M * H * sizeof(float), cst);
         sm70_fitq_t5_moe_g8pf_down2_kernel<<<dim3((H / 2 + 7) / 8, gy8), b, 0, cst>>>(
             fws.mid_fitq, down_t5, fws.groups8, fws.d_num_groups8, ws.y_f32, inter, H);
