@@ -1,76 +1,182 @@
-# Lucy Engine (v1.5)
+<p align="center">
+  <img src="docs/lucy_banner.png" alt="Lucy Engine v1.5 — Tesla V100 및 P100 전용 순수 Rust + 커스텀 CUDA LLM 엔진" width="100%">
+</p>
 
-[English](README.md) | [한국어](README_KO.md)
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-Pure%20Rust%202021-orange?style=flat-square&logo=rust" alt="Pure Rust">
+  <img src="https://img.shields.io/badge/CUDA-sm__70%20Volta%20%7C%20sm__60%20Pascal-76B900?style=flat-square&logo=nvidia" alt="CUDA sm_70 sm_60">
+  <img src="https://img.shields.io/badge/Runtime-Zero%20Python%20%C2%B7%203%20MB%20Binary-0284C7?style=flat-square" alt="Zero Python 3 MB Binary">
+  <img src="https://img.shields.io/badge/API-OpenAI%20HTTP%2FSSE-10B981?style=flat-square" alt="OpenAI API">
+  <img src="https://img.shields.io/badge/License-MIT-slate?style=flat-square" alt="MIT License">
+</p>
 
-파이썬 런타임 오버헤드 없이 순수 **Rust + 커스텀 CUDA 커널**로 바닥부터 구현한 데이터센터 레거시 GPU(**NVIDIA Tesla V100 `sm_70`**, **Tesla P100 `sm_60`**) 전용 고성능 LLM 추론 엔진입니다.
+<p align="center">
+  <a href="#빠른-시작">빠른 시작</a> &middot;
+  <a href="#실측-벤치마크">벤치마크</a> &middot;
+  <a href="#장문-프리필-및-무손실-t07-샘플링">장문·무손실 T&gt;0</a> &middot;
+  <a href="#지원-모델-및-내장-gpu-양자화기">모델·양자화</a> &middot;
+  <a href="#하드웨어별-서빙-및-스마트-라우터">서빙</a> &middot;
+  <a href="#아키텍처">아키텍처</a> &middot;
+  <a href="#최근-업데이트">업데이트</a> &middot;
+  <a href="README.md"><b>English</b></a>
+</p>
 
-![Lucy Engine v1.5 아키텍처 및 개요](docs/lucy_v15_overview_ko.png)
+---
 
-## 핵심 특징
+**Lucy Engine**은 파이썬 런타임이나 무거운 프레임워크 오버헤드 없이, 순수 **Rust + 커스텀 CUDA 커널**을 **3 MB 단일 바이너리**로 컴파일한 데이터센터 레거시 GPU(**NVIDIA Tesla V100 `sm_70`**, **Tesla P100 `sm_60`**) 전용 고성능 LLM 추론 엔진입니다.
 
-| 영역 | 구현 기능 |
+- **4&times; V100 32GB · Qwen4-35B-A3B (`TP2x2`)**: 단일 사용자 최대 **`625.1 tok/s`** (`C=1`), 배치 최대 **`2,737.0 tok/s`** (`C=64` 정형 JSON)
+- **4&times; V100 32GB · Qwen3.8-Flash-Next 125B (`TP4`)**: 4-랭크 분산 배치 투기 디코딩 **`623.7 tok/s`** (`C=16`)
+- **4&times; P100 16GB · Qwen4-35B-A3B (`TP2x2`)**: Pascal `sm_60` 네이티브 `__hfma2` 커널 **`453.8 tok/s`** (`C=64`)
+- **장문 프리필 & 무손실 `T=0.7`**: 32K 콜드 프리필 **`6.90초`** (**2.09&times;** 가속), 32K 웜 프리픽스 캐시 **`62.4 ms`** (**115&times;**, 비트 일치), 무손실 `T=0.7` 투기 샘플링 **평균 `386.7` / 피크 `587.3 tok/s`** (비투기 대비 **2.88&times;**)
+
+## 최근 업데이트
+
+- **2026-12-15** — **무손실 `T > 0` 기각 투기 샘플링**(`C=1` 및 `C=2..32` 배치·혼합 온도)과 **GPU 연속 패킹 KV 스냅샷 gather/scatter**(`32K` 웜 `62.4 ms` 복원)를 **35B TP2** 및 **125B TP4** 양쪽 모두에 적용하고, **32K 콜드 프리필 2.09&times; 가속** 커널(`GQA V4b/Split-K`, `FITQ V3`, `GDN WY V2`)을 반영했습니다.
+- **2026-12-15** — 레지스터 파이프라인 `sm_70` W8A16 WMMA, Zero-spill `FITQ 5.1bpw` MoE, 읽기 전용 GDN 검증, 4-버킷 `B=16` DFlash2 생존 컷오프를 추가했습니다(4&times; V100 **`C=1` 625.1 / `C=64` 2,737.0 tok/s**).
+- **2026-12-14** — Tesla P100 전용 `sm_60` 네이티브 `__hfma2` 커널(+50.9% 처리량), 전 백엔드·라우터 통합 `thinking_token_budget`·`reasoning_effort` 제어, 125B 4-랭크 분산 배치 DFlash2를 추가했습니다.
+
+## 빠른 시작
+
+**요구 환경**: Linux (`x86_64`), NVIDIA 드라이버 `>= 535`, CUDA Toolkit `12.x` (`nvcc`, `cuBLAS`), Rust `1.75+` (`cargo`).
+
+### 1. 클론 및 빌드
+
+```bash
+git clone https://github.com/lucy-labs/lucy-engine.git
+cd lucy-engine
+
+# GPU 및 인터커넥트 환경에 맞는 프로필을 선택하세요:
+./build.sh v100-nvlink   # Tesla V100 SXM2 / NVLink (sm_70)
+# ./build.sh v100-pcie   # Tesla V100 PCIe (NVLink 없음, sm_70 + PCIe DDIO)
+# ./build.sh p100        # Tesla P100 PCIe (sm_60 네이티브 __hfma2 + PCIe DDIO)
+```
+
+CUDA 공유 라이브러리(`cuda/build/libv100_sm70.so`)와 `rpath`가 자동 연결된 단일 바이너리(`rust/target/release/lucy-engine`, 약 3 MB)가 한 번에 빌드됩니다.
+
+### 2. OpenAI 호환 서버 실행
+
+표준 AWQ safetensors 모델 디렉터리만 있으면 별도 환경변수 없이 바로 실행할 수 있습니다.
+
+```bash
+CUDA_MODULE_LOADING=EAGER ./rust/target/release/lucy-engine \
+  --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18090 32 131072 lucy-qwen4-35b-a3b-tp2
+```
+
+> 아래 실측 벤치마크의 최대 성능을 내려면 선택형 `FITQ 5.1bpw` / `Lucy-VQ` 양자화 가중치와 `DFlash2` 드래프터를 함께 지정하세요([지원 모델 및 내장 GPU 양자화기](#지원-모델-및-내장-gpu-양자화기), [하드웨어별 서빙](#하드웨어별-서빙-및-스마트-라우터) 참고).
+
+### 3. `curl` 동작 확인
+
+```bash
+# 헬스체크 및 KV 풀 상태 확인
+curl -s http://127.0.0.1:18090/health
+
+# 스트리밍 채팅 완성 (OpenAI 호환 SSE)
+curl -N http://127.0.0.1:18090/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "lucy-qwen4-35b-a3b-tp2",
+    "messages": [{"role": "user", "content": "Rust로 빠른 링 버퍼를 구현해 줘."}],
+    "temperature": 0.7,
+    "top_p": 0.9,
+    "max_tokens": 256,
+    "stream": true
+  }'
+```
+
+## 핵심 장점
+
+| 영역 | V100 · P100 실사용 효과 |
 | --- | --- |
-| **파이썬 0% 단일 바이너리** | 순수 Rust OpenAI 호환 HTTP/SSE 서버(`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`), 내장 BPE 토크나이저(청크 단위 조각 캐시 포함), `<think>` 추론 분리, 다회차 고유 `tool_call` ID 생성, `tools`/`tool_choice`, `response_format`(`json_object` / `json_schema`). |
-| **커스텀 양자화 CUDA 커널** | Zero-spill `FITQ 5.1bpw` MoE(디코드 `g8pf` `M=4..64`·이중 FWHT128 퓨전·소프트웨어 파이프라인 무-아토믹 `64x64` WMMA 프리필), 레지스터 파이프라인 `sm_70` W8A16 WMMA(`BK64` `32x64`/`64x64`, `M=5..64` 융합 HC `down+silu+inj`·GDN 듀얼 및 청크와이즈 `WY` `dv=32` WMMA·GQA 트리플·Router TopK-256·공유 전문가), `W4A8-g128`(`dp4a`), `512`스레드 `93KB` 동적 공유메모리 `Paged-Q8` GQA + Split-K(최대 `M=128` 디코드 및 짧은 접미 프리필), 벡터화 `TopK-16`, CUDA Graph 배치 디코딩. |
-| **Pascal `sm_60` 네이티브 `__hfma2`** | P100의 소프트웨어 `dp4a` 에뮬레이션을 IEEE-754 반정밀도 비트 조립(`0x5000 = 32.0`, 편향 `-39.15625`) 기반 네이티브 `__hfma2` FITQ/W8A16 커널과 `M>=2` cuBLAS GEMM으로 교체해 실측 처리량 +50.9% 향상. |
-| **적응형 · 무손실 `T > 0` 배치 투기 디코딩** | **35B TP2** 및 **125B TP4** 모두 배치 DFlash2(`C=1..32`, `B=8/16`) 지원. `C=1` 읽기 전용 GDN 검증 + 3-커널 커밋, **`C=1` 및 `C=2..32` 배치·혼합 온도 무손실 `T > 0` 기각 투기 샘플링**, 4-버킷 생존 컷오프(`LUCY_DF_SURV_THRESH`, `LUCY_DF_BUCKET`, `LUCY_DF_TRUNC_BLK`), 125B 4-랭크 분산 W8A16 드래프터, 실시간 EMA `auto_k`, 하이브리드 MTP 및 무비용 `Suffix` 드래프트 통합. |
-| **사고 길이 예산 · 추론 강도 제어** | 요청별 `thinking_token_budget`, `reasoning_effort`(`off`..`xhigh`), HTTP 헤더를 35B·125B·스마트 라우터 전 구간에서 일관 강제. 투기 경계 안전 `</think>` 종료와 본문 전용 `max_tokens` 분리 지원. |
-| **메모리 · 프리픽스 캐시 계층** | 활성 페이지만 동적 할당하는 `Paged-Q8` `KvPagePool`(`1.04M–2.60M` 토큰), GPU 연속 패킹 KV gather/scatter(`~62 ms` 웜 32K 복원) 및 턴 경계 스냅샷 기반 GQA+GDN+PLE 전체 상태 RAM 프리픽스 캐시, NVMe 영구 창고(`LUCY_PREFIX_DISK_DIR`), VRAM 0 호스트 RAM PLE 스트리밍. |
-| **다중 섬 스마트 라우터** | Prefix 고정(HRW) 라우팅, 버스트 균등 분산, 우선순위 큐(`-100..100`), 헬스체크 장애 우회, 장기 에이전틱 작업을 위한 무제한 읽기(`LUCY_ROUTER_READ_SECS=0`) 지원. |
-| **멀티 GPU 인터커넥트** | **V100 (`sm_70`)**: NVLink P2P `uint4x4` AllReduce + 벡터화 `uint4` HyperConnection 주입(`H=2048`/`2560`). **V100/P100 PCIe (`sm_70`/`sm_60`)**: PCIe Gen3 DDIO 무복사 AllReduce + 하드웨어 스트림 배리어. |
+| **파이썬 0% · 3 MB 단일 바이너리** | Python·Conda·대용량 런타임 없이 즉시 기동. OpenAI HTTP/SSE 서버, 내장 BPE 토크나이저, `<think>` 분리, Tool-call, JSON 스키마 출력 기본 지원. |
+| **무손실 `T > 0` 투기 샘플링** | `T=0.7, top_p=0.9`에서도 타깃 분포를 수학적으로 보존하면서 단일 **`2.88&times;`**(`386.7` 평균 / `587.3` 피크) 및 배치 `T=0.0` 대비 **`93.9%–96.9%`** 속도 유지(`T=0.0`/`0.7` 혼합 배치 지원). |
+| **장문 프리필 2배 & 62 ms 웜 복원** | 32K 콜드 프리필을 `14.45초 → 6.90초`(**2.09&times;**)로 단축. GPU 연속 패킹 KV gather/scatter 기반 전체 상태 RAM 프리픽스 캐시로 32K 문맥을 **`62.4 ms`** 만에 복원. |
+| **Pascal `sm_60` 네이티브 `__hfma2`** | 하드웨어 `dp4a`가 없는 P100에서 느린 에뮬레이션 대신 IEEE-754 반정밀도 비트 조립 + 네이티브 `__hfma2`와 cuBLAS GEMM으로 **+50.9%** 처리량 달성. |
+| **요청별 사고 길이 예산 제어** | `thinking_token_budget` · `reasoning_effort`(`off`..`xhigh`)를 투기 경계 손상 없이 강제하며, `<think>` 토큰은 본문 `max_tokens`에서 분리. |
+| **다중 섬 스마트 라우터** | 단일 `--serve-router`로 Prefix 고정(HRW) 라우팅, 버스트 균등 분산, 우선순위 큐, 헬스체크 장애 우회, 무제한 에이전틱 읽기(`LUCY_ROUTER_READ_SECS=0`) 통합 제공. |
 
-## 실측 벤치마크 요약
+<details>
+<summary><b>세부 기술 사양: 커스텀 CUDA 커널 및 엔진 내부 구조</b></summary>
 
-전 항목을 OpenAI HTTP/SSE 실기 엔드포인트에서 측정했으며(`FITQ 5.1bpw`, `0 NaN`, 비정상 출력 `0건`, CUDA `Xid 0건`), 공정 비교를 위해 **4-GPU 단위 기준**으로 정리했습니다(8장 V100 호스트는 `TP2x4` 또는 `TP4x2`로 선형 확장됩니다).
+- **양자화 MoE · Dense GEMM (`sm_70`)**: Zero-spill `FITQ 5.1bpw` Hadamard-Trellis MoE(디코드 `g8pf` `M=4..64`, 이중 FWHT128 퓨전, 소프트웨어 파이프라인 무-아토믹 `64x64` WMMA 프리필), 레지스터 파이프라인 `sm_70` W8A16 WMMA(`BK64` `32x64`/`64x64`), `W4A8-g128`(`dp4a`), 융합 HyperConnection `down+silu+inj`, Router TopK-256, 공유 전문가 커널.
+- **어텐션 · 선형 순환(GDN)**: `512`스레드 `93 KB` 동적 공유메모리 `Paged-Q8` GQA WMMA(`V4b`, 런타임 opt-in 폴백 포함), `GQA Split-K`(최대 `M=128` 디코드 및 짧은 접미 프리필), 청크와이즈 GDN `WY`(`dv=32` 4-워프 WMMA), 읽기 전용 GDN `C=1` 검증 + 3-커널 커밋, 벡터화 `TopK-16`.
+- **Pascal `sm_60` 네이티브 경로**: IEEE-754 반정밀도 비트 조립(`0x5000 = 32.0`, 편향 `-39.15625`) 기반 P100 네이티브 `__hfma2` FITQ/W8A16 커널 및 `M>=2` cuBLAS GEMM.
+- **투기 디코딩 파이프라인**: 35B TP2·125B TP4 배치 DFlash2(`C=1..32`, `B=8/16`), 4-버킷 생존 컷오프(`LUCY_DF_SURV_THRESH`, `LUCY_DF_BUCKET`, `LUCY_DF_TRUNC_BLK`), 125B 4-랭크 분산 W8A16 드래프터, 실시간 EMA `auto_k`, 하이브리드 MTP, 무비용 Suffix 드래프트.
+- **메모리 · 인터커넥트**: 동적 할당 `Paged-Q8` `KvPagePool`(`1.04M–2.60M` 토큰), GPU 연속 패킹 KV gather/scatter(`v100_sm70_paged_kv_gather_q8`/`scatter_q8`), 턴 경계 스냅샷, 선택형 NVMe 영구 캐시(`LUCY_PREFIX_DISK_DIR`), VRAM 0 `HostPleTable`, NVLink P2P `uint4x4` AllReduce 및 PCIe Gen3 DDIO 무복사 AllReduce.
+
+</details>
+
+## 실측 벤치마크
+
+![Lucy Engine v1.5 4-GPU 실기 통합 벤치마크 리포트](docs/lucy_v15_3way_report_ko.png)
+
+전 항목을 OpenAI HTTP/SSE 실기 엔드포인트에서 측정했으며(`0 NaN`, 비정상 출력 `0건`, CUDA `Xid 0건`), 공정 비교를 위해 **4-GPU 단위 기준**으로 정리했습니다(8장 V100 호스트는 `TP2x4` 또는 `TP4x2`로 선형 확장됩니다).
 
 | 구성 (4-GPU 실측 기준) | 양자화 · 커널 경로 | `C=1` 산문 / 정형 JSON / 코드 피크 | `C=16` 정형 JSON | `C=32` 산문 / 정형 JSON | 최대 합산 처리량 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **V100 4x32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + 파이프라인 `sm_70` WMMA + `B=16` DFlash2 | `169.6 / 474.3 / 625.1` | `2,036.8` | `1,780.4 / 2,472.3` | **2,737.0 tok/s** (`C=64` 정형) |
-| **V100 4x32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-랭크 분산 배치 DFlash2 | `106.2 / 108.0 / 155.3` | **623.7** | `433.5 / 594.6` | **623.7 tok/s** (`C=16` 정형) |
-| **P100 4x16GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_60` 네이티브 `__hfma2` + cuBLAS | `69.1 / 99.7 / 107.7` | `316.3` | `409.4 / 408.6` | **453.8 tok/s** (`C=64` 정형) |
+| **V100 4&times;32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + 파이프라인 `sm_70` WMMA + `B=16` DFlash2 | `169.6 / 474.3 / 625.1` | `2,036.8` | `1,780.4 / 2,472.3` | **2,737.0 tok/s** (`C=64` 정형) |
+| **V100 4&times;32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-랭크 분산 배치 DFlash2 | `106.2 / 108.0 / 155.3` | **623.7** | `433.5 / 594.6` | **623.7 tok/s** (`C=16` 정형) |
+| **P100 4&times;16GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_60` 네이티브 `__hfma2` + cuBLAS | `69.1 / 99.7 / 107.7` | `316.3` | `409.4 / 408.6` | **453.8 tok/s** (`C=64` 정형) |
 
-### 장문 프리필 및 무손실 `T=0.7` 투기 샘플링 (V100 Qwen4-35B-A3B)
+### 장문 프리필 및 무손실 `T=0.7` 샘플링
+
+**V100 · Qwen4-35B-A3B (`FITQ 5.1bpw`)** 실측 기준:
 
 | 항목 | 측정 범위 | 실측 수치 | 비고 |
 | --- | --- | ---: | --- |
-| **콜드 프리필 `4K` / `16K` / `32K`** | `2x V100` (`TP2`) | **`4,698` / `5,296` / `4,698` tok/s** | `0.865s` (4K) · `3.144s` (16K) · `6.900s` (32K, **2.09×** 가속) |
-| **웜 `32K` 프리픽스 캐시 히트** | `2x V100` (`TP2`) | **`62.4 ms` TTFT** | GPU 연속 패킹 KV gather/scatter (콜드 대비 **115×**, 비트 일치) |
-| **무손실 `T=0.7` (`top_p=0.9`) `C=1`** | `2x V100` (`TP2`) | **평균 `386.7` / 피크 `587.3` tok/s** | 8종 벤치마크 기준 (비투기 `134.4 tok/s` 대비 **2.88×**) |
-| **무손실 `T=0.7` 배치 `C=32` / `C=64`** | `4x V100` (`TP2x2`) | **`1,671.6` (산문) / `2,031.8` (정형) tok/s** | `T=0.0` 대비 `93.9%–96.9%` 유지 · `T=0.0`/`0.7` 혼합 배치 지원 |
+| **콜드 프리필 `4K` / `16K` / `32K`** | `2&times; V100` (`TP2`) | **`4,698` / `5,296` / `4,698` tok/s** | `0.865s` (4K) &middot; `3.144s` (16K) &middot; `6.900s` (32K, `14.45s` 대비 **2.09&times;**) |
+| **웜 `32K` 프리픽스 캐시 히트** | `2&times; V100` (`TP2`) | **`62.4 ms` TTFT** | GPU 연속 패킹 KV gather/scatter (콜드 대비 **115&times;**, 비트 일치) |
+| **멀티턴 `32K` 부분 히트** | `2&times; V100` (`TP2`) | **`846 ms` TTFT** | 캐시된 32K 프리픽스 뒤 턴2 접미 처리 |
+| **무손실 `T=0.7` (`top_p=0.9`) `C=1`** | `2&times; V100` (`TP2`) | **평균 `386.7` / 피크 `587.3` tok/s** | 8종 벤치마크 (비투기 `134.4 tok/s` 대비 **2.88&times;**, 시드 다양성 `3/3`) |
+| **무손실 `T=0.7` 배치 `C=32` / `C=64`** | `4&times; V100` (`TP2x2`) | **`1,671.6` (산문) / `2,031.8` (정형) tok/s** | `T=0.0` 대비 `93.9%–96.9%` 유지 &middot; `T=0.0`/`0.7` 혼합 `C=32`: **`1,600.7 tok/s`** |
 
-![4-GPU 실기 서빙 3종 통합 벤치마크](docs/lucy_v15_3way_report_ko.png)
+> **측정 조건 공개**: V100 실측은 **Tesla V100 SXM2 32GB (300W 전력 제한, 1012 MHz HBM2 OC)** 환경이며(기본 HBM2 클럭 877 MHz), P100 실측은 **Tesla P100 PCIe 16GB (1328 MHz)** 환경입니다. 모든 수치는 클라이언트 기준 OpenAI HTTP/SSE 전체 시간으로 측정했으며, 내장 CLI 벤치마크(`--gen-q35-tp2`, `--bench-fn-tp4`, `--bench-fn-long`)도 함께 제공합니다.
 
-## 빌드 방법
+## 지원 모델 및 내장 GPU 양자화기
 
-환경에 맞는 프로필을 지정해 CUDA 커널 라이브러리와 Rust 바이너리를 한 번에 빌드할 수 있습니다.
+표준 가중치로 바로 시작하거나, 저장소에 포함된 GPU 양자화기로 최대 성능 가중치를 직접 변환할 수 있습니다.
+
+| 가중치 형식 | 실행 방법 | 설명 |
+| --- | --- | --- |
+| **AWQ Safetensors (`W4A16` / `W4A8-g128`)** | `--serve-q35-tp2` / `--serve-fn`에 `<model_dir>` 직접 전달 | 추가 환경변수 없이 즉시 기동 가능. P100에서 AWQ 단독 실행 시 `LUCY_SM60_NO_FAST_MOE=1` 지정. |
+| **Lucy-VQ (`.lvq`, `LQ5` 5.125 bpw / `L2D4` 4.125 bpw)** | `cuda/tools/lucy_quant.py`로 FP8 MoE safetensors 변환 후 `LUCY_VQ_FILE=./model.lvq` 지정 | 저장소에 포함된 내장 GPU 양자화기로 직접 생성(아래 명령 참고). |
+| **FITQ 5.1bpw GGUF + 선택형 DFlash2 드래프터** | `LUCY_FITQ_GGUF_DIR=...` 및 선택적으로 `LUCY_DFLASH2_DIR=...` 지정 | 위 실측 벤치마크의 최고 성능 구성(`B=8/16` 배치 투기 디코딩 포함). |
+
+### FP8 MoE 모델을 Lucy-VQ (`.lvq`)로 직접 양자화하기
 
 ```bash
-# V100 SXM2 / NVLink (sm_70 — TP4 / TP4x2)
-./build.sh v100-nvlink
+# 1. GPU 양자화 공유 라이브러리 빌드
+nvcc -O3 -arch=sm_70 -Xcompiler -fPIC -shared \
+  cuda/tools/lucy_quant.cu -o cuda/tools/liblucy_quant.so
 
-# V100 PCIe (NVLink 없음, sm_70 + PCIe DDIO — TP2 / TP2x2 / TP2x4)
-./build.sh v100-pcie
-
-# P100 PCIe (sm_60 네이티브 __hfma2 + PCIe DDIO — TP2 / TP2x2)
-./build.sh p100
+# 2. FP8 MoE safetensors 변환 (LQ5 = 5.125 bpw, L2D4 = 4.125 bpw)
+python3 cuda/tools/lucy_quant.py \
+  --model-dir ./models/qwen4-35b-fp8 \
+  --out ./models/qwen4-35b-lq5.lvq \
+  --profile lq5 --device 0
 ```
 
-## 하드웨어 구성별 권장 옵션
+## 아키텍처
 
-| 하드웨어 구성 | 빌드 프로필 | 모델 | 병렬 · 섬 구성 | 권장 옵션 |
-| --- | --- | --- | --- | --- |
-| **V100 SXM2 4x/8x32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4` / `TP4 x 2` | `--serve-fn`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
-| **V100 SXM2 4x/8x32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2 x 2` / `TP2 x 4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1` |
-| **V100 PCIe 2x/4x32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2 x 2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
-| **P100 PCIe 2x/4x16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2 x 2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
+![Lucy Engine v1.5 아키텍처 개요](docs/lucy_v15_overview_ko.png)
 
-> DDIO AllReduce 지연 시간을 최소화하려면 TP2 2장씩 같은 CPU 소켓(같은 PCIe 루트)에 묶는 것을 권장합니다. P100에서 `FITQ 5.1bpw` 없이 AWQ만 단독 실행할 때는 `LUCY_SM60_NO_FAST_MOE=1`을 지정하세요.
-
-## 실행 예시
+## 하드웨어별 서빙 및 스마트 라우터
 
 전체 CLI 옵션과 환경변수는 `./rust/target/release/lucy-engine --help`로 확인할 수 있습니다.
 
-### V100 125B TP4 서빙 (FITQ 5.1bpw + 4-랭크 분산 배치 DFlash2)
+| 하드웨어 구성 | 빌드 프로필 | 모델 | 병렬 · 섬 구성 | 권장 옵션 |
+| --- | --- | --- | --- | --- |
+| **V100 SXM2 4&times;/8&times;32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4` / `TP4x2` | `--serve-fn`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
+| **V100 SXM2 4&times;/8&times;32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2x2` / `TP2x4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1` |
+| **V100 PCIe 2&times;/4&times;32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
+| **P100 PCIe 2&times;/4&times;16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
+
+> DDIO AllReduce 지연을 최소화하려면 TP2 2장씩 같은 CPU 소켓(같은 PCIe 루트)에 배치하는 것을 권장합니다.
+
+<details>
+<summary><b>운영 서빙 전체 실행 명령 (V100 125B · V100 35B · P100 35B · 스마트 라우터)</b></summary>
+
+#### V100 125B TP4 서빙 (`FITQ 5.1bpw` + 4-랭크 분산 배치 DFlash2)
 ```bash
 CUDA_MODULE_LOADING=EAGER \
 LUCY_FITQ_GGUF_DIR=./models/fn-fitq-5.1bpw \
@@ -80,7 +186,7 @@ LUCY_KV_POOL_GB=5.0 LUCY_SERVE_MTP_K=7 \
   ./rust/target/release/lucy-engine --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
 ```
 
-### V100 35B TP2 서빙 (FITQ 5.1bpw + 배치 `B=16` DFlash2)
+#### V100 35B TP2 서빙 (`FITQ 5.1bpw` + 배치 `B=16` DFlash2)
 ```bash
 # 섬 A (GPU 0,1)
 CUDA_MODULE_LOADING=EAGER \
@@ -92,7 +198,7 @@ LUCY_DF_CONF_THRESH=0.0 LUCY_DF_SURV_THRESH=0.20 LUCY_DF_BUCKET=1 LUCY_DF_TRUNC_
   ./rust/target/release/lucy-engine --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18090 32 131072 lucy-qwen4-35b-a3b-tp2
 ```
 
-### P100 35B TP2 서빙 (FITQ 5.1bpw + 네이티브 `sm_60` `__hfma2`)
+#### P100 35B TP2 서빙 (`FITQ 5.1bpw` + 네이티브 `sm_60` `__hfma2`)
 ```bash
 # 섬 A (GPU 0,1 — 4장 TP2x2 구성 시 GPU 2,3을 :18092로 추가)
 CUDA_MODULE_LOADING=EAGER \
@@ -102,8 +208,7 @@ LUCY_BATCH_MTP=0 LUCY_BATCH_DFLASH2=0 LUCY_KV_POOL_GB=1.3 LUCY_SERVE_MTP_K=7 \
   ./rust/target/release/lucy-engine --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18091 32 32768 lucy-qwen4-35b-a3b-tp2
 ```
 
-### 스마트 라우터 (`--serve-router`)
-다중 백엔드 Prefix 고정(HRW) 라우팅, 버스트 균등 분산, 헬스체크 장애 우회, 요청 우선순위 전달, 무지연 SSE 스트리밍을 제공합니다. 긴 에이전틱 작업에서 고정 읽기 타임아웃을 해제하려면 `LUCY_ROUTER_READ_SECS=0`을 설정하세요.
+#### 다중 섬 스마트 라우터 (`--serve-router`)
 ```bash
 LUCY_ROUTER_READ_SECS=0 ./rust/target/release/lucy-engine --serve-router 0.0.0.0:18088 \
   --backend lucy-qwen4-flash-next=127.0.0.1:18089 \
@@ -113,15 +218,17 @@ LUCY_ROUTER_READ_SECS=0 ./rust/target/release/lucy-engine --serve-router 0.0.0.0
   --default-model lucy-qwen4-35b-a3b-tp2
 ```
 
+</details>
+
 ## 사고 길이 예산 및 추론 강도 제어
 
 모든 서빙 백엔드(`--serve-fn`, `--serve-q35`, `--serve-q35-tp2`)와 `--serve-router`에서 투기 디코딩 경계를 깨지 않는 요청별 사고 길이 제어를 지원합니다.
 
 - **JSON 요청 필드**: `thinking_token_budget`(`>= 0` 또는 `-1` 무제한), `reasoning_effort`(`off`/`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), `enable_thinking`, `thinking: { type, budget_tokens }`, `reasoning: { effort }`, `output_config: { effort }`, `chat_template_kwargs`.
 - **HTTP 헤더**: 요청 `X-Lucy-Thinking-Budget` · `X-Lucy-Reasoning-Effort`, 응답 `X-Lucy-Think-Budget` · `X-Lucy-Reasoning-Effort` · `X-Lucy-Think-Tokens` · `X-Lucy-Think-Forced`, 그리고 `usage.completion_tokens_details.reasoning_tokens`.
-- **단계별 기본 예산 오버라이드**: `LUCY_EFFORT_MINIMAL_BUDGET`(`128`), `LUCY_EFFORT_LOW_BUDGET`(`512`), `LUCY_EFFORT_MEDIUM_BUDGET`(`2048`), `LUCY_EFFORT_HIGH_BUDGET`(`8192`), `LUCY_EFFORT_XHIGH_BUDGET`(무제한).
+- **단계별 기본 예산**: `minimal=128`, `low=512`, `medium=2048`, `high=8192`, `xhigh=무제한` (`LUCY_EFFORT_*_BUDGET`로 조정 가능).
 - **본문 전용 `max_tokens` 분리**: 기본값(`LUCY_THINK_EXCLUDED_FROM_MAX_TOKENS=1`)에서 `<think>...</think>` 사고 토큰은 `max_tokens`를 차감하지 않으며(`LUCY_MAX_THINK_SAFETY=16384` 안전 상한 유지), 미지정 기본값은 `4096`(`LUCY_DEFAULT_MAX_TOKENS`)입니다.
 
 ## 라이선스
 
-MIT
+[MIT](LICENSE)

@@ -1,78 +1,182 @@
-# Lucy Engine (v1.5)
+<p align="center">
+  <img src="docs/lucy_banner.png" alt="Lucy Engine v1.5 — Pure-Rust + Custom CUDA LLM Engine for Tesla V100 &amp; P100" width="100%">
+</p>
 
-[English](README.md) | [한국어](README_KO.md)
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-Pure%20Rust%202021-orange?style=flat-square&logo=rust" alt="Pure Rust">
+  <img src="https://img.shields.io/badge/CUDA-sm__70%20Volta%20%7C%20sm__60%20Pascal-76B900?style=flat-square&logo=nvidia" alt="CUDA sm_70 sm_60">
+  <img src="https://img.shields.io/badge/Runtime-Zero%20Python%20%C2%B7%203%20MB%20Binary-0284C7?style=flat-square" alt="Zero Python 3 MB Binary">
+  <img src="https://img.shields.io/badge/API-OpenAI%20HTTP%2FSSE-10B981?style=flat-square" alt="OpenAI API">
+  <img src="https://img.shields.io/badge/License-MIT-slate?style=flat-square" alt="MIT License">
+</p>
 
-Pure-Rust + custom CUDA LLM inference engine built from scratch for legacy datacenter GPUs (**NVIDIA Tesla V100 `sm_70`** and **Tesla P100 `sm_60`**) with zero Python runtime overhead.
+<p align="center">
+  <a href="#quickstart">Quickstart</a> &middot;
+  <a href="#live-benchmarks">Benchmarks</a> &middot;
+  <a href="#long-context-prefill--lossless-t07-sampling">Long Context &amp; T&gt;0</a> &middot;
+  <a href="#models--built-in-gpu-quantizer">Models &amp; Quantization</a> &middot;
+  <a href="#serving-profiles--smart-router">Serving</a> &middot;
+  <a href="#architecture">Architecture</a> &middot;
+  <a href="#latest-updates">Updates</a> &middot;
+  <a href="README_KO.md"><b>한국어</b></a>
+</p>
 
-> **한국어 요약**: 파이썬 런타임 없이 순수 Rust + 커스텀 CUDA 커널로 구현한 V100(`sm_70`) · P100(`sm_60`) 전용 LLM 추론 엔진입니다. 자세한 한국어 문서는 [README_KO.md](README_KO.md)를 참고하세요.
+---
 
-![Lucy Engine v1.5 Architecture & Overview](docs/lucy_v15_overview.png)
+**Lucy Engine** is a pure-Rust + custom CUDA LLM inference engine built from scratch for legacy datacenter GPUs (**NVIDIA Tesla V100 `sm_70`** and **Tesla P100 `sm_60`**) — compiled into a single **3 MB native binary** with **zero Python or framework runtime overhead**.
 
-## Key Features
+- **4&times; V100 32GB · Qwen4-35B-A3B (`TP2x2`)**: up to **`625.1 tok/s`** single-user (`C=1`), **`2,737.0 tok/s`** batched (`C=64` sJSON)
+- **4&times; V100 32GB · Qwen3.8-Flash-Next 125B (`TP4`)**: **`623.7 tok/s`** (`C=16`) with 4-rank sharded batched speculation
+- **4&times; P100 16GB · Qwen4-35B-A3B (`TP2x2`)**: **`453.8 tok/s`** (`C=64`) using native Pascal `sm_60` `__hfma2` kernels
+- **Long Context & Lossless `T=0.7`**: **`6.90 s`** cold 32K prefill (**2.09&times;** speedup), **`62.4 ms`** warm 32K prefix cache hit (**115&times;**, bit-exact), and **`386.7 tok/s` avg / `587.3 tok/s` peak** lossless `T=0.7` speculation (**2.88&times;** over non-speculative decoding)
 
-| Area | Native Capability |
+## Latest Updates
+
+- **2026-12-15** — Ported **lossless `T > 0` speculative rejection sampling** (`C=1` & `C=2..32` batched/mixed-temperature) and **GPU-packed contiguous KV snapshot gather/scatter** (`62.4 ms` warm 32K restore) to both **35B TP2** and **125B TP4**, alongside **2.09&times; faster 32K cold prefill** kernels (`GQA V4b/Split-K`, `FITQ V3`, `GDN WY V2`).
+- **2026-12-15** — Landed register-pipelined `sm_70` W8A16 WMMA, zero-spill `FITQ 5.1bpw` MoE, read-only GDN verification, and 4-bucket `B=16` DFlash2 survival cutoff (**`625.1 tok/s` `C=1`**, **`2,737.0 tok/s` `C=64`** on 4&times; V100).
+- **2026-12-14** — Added native Pascal `sm_60` `__hfma2` kernels for Tesla P100 (+50.9% throughput), per-request `thinking_token_budget` / `reasoning_effort` clamping across all backends & router, and 4-rank sharded batched DFlash2 for 125B.
+
+## Quickstart
+
+**Prerequisites**: Linux (`x86_64`), NVIDIA Driver `>= 535`, CUDA Toolkit `12.x` (`nvcc`, `cuBLAS`), Rust `1.75+` (`cargo`).
+
+### 1. Clone & Build
+
+```bash
+git clone https://github.com/lucy-labs/lucy-engine.git
+cd lucy-engine
+
+# Pick the profile matching your GPUs & interconnect:
+./build.sh v100-nvlink   # Tesla V100 SXM2 / NVLink (sm_70)
+# ./build.sh v100-pcie   # Tesla V100 PCIe without NVLink (sm_70 + PCIe DDIO)
+# ./build.sh p100        # Tesla P100 PCIe (sm_60 native __hfma2 + PCIe DDIO)
+```
+
+This compiles `cuda/build/libv100_sm70.so` and the standalone `rust/target/release/lucy-engine` binary (~3 MB) with `rpath` linked automatically.
+
+### 2. Start the OpenAI-Compatible Server
+
+Standard AWQ safetensors work directly with no extra environment variables:
+
+```bash
+CUDA_MODULE_LOADING=EAGER ./rust/target/release/lucy-engine \
+  --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18090 32 131072 lucy-qwen4-35b-a3b-tp2
+```
+
+> For maximum benchmark throughput, add optional `FITQ 5.1bpw` / `Lucy-VQ` quantized MoE weights and a `DFlash2` drafter (see [Models & Built-in GPU Quantizer](#models--built-in-gpu-quantizer) and [Serving Profiles](#serving-profiles--smart-router)).
+
+### 3. Verify with `curl`
+
+```bash
+# Health & KV pool status
+curl -s http://127.0.0.1:18090/health
+
+# Streaming chat completion (OpenAI-compatible SSE)
+curl -N http://127.0.0.1:18090/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "lucy-qwen4-35b-a3b-tp2",
+    "messages": [{"role": "user", "content": "Write a fast Rust ring buffer."}],
+    "temperature": 0.7,
+    "top_p": 0.9,
+    "max_tokens": 256,
+    "stream": true
+  }'
+```
+
+## Why Lucy Engine?
+
+| Capability | What It Gives You on V100 / P100 |
 | --- | --- |
-| **Zero-Python Single Binary** | Pure-Rust OpenAI-compatible HTTP/SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`) with built-in BPE tokenizer (with per-chunk piece cache), `<think>` reasoning split, unique multi-turn `tool_call` IDs, `tools`/`tool_choice`, and `response_format` (`json_object` / `json_schema`). |
-| **Custom Quantized CUDA Kernels** | Zero-spill `FITQ 5.1bpw` MoE (decode `g8pf` `M=4..64`, fused dual FWHT128, and software-pipelined zero-atomic `64x64` WMMA prefill), register-pipelined `sm_70` W8A16 WMMA (`BK64` `32x64`/`64x64`, `M=5..64` fused HC `down+silu+inj`, GDN dual & chunkwise `WY` `dv=32` WMMA, GQA triple, Router TopK-256, Shared Expert), `W4A8-g128` (`dp4a`), `512`-thread `93KB` dynamic-smem `Paged-Q8` GQA + Split-K (decode up to `M=128` & short-suffix prefill), vectorized `TopK-16`, and CUDA Graph batched decode. |
-| **Pascal `sm_60` Native `__hfma2`** | Replaces emulated `dp4a` on Tesla P100 with bit-exact IEEE-754 half bit construction (`0x5000 = 32.0`, `-39.15625` bias) for FITQ 5.1bpw MoE and W8A16 projections, plus `M>=2` cuBLAS GEMM (+50.9% live throughput gain). |
-| **Adaptive & Lossless `T > 0` Speculative Decoding** | **35B TP2** & **125B TP4**: Batched DFlash2 (`C=1..32`, `B=8/16`) with read-only GDN `C=1` verification + 3-kernel commit, **lossless `T > 0` speculative rejection sampling** across both `C=1` and `C=2..32` batched/mixed-temperature slots, 4-bucket survival-cutoff verification (`LUCY_DF_SURV_THRESH`, `LUCY_DF_BUCKET`, `LUCY_DF_TRUNC_BLK`), 4-rank sharded W8A16 drafter (125B), real-time EMA `auto_k`, hybrid MTP, and zero-cost `Suffix` drafting. |
-| **Thinking Budget & Reasoning Effort** | Per-request `thinking_token_budget`, `reasoning_effort` (`off`..`xhigh`), and HTTP headers enforced consistently across 35B, 125B, and Smart Router with speculative-safe `</think>` boundary clamping and answer-scoped `max_tokens`. |
-| **Memory & Prefix Cache Hierarchy** | Dynamic on-demand `Paged-Q8` `KvPagePool` (`1.04M–2.60M` tokens), full-state host RAM prefix cache (GQA KV + GDN recurrent + PLE states) with GPU-packed contiguous KV gather/scatter (`~62 ms` warm 32K restore), turn-boundary snapshotting, optional NVMe persistence (`LUCY_PREFIX_DISK_DIR`), and zero-VRAM `HostPleTable` streaming. |
-| **Multi-Island Smart Router** | Prefix-affinity (HRW) load balancing across multiple GPU islands, burst balancing, priority queue (`-100..100`), health-checked failover, and configurable unlimited upstream read timeout (`LUCY_ROUTER_READ_SECS=0`) for long agentic workflows. |
-| **Multi-GPU Interconnect** | **V100 (`sm_70`)**: NVLink P2P `uint4x4` AllReduce + vectorized `uint4` HyperConnection injection (`H=2048`/`2560`). **V100/P100 PCIe (`sm_70`/`sm_60`)**: PCIe Gen3 DDIO zero-copy AllReduce with hardware stream barriers. |
+| **Zero-Python 3 MB Binary** | Starts cleanly without Python, Conda, or heavyweight containers. Native OpenAI HTTP/SSE server, built-in BPE tokenizer, `<think>` separation, tool calling, and JSON schema output. |
+| **Lossless `T > 0` Speculation** | Keeps **`2.88&times;`** single-user speed (`386.7` avg / `587.3` peak) and **`93.9%–96.9%`** of greedy batch speed at `T=0.7, top_p=0.9` with mathematically exact target distribution preservation — even in mixed `T=0.0`/`T=0.7` batches. |
+| **2&times; Faster Long-Context Prefill & 62 ms Warm Hit** | Cold 32K prefill cut from `14.45 s` to `6.90 s` (**2.09&times;**). Full-state RAM prefix cache (GQA KV + GDN recurrent + PLE) with GPU-packed contiguous gather/scatter restores 32K context in **`62.4 ms`**. |
+| **Native Pascal `sm_60` `__hfma2`** | Tesla P100 lacks hardware `dp4a`. Lucy replaces emulated INT8 dot products with IEEE-754 half bit construction + native `__hfma2` and cuBLAS GEMM for **+50.9%** live throughput. |
+| **Per-Request Thinking Budget** | Enforce `thinking_token_budget` or `reasoning_effort` (`off`..`xhigh`) per request without breaking speculative boundaries, with `<think>` tokens excluded from answer `max_tokens`. |
+| **Multi-Island Smart Router** | Single `--serve-router` binary balances across 2-GPU / 4-GPU islands with prefix-affinity (HRW) routing, burst balancing, priority queuing, failover, and unlimited agentic read timeouts (`LUCY_ROUTER_READ_SECS=0`). |
 
-## Live Benchmark Summary
+<details>
+<summary><b>Deep-Dive: Custom CUDA Kernels &amp; Engine Internals</b></summary>
 
-All results measured end-to-end on live OpenAI HTTP/SSE endpoints (`FITQ 5.1bpw`, `0 NaN`, `0` corrupt outputs, `0` CUDA Xid). Reported on a uniform **4-GPU basis** (8x V100 hosts scale linearly via `TP2x4` or `TP4x2`).
+- **Quantized MoE & Dense GEMM (`sm_70`)**: Zero-spill `FITQ 5.1bpw` Hadamard-Trellis MoE (decode `g8pf` `M=4..64`, fused dual FWHT128, software-pipelined zero-atomic `64x64` WMMA prefill), register-pipelined `sm_70` W8A16 WMMA (`BK64` `32x64`/`64x64`), `W4A8-g128` (`dp4a`), fused HyperConnection `down+silu+inj`, Router TopK-256, and Shared Expert kernels.
+- **Attention & Linear Recurrence**: `512`-thread `93 KB` dynamic-smem `Paged-Q8` GQA WMMA (`V4b`) with runtime opt-in fallback, `GQA Split-K` (decode up to `M=128` and short-suffix prefill), chunkwise GDN `WY` (`dv=32` 4-warp WMMA), read-only GDN `C=1` speculative verification + 3-kernel commit, and vectorized `TopK-16`.
+- **Pascal `sm_60` Native Path**: Bit-exact IEEE-754 half bit construction (`0x5000 = 32.0`, `-39.15625` bias) executing native `__hfma2` on P100 for FITQ 5.1bpw MoE and W8A16 projections, plus `M>=2` cuBLAS GEMM.
+- **Speculative Decoding Pipeline**: Batched DFlash2 (`C=1..32`, `B=8/16`) on both 35B TP2 and 125B TP4, 4-bucket survival-cutoff verification (`LUCY_DF_SURV_THRESH`, `LUCY_DF_BUCKET`, `LUCY_DF_TRUNC_BLK`), 4-rank sharded W8A16 drafter (125B), real-time EMA `auto_k`, hybrid MTP, and zero-cost Suffix drafting.
+- **Memory & Interconnect**: Dynamic on-demand `Paged-Q8` `KvPagePool` (`1.04M–2.60M` tokens), GPU-packed contiguous KV gather/scatter (`v100_sm70_paged_kv_gather_q8`/`scatter_q8`), turn-boundary snapshotting, optional NVMe persistence (`LUCY_PREFIX_DISK_DIR`), zero-VRAM `HostPleTable`, NVLink P2P `uint4x4` AllReduce, and PCIe Gen3 DDIO zero-copy AllReduce.
+
+</details>
+
+## Live Benchmarks
+
+![Lucy Engine v1.5 Live 4-GPU Benchmark Report](docs/lucy_v15_3way_report.png)
+
+All results below were measured end-to-end against live OpenAI HTTP/SSE endpoints (`0 NaN`, `0` corrupt outputs, `0` CUDA Xid) and normalized to a uniform **4-GPU basis** (8&times; V100 hosts scale linearly via `TP2x4` or `TP4x2`).
 
 | Configuration (4-GPU Basis) | Quantization / Kernel Path | `C=1` Prose / sJSON / Code Peak | `C=16` sJSON | `C=32` Prose / sJSON | Peak Aggregate |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **V100 4x32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + Pipelined `sm_70` WMMA + `B=16` DFlash2 | `169.6 / 474.3 / 625.1` | `2,036.8` | `1,780.4 / 2,472.3` | **2,737.0 tok/s** (`C=64` sJSON) |
-| **V100 4x32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-Rank Sharded Batched DFlash2 | `106.2 / 108.0 / 155.3` | **623.7** | `433.5 / 594.6` | **623.7 tok/s** (`C=16` sJSON) |
-| **P100 4x16GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_60` Native `__hfma2` + cuBLAS | `69.1 / 99.7 / 107.7` | `316.3` | `409.4 / 408.6` | **453.8 tok/s** (`C=64` sJSON) |
+| **V100 4&times;32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + Pipelined `sm_70` WMMA + `B=16` DFlash2 | `169.6 / 474.3 / 625.1` | `2,036.8` | `1,780.4 / 2,472.3` | **2,737.0 tok/s** (`C=64` sJSON) |
+| **V100 4&times;32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-Rank Sharded Batched DFlash2 | `106.2 / 108.0 / 155.3` | **623.7** | `433.5 / 594.6` | **623.7 tok/s** (`C=16` sJSON) |
+| **P100 4&times;16GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_60` Native `__hfma2` + cuBLAS | `69.1 / 99.7 / 107.7` | `316.3` | `409.4 / 408.6` | **453.8 tok/s** (`C=64` sJSON) |
 
-### Long-Context Prefill & Lossless `T=0.7` Sampling (V100 Qwen4-35B-A3B)
+### Long-Context Prefill & Lossless `T=0.7` Sampling
+
+Measured on **V100 · Qwen4-35B-A3B (`FITQ 5.1bpw`)**:
 
 | Workload | Hardware Scope | Live Measurement | Notes |
 | --- | --- | ---: | --- |
-| **Cold Prefill `4K` / `16K` / `32K`** | `2x V100` (`TP2`) | **`4,698` / `5,296` / `4,698` tok/s** | `0.865s` (4K) · `3.144s` (16K) · `6.900s` (32K, **2.09×** speedup) |
-| **Warm `32K` Prefix Cache Hit** | `2x V100` (`TP2`) | **`62.4 ms` TTFT** | GPU-packed contiguous KV gather/scatter (**115×** vs cold, bit-exact) |
-| **Lossless `T=0.7` (`top_p=0.9`) `C=1`** | `2x V100` (`TP2`) | **`386.7` avg / `587.3` peak tok/s** | 8-prompt suite (**2.88×** vs non-speculative `134.4 tok/s`) |
-| **Lossless `T=0.7` Batched `C=32` / `C=64`** | `4x V100` (`TP2x2`) | **`1,671.6` (Prose) / `2,031.8` (sJSON) tok/s** | `93.9%–96.9%` of greedy `T=0.0` speed; mixed `T=0.0`/`0.7` batches supported |
+| **Cold Prefill `4K` / `16K` / `32K`** | `2&times; V100` (`TP2`) | **`4,698` / `5,296` / `4,698` tok/s** | `0.865s` (4K) &middot; `3.144s` (16K) &middot; `6.900s` (32K, **2.09&times;** vs `14.45s`) |
+| **Warm `32K` Prefix Cache Hit** | `2&times; V100` (`TP2`) | **`62.4 ms` TTFT** | GPU-packed contiguous KV gather/scatter (**115&times;** vs cold, bit-exact) |
+| **Multi-Turn `32K` Partial Hit** | `2&times; V100` (`TP2`) | **`846 ms` TTFT** | Turn-2 suffix append on cached 32K prefix |
+| **Lossless `T=0.7` (`top_p=0.9`) `C=1`** | `2&times; V100` (`TP2`) | **`386.7` avg / `587.3` peak tok/s** | 8-prompt suite (**2.88&times;** vs `134.4 tok/s` non-speculative; `3/3` seed diversity) |
+| **Lossless `T=0.7` Batched `C=32` / `C=64`** | `4&times; V100` (`TP2x2`) | **`1,671.6` (Prose) / `2,031.8` (sJSON) tok/s** | `93.9%–96.9%` of greedy `T=0.0`; mixed `T=0.0`/`0.7` `C=32`: **`1,600.7 tok/s`** |
 
-![Live 4-GPU Serving Benchmark](docs/lucy_v15_3way_report.png)
+> **Test Conditions & Transparency**: V100 measurements were taken on **Tesla V100 SXM2 32GB** at **300W power limit** with **1012 MHz HBM2 OC** (vs 877 MHz default HBM2); P100 measurements were taken on **Tesla P100 PCIe 16GB** at **1328 MHz**. All serving numbers measure full client wall-clock throughput over OpenAI HTTP/SSE. Built-in CLI micro-benchmarks are included (`--gen-q35-tp2`, `--bench-fn-tp4`, `--bench-fn-long`).
 
-## Build
+## Models & Built-in GPU Quantizer
 
-Use the unified build script to compile both the CUDA kernel library and the Rust binary with the matching GPU/interconnect profile:
+Lucy Engine supports three weight paths so you can start immediately on standard weights or build maximum-throughput quantized experts on your own GPUs:
+
+| Weight Format | How to Use | Notes |
+| --- | --- | --- |
+| **AWQ Safetensors (`W4A16` / `W4A8-g128`)** | Pass `<model_dir>` directly to `--serve-q35-tp2` / `--serve-fn` | Works out of the box with zero extra environment variables. On P100 AWQ-only setups, set `LUCY_SM60_NO_FAST_MOE=1`. |
+| **Lucy-VQ (`.lvq`, `LQ5` 5.125 bpw / `L2D4` 4.125 bpw)** | Quantize FP8 MoE safetensors with `cuda/tools/lucy_quant.py` and load via `LUCY_VQ_FILE=./model.lvq` | Self-contained GPU quantizer included in this repository (see below). |
+| **FITQ 5.1bpw GGUF + Optional DFlash2 Drafter** | Set `LUCY_FITQ_GGUF_DIR=...` and optionally `LUCY_DFLASH2_DIR=...` | Highest-throughput path used for the live benchmarks above (`B=8/16` batched speculation). |
+
+### Quantize Your Own FP8 MoE Model to Lucy-VQ (`.lvq`)
 
 ```bash
-# V100 SXM2 / NVLink (sm_70 — TP4 / TP4x2)
-./build.sh v100-nvlink
+# 1. Build the GPU quantizer shared library
+nvcc -O3 -arch=sm_70 -Xcompiler -fPIC -shared \
+  cuda/tools/lucy_quant.cu -o cuda/tools/liblucy_quant.so
 
-# V100 PCIe without NVLink (sm_70 + PCIe DDIO — TP2 / TP2x2 / TP2x4)
-./build.sh v100-pcie
-
-# P100 PCIe (sm_60 native __hfma2 + PCIe DDIO — TP2 / TP2x2)
-./build.sh p100
+# 2. Quantize FP8 MoE safetensors (LQ5 = 5.125 bpw, L2D4 = 4.125 bpw)
+python3 cuda/tools/lucy_quant.py \
+  --model-dir ./models/qwen4-35b-fp8 \
+  --out ./models/qwen4-35b-lq5.lvq \
+  --profile lq5 --device 0
 ```
 
-## Configuration Matrix
+## Architecture
 
-| Hardware Setup | Build Profile | Model | Mode / Islands | Recommended Flags |
-| --- | --- | --- | --- | --- |
-| **V100 SXM2 4x/8x32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4` / `TP4 x 2` | `--serve-fn`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
-| **V100 SXM2 4x/8x32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2 x 2` / `TP2 x 4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1` |
-| **V100 PCIe 2x/4x32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2 x 2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
-| **P100 PCIe 2x/4x16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2 x 2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
+![Lucy Engine v1.5 Architecture Overview](docs/lucy_v15_overview.png)
 
-> Place each 2-GPU TP2 pair on the same CPU socket / PCIe root for lowest DDIO AllReduce latency. For P100 AWQ-only deployments without `FITQ 5.1bpw`, set `LUCY_SM60_NO_FAST_MOE=1`.
-
-## Run
+## Serving Profiles & Smart Router
 
 Run `./rust/target/release/lucy-engine --help` to inspect all CLI modes and environment variables.
 
-### V100 125B TP4 Serving (FITQ 5.1bpw + 4-Rank Sharded Batched DFlash2)
+| Hardware Setup | Build Profile | Model | Parallelism | Key Environment Variables |
+| --- | --- | --- | --- | --- |
+| **V100 SXM2 4&times;/8&times;32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4` / `TP4x2` | `--serve-fn`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
+| **V100 SXM2 4&times;/8&times;32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2x2` / `TP2x4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1` |
+| **V100 PCIe 2&times;/4&times;32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
+| **P100 PCIe 2&times;/4&times;16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
+
+> Place each 2-GPU TP2 pair on the same CPU socket / PCIe root for lowest DDIO AllReduce latency.
+
+<details>
+<summary><b>Full Production Launch Commands (V100 125B, V100 35B, P100 35B, Smart Router)</b></summary>
+
+#### V100 125B TP4 Serving (`FITQ 5.1bpw` + 4-Rank Sharded Batched DFlash2)
 ```bash
 CUDA_MODULE_LOADING=EAGER \
 LUCY_FITQ_GGUF_DIR=./models/fn-fitq-5.1bpw \
@@ -82,7 +186,7 @@ LUCY_KV_POOL_GB=5.0 LUCY_SERVE_MTP_K=7 \
   ./rust/target/release/lucy-engine --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
 ```
 
-### V100 35B TP2 Serving (FITQ 5.1bpw + Batched `B=16` DFlash2)
+#### V100 35B TP2 Serving (`FITQ 5.1bpw` + Batched `B=16` DFlash2)
 ```bash
 # Island A (GPUs 0,1)
 CUDA_MODULE_LOADING=EAGER \
@@ -94,7 +198,7 @@ LUCY_DF_CONF_THRESH=0.0 LUCY_DF_SURV_THRESH=0.20 LUCY_DF_BUCKET=1 LUCY_DF_TRUNC_
   ./rust/target/release/lucy-engine --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18090 32 131072 lucy-qwen4-35b-a3b-tp2
 ```
 
-### P100 35B TP2 Serving (FITQ 5.1bpw + Native `sm_60` `__hfma2`)
+#### P100 35B TP2 Serving (`FITQ 5.1bpw` + Native `sm_60` `__hfma2`)
 ```bash
 # Island A (GPUs 0,1 — add GPUs 2,3 on :18092 for 4-GPU TP2x2)
 CUDA_MODULE_LOADING=EAGER \
@@ -104,8 +208,7 @@ LUCY_BATCH_MTP=0 LUCY_BATCH_DFLASH2=0 LUCY_KV_POOL_GB=1.3 LUCY_SERVE_MTP_K=7 \
   ./rust/target/release/lucy-engine --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18091 32 32768 lucy-qwen4-35b-a3b-tp2
 ```
 
-### Smart Router (`--serve-router`)
-Prefix-affinity (HRW) routing across multiple islands, burst load balancing, health-checked failover, priority forwarding, and zero-buffering SSE streaming. Set `LUCY_ROUTER_READ_SECS=0` to disable fixed read timeouts for long-running agentic sessions:
+#### Multi-Island Smart Router (`--serve-router`)
 ```bash
 LUCY_ROUTER_READ_SECS=0 ./rust/target/release/lucy-engine --serve-router 0.0.0.0:18088 \
   --backend lucy-qwen4-flash-next=127.0.0.1:18089 \
@@ -115,15 +218,17 @@ LUCY_ROUTER_READ_SECS=0 ./rust/target/release/lucy-engine --serve-router 0.0.0.0
   --default-model lucy-qwen4-35b-a3b-tp2
 ```
 
+</details>
+
 ## Thinking Budget & Reasoning Effort Control
 
-All serving backends (`--serve-fn`, `--serve-q35`, `--serve-q35-tp2`) and `--serve-router` enforce per-request thinking controls with speculative-safe `</think>` boundary clamping:
+All serving backends (`--serve-fn`, `--serve-q35`, `--serve-q35-tp2`) and `--serve-router` enforce per-request thinking limits with speculative-safe `</think>` clamping:
 
 - **JSON fields**: `thinking_token_budget` (`>= 0` or `-1` unlimited), `reasoning_effort` (`off`/`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), `enable_thinking`, `thinking: { type, budget_tokens }`, `reasoning: { effort }`, `output_config: { effort }`, and `chat_template_kwargs`.
 - **HTTP headers**: `X-Lucy-Thinking-Budget` and `X-Lucy-Reasoning-Effort` (responses emit `X-Lucy-Think-Budget`, `X-Lucy-Reasoning-Effort`, `X-Lucy-Think-Tokens`, `X-Lucy-Think-Forced`, plus `usage.completion_tokens_details.reasoning_tokens`).
-- **Effort budget overrides**: `LUCY_EFFORT_MINIMAL_BUDGET` (`128`), `LUCY_EFFORT_LOW_BUDGET` (`512`), `LUCY_EFFORT_MEDIUM_BUDGET` (`2048`), `LUCY_EFFORT_HIGH_BUDGET` (`8192`), `LUCY_EFFORT_XHIGH_BUDGET` (unlimited).
+- **Default effort budgets**: `minimal=128`, `low=512`, `medium=2048`, `high=8192`, `xhigh=unlimited` (overridable via `LUCY_EFFORT_*_BUDGET`).
 - **Answer-scoped `max_tokens`**: By default (`LUCY_THINK_EXCLUDED_FROM_MAX_TOKENS=1`), `<think>...</think>` reasoning tokens do not consume `max_tokens` (bounded by `LUCY_MAX_THINK_SAFETY=16384`; default `max_tokens=4096` via `LUCY_DEFAULT_MAX_TOKENS`).
 
 ## License
 
-MIT
+[MIT](LICENSE)
