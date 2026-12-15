@@ -806,6 +806,16 @@ static __device__ __forceinline__ void lucy_i8x4_to_h2x2(uint32_t u4, __half2& h
     h01 = __hadd2(*reinterpret_cast<const __half2*>(&lo), bias);
     h23 = __hadd2(*reinterpret_cast<const __half2*>(&hi), bias);
 }
+#ifdef LUCY_TARGET_SM60
+static __device__ __forceinline__ void sm60_i8x4_to_h2x2_div16(uint32_t u4, __half2& h01, __half2& h23) {
+    uint32_t x = u4 ^ 0x80808080u;
+    const __half2 bias = __float2half2_rn(-40.0f);
+    uint32_t u01 = 0x50005000u | ((x & 0x000000FFu) << 1) | ((x & 0x0000FF00u) << 9);
+    uint32_t u23 = 0x50005000u | ((x >> 15) & 0x000001FEu) | ((x >> 7) & 0x01FE0000u);
+    h01 = __hadd2(*reinterpret_cast<const __half2*>(&u01), bias);
+    h23 = __hadd2(*reinterpret_cast<const __half2*>(&u23), bias);
+}
+#endif
 #endif
 
 __global__ void sm70_qwen4_hc_group_rmsnorm_reg128_kernel(
@@ -1297,6 +1307,35 @@ __global__ void sm70_w8a16_gemv_multim_kernel(
     float acc[TM];
     #pragma unroll
     for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+#ifdef LUCY_TARGET_SM60
+    for (int32_t i = lane; i < k16; i += 32) {
+        uint4 wi = __ldg(&w16[i]);
+        __half2 wh[8];
+        sm60_i8x4_to_h2x2_div16(wi.x, wh[0], wh[1]);
+        sm60_i8x4_to_h2x2_div16(wi.y, wh[2], wh[3]);
+        sm60_i8x4_to_h2x2_div16(wi.z, wh[4], wh[5]);
+        sm60_i8x4_to_h2x2_div16(wi.w, wh[6], wh[7]);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const uint4* xptr = reinterpret_cast<const uint4*>(x + (size_t)m * K) + (i << 1);
+            uint4 xv0 = __ldg(&xptr[0]);
+            uint4 xv1 = __ldg(&xptr[1]);
+            const __half2* xh0 = reinterpret_cast<const __half2*>(&xv0);
+            const __half2* xh1 = reinterpret_cast<const __half2*>(&xv1);
+            __half2 hacc = __hmul2(wh[0], xh0[0]);
+            hacc = __hfma2(wh[1], xh0[1], hacc);
+            hacc = __hfma2(wh[2], xh0[2], hacc);
+            hacc = __hfma2(wh[3], xh0[3], hacc);
+            hacc = __hfma2(wh[4], xh1[0], hacc);
+            hacc = __hfma2(wh[5], xh1[1], hacc);
+            hacc = __hfma2(wh[6], xh1[2], hacc);
+            hacc = __hfma2(wh[7], xh1[3], hacc);
+            float2 hf = __half22float2(hacc);
+            acc[m] += hf.x + hf.y;
+        }
+    }
+    const float sc = __half2float(__ldg(&w_sc[n])) * 16.0f;
+#else
     for (int32_t i = lane; i < k16; i += 32) {
         uint4 wi = __ldg(&w16[i]);
         uint32_t ws[4] = {wi.x, wi.y, wi.z, wi.w};
@@ -1328,6 +1367,7 @@ __global__ void sm70_w8a16_gemv_multim_kernel(
         }
     }
     const float sc = __half2float(__ldg(&w_sc[n]));
+#endif
     #pragma unroll
     for (int m = 0; m < TM; ++m) {
         float v = warp_reduce_sum(acc[m]) * sc;
@@ -1549,6 +1589,25 @@ __global__ void sm70_w8a16_shared_gate_up_swiglu_gs_multim_kernel(
     for (int32_t i = lane; i < k8; i += 32) {
         uint2 gi = __ldg(&wg8[i]); uint2 ui = __ldg(&wu8[i]);
         __half2 gh0, gh1, gh2, gh3, uh0, uh1, uh2, uh3;
+#ifdef LUCY_TARGET_SM60
+        sm60_i8x4_to_h2x2_div16(gi.x, gh0, gh1); sm60_i8x4_to_h2x2_div16(gi.y, gh2, gh3);
+        sm60_i8x4_to_h2x2_div16(ui.x, uh0, uh1); sm60_i8x4_to_h2x2_div16(ui.y, uh2, uh3);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + (size_t)m * K) + i);
+            const __half2* xh = reinterpret_cast<const __half2*>(&xv);
+            __half2 hg = __hmul2(gh0, xh[0]);
+            __half2 hu = __hmul2(uh0, xh[0]);
+            hg = __hfma2(gh1, xh[1], hg); hu = __hfma2(uh1, xh[1], hu);
+            hg = __hfma2(gh2, xh[2], hg); hu = __hfma2(uh2, xh[2], hu);
+            hg = __hfma2(gh3, xh[3], hg); hu = __hfma2(uh3, xh[3], hu);
+            float2 fg2 = __half22float2(hg); float2 fu2 = __half22float2(hu);
+            ga[m] += fg2.x + fg2.y; ua[m] += fu2.x + fu2.y;
+        }
+    }
+    const float sg = __half2float(__ldg(&wg_sc[n])) * 16.0f;
+    const float su = __half2float(__ldg(&wu_sc[n])) * 16.0f;
+#else
         lucy_i8x4_to_h2x2(gi.x, gh0, gh1); lucy_i8x4_to_h2x2(gi.y, gh2, gh3);
         lucy_i8x4_to_h2x2(ui.x, uh0, uh1); lucy_i8x4_to_h2x2(ui.y, uh2, uh3);
         float2 fg[4] = {__half22float2(gh0), __half22float2(gh1), __half22float2(gh2), __half22float2(gh3)};
@@ -1567,6 +1626,7 @@ __global__ void sm70_w8a16_shared_gate_up_swiglu_gs_multim_kernel(
     }
     const float sg = __half2float(__ldg(&wg_sc[n]));
     const float su = __half2float(__ldg(&wu_sc[n]));
+#endif
     #pragma unroll
     for (int m = 0; m < TM; ++m) {
         float g = warp_reduce_sum(ga[m]) * sg;
@@ -2165,6 +2225,30 @@ v100_status_t v100_sm70_w8a16_linear_f16(
 #endif
         if ((K & 7) != 0) return V100_ERR_CUDA;
         size_t need = (size_t)N * (size_t)K * sizeof(__half);
+#ifdef LUCY_TARGET_SM60
+        if (need > (size_t)64 * 1024 * 1024) {
+            dim3 b(32, 4);
+            dim3 g((N + 3) / 4, 1);
+            int32_t off = 0;
+            while (off < M) {
+                int32_t sub = (M - off) > 8 ? 8 : (M - off);
+                const __half* xp = (const __half*)x_f16 + (size_t)off * K;
+                __half* yp = (__half*)y_f16 + (size_t)off * N;
+                switch (sub) {
+                    case 1: sm70_w8a16_gemv_multim_kernel<1><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, yp, N, K); break;
+                    case 2: sm70_w8a16_gemv_multim_kernel<2><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, yp, N, K); break;
+                    case 3: sm70_w8a16_gemv_multim_kernel<3><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, yp, N, K); break;
+                    case 4: sm70_w8a16_gemv_multim_kernel<4><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, yp, N, K); break;
+                    case 5: sm70_w8a16_gemv_multim_kernel<5><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, yp, N, K); break;
+                    case 6: sm70_w8a16_gemv_multim_kernel<6><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, yp, N, K); break;
+                    case 7: sm70_w8a16_gemv_multim_kernel<7><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, yp, N, K); break;
+                    case 8: sm70_w8a16_gemv_multim_kernel<8><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, yp, N, K); break;
+                }
+                off += sub;
+            }
+            return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+        }
+#endif
         __half* w_tmp = get_w8_deq_scratch(need);
         if (!w_tmp) return V100_ERR_CUDA;
         int64_t total = (int64_t)N * (int64_t)(K >> 3);

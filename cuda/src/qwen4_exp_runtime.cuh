@@ -859,11 +859,22 @@ v100_status_t v100_sm70_f16_linear_f16(
             return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
         }
 #endif
+#ifndef LUCY_TARGET_SM60
         dim3 b(32, 4);
         dim3 g((N + 3) / 4, M);
         sm70_f16_gemv_smallm_kernel<<<g, b, 0, cst>>>(
             (const __half*)x_f16, (const __half*)w_f16, (__half*)y_f16, M, N, K);
         return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+#else
+        if (M == 1) {
+            dim3 b(32, 4);
+            dim3 g((N + 3) / 4, 1);
+            sm70_f16_gemv_smallm_kernel<<<g, b, 0, cst>>>(
+                (const __half*)x_f16, (const __half*)w_f16, (__half*)y_f16, 1, N, K);
+            return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+        }
+        // On sm_60, M >= 2 falls through to cuBLAS GEMM.
+#endif
     }
     int dev = 0; cudaGetDevice(&dev);
     cublasHandle_t h = get_q4_cublas(dev, cst);

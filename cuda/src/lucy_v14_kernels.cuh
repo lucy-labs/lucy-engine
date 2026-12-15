@@ -800,15 +800,23 @@ v100_status_t v100_sm70_w8a16_hc_up_mix_2048_multim_f16(
     }
 #else
     dim3 g(2048 / 4, 1);
-    switch (M) {
-        case 2: sm70_w8a16_hc_up_mix_2048_multim_kernel<2><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        case 3: sm70_w8a16_hc_up_mix_2048_multim_kernel<3><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        case 4: sm70_w8a16_hc_up_mix_2048_multim_kernel<4><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        case 5: sm70_w8a16_hc_up_mix_2048_multim_kernel<5><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        case 6: sm70_w8a16_hc_up_mix_2048_multim_kernel<6><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        case 7: sm70_w8a16_hc_up_mix_2048_multim_kernel<7><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        case 8: sm70_w8a16_hc_up_mix_2048_multim_kernel<8><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        default: return V100_ERR_CUDA;
+    int32_t off = 0;
+    while (off < M) {
+        int32_t sub = (M - off) > 8 ? 8 : (M - off);
+        const __half* hn_p = (const __half*)hnorm + (size_t)off * 8192;
+        const __half* lr_p = (const __half*)hc_lr + (size_t)off * 256;
+        __half* mo_p = (__half*)mixed_out + (size_t)off * 2048;
+        switch (sub) {
+            case 1: sm70_w8a16_hc_up_mix_2048_m1_fast_kernel<<<256, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+            case 2: sm70_w8a16_hc_up_mix_2048_multim_kernel<2><<<g, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+            case 3: sm70_w8a16_hc_up_mix_2048_multim_kernel<3><<<g, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+            case 4: sm70_w8a16_hc_up_mix_2048_multim_kernel<4><<<g, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+            case 5: sm70_w8a16_hc_up_mix_2048_multim_kernel<5><<<g, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+            case 6: sm70_w8a16_hc_up_mix_2048_multim_kernel<6><<<g, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+            case 7: sm70_w8a16_hc_up_mix_2048_multim_kernel<7><<<g, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+            case 8: sm70_w8a16_hc_up_mix_2048_multim_kernel<8><<<g, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+        }
+        off += sub;
     }
 #endif
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
