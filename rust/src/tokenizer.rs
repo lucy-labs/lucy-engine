@@ -302,11 +302,16 @@ impl BpeTokenizer {
 
     fn encode_plain_chunk(&self, chunk: &str, out: &mut Vec<i32>) {
         let pieces: Vec<&str> = Self::qwen_pretokenize(chunk);
+        let mut piece_cache: HashMap<&str, Vec<i32>> = HashMap::new();
         for piece in pieces {
+            if let Some(cached) = piece_cache.get(piece) {
+                out.extend_from_slice(cached);
+                continue;
+            }
             let mut symbols: Vec<String> = piece.as_bytes().iter().map(|&b| self.b2u[b as usize].to_string()).collect();
             if symbols.len() >= 2 && !self.merges.is_empty() {
                 loop {
-                    let mut best: Option<(usize, usize)> = None; // (index, rank)
+                    let mut best: Option<(usize, usize)> = None;
                     for i in 0..symbols.len() - 1 {
                         if let Some(&rank) = self.merges.get(&(symbols[i].clone(), symbols[i + 1].clone())) {
                             if best.map_or(true, |(_, br)| rank < br) {
@@ -325,11 +330,14 @@ impl BpeTokenizer {
                     }
                 }
             }
+            let mut ids = Vec::with_capacity(symbols.len());
             for sym in symbols {
                 if let Some(&id) = self.token_to_id.get(&sym) {
-                    out.push(id);
+                    ids.push(id);
                 }
             }
+            out.extend_from_slice(&ids);
+            piece_cache.insert(piece, ids);
         }
     }
 

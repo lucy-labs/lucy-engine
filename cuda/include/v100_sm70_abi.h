@@ -216,6 +216,23 @@ v100_status_t v100_sm70_nvfp4_f8scale_batch_linear_f16(
     void* w_f16_scratch, void* y_f16, int32_t M, int32_t N, int32_t K, void* cuda_stream
 );
 
+v100_status_t v100_sm70_paged_kv_gather_q8(
+    const void* k_pool_i8, const void* v_pool_i8,
+    const void* k_scale_f16, const void* v_scale_f16,
+    const int32_t* page_table, int32_t slot, int32_t max_pages_per_slot,
+    void* k_out_i8, void* v_out_i8, void* ks_out_f16, void* vs_out_f16,
+    int32_t prefix_len, int32_t kv_bytes_per_tok, int32_t sc_bytes_per_tok,
+    void* cuda_stream
+);
+v100_status_t v100_sm70_paged_kv_scatter_q8(
+    const void* k_in_i8, const void* v_in_i8,
+    const void* ks_in_f16, const void* vs_in_f16,
+    const int32_t* page_table, int32_t slot, int32_t max_pages_per_slot,
+    void* k_pool_i8, void* v_pool_i8, void* k_scale_f16, void* v_scale_f16,
+    int32_t prefix_len, int32_t kv_bytes_per_tok, int32_t sc_bytes_per_tok,
+    void* cuda_stream
+);
+
 #ifdef __cplusplus
 }
 #endif

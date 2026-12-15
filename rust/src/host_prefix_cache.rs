@@ -473,18 +473,9 @@ impl HostPrefixIndex {
             }
         }
 
-        // 3. 기존 청크 경계 (chunk_cap 배수)
-        if chunk_cap > 0 {
-            let mut pos = hit_len + chunk_cap;
-            while pos < total_p {
-                if pos >= self.cfg.min_prefix_tokens {
-                    candidates.push(pos);
-                }
-                pos += chunk_cap;
-            }
-        }
+        let _ = chunk_cap;
 
-        // 4. 전체 프롬프트 끝
+        // 3. 전체 프롬프트 끝
         candidates.push(total_p);
 
         candidates.sort_unstable();

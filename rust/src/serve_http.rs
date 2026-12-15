@@ -228,7 +228,7 @@ impl SamplingParams {
 }
 
 #[inline]
-fn splitmix64(state: &mut u64) -> u64 {
+pub fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -236,12 +236,17 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-pub fn sample_from_candidates(cands: &[(i32, f32)], params: &SamplingParams, rng_state: &mut u64) -> i32 {
-    if cands.is_empty() { return 0; }
+#[inline]
+fn rand_f32_unit(rng_state: &mut u64) -> f32 {
+    (((splitmix64(rng_state) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))) as f32
+}
+
+pub fn build_candidate_dist(cands: &[(i32, f32)], params: &SamplingParams) -> Vec<(i32, f32)> {
+    if cands.is_empty() { return vec![(0, 1.0)]; }
     let mut list: Vec<(i32, f32)> = cands.iter().copied().filter(|(_, v)| v.is_finite()).collect();
-    if list.is_empty() { return cands[0].0; }
+    if list.is_empty() { return vec![(cands[0].0, 1.0)]; }
     list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
-    if params.is_greedy() { return list[0].0; }
+    if params.is_greedy() { return vec![(list[0].0, 1.0)]; }
     let k = if params.top_k == 0 { list.len() } else { params.top_k.min(list.len()) };
     list.truncate(k);
 
@@ -254,7 +259,7 @@ pub fn sample_from_candidates(cands: &[(i32, f32)], params: &SamplingParams, rng
         probs.push((id, p));
         sum_p += p;
     }
-    if sum_p <= 0.0 || !sum_p.is_finite() { return probs[0].0; }
+    if sum_p <= 0.0 || !sum_p.is_finite() { return vec![(probs[0].0, 1.0)]; }
     for (_, p) in &mut probs { *p /= sum_p; }
 
     let top_p = params.top_p.clamp(0.0, 1.0);
@@ -269,15 +274,84 @@ pub fn sample_from_candidates(cands: &[(i32, f32)], params: &SamplingParams, rng
         }
         kept = kept.max(1);
     }
-    let slice = &probs[..kept];
-    let total: f32 = slice.iter().map(|(_, p)| *p).sum();
-    let u = ((splitmix64(rng_state) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
-    let mut target = (u as f32) * total;
-    for &(id, p) in slice {
+    probs.truncate(kept);
+    let total: f32 = probs.iter().map(|(_, p)| *p).sum();
+    if total > 0.0 && total.is_finite() {
+        for (_, p) in &mut probs { *p /= total; }
+    } else {
+        return vec![(probs[0].0, 1.0)];
+    }
+    probs
+}
+
+pub fn sample_from_dist(dist: &[(i32, f32)], rng_state: &mut u64) -> i32 {
+    if dist.is_empty() { return 0; }
+    if dist.len() == 1 { return dist[0].0; }
+    let total: f32 = dist.iter().map(|(_, p)| *p).sum();
+    let mut target = rand_f32_unit(rng_state) * total;
+    for &(id, p) in dist {
         if target <= p { return id; }
         target -= p;
     }
-    slice.last().map(|x| x.0).unwrap_or(0)
+    dist.last().map(|x| x.0).unwrap_or(0)
+}
+
+pub fn sample_from_candidates(cands: &[(i32, f32)], params: &SamplingParams, rng_state: &mut u64) -> i32 {
+    let dist = build_candidate_dist(cands, params);
+    sample_from_dist(&dist, rng_state)
+}
+
+#[inline]
+fn dist_prob(dist: &[(i32, f32)], id: i32) -> f32 {
+    for &(tid, p) in dist {
+        if tid == id { return p; }
+    }
+    0.0
+}
+
+pub fn verify_speculative_sampling(
+    drafts: &[i64],
+    draft_dists: &[Vec<(i32, f32)>],
+    target_dists: &[Vec<(i32, f32)>],
+    rng_state: &mut u64,
+) -> (usize, i32) {
+    let k = drafts.len().min(draft_dists.len()).min(target_dists.len().saturating_sub(1));
+    for j in 0..k {
+        let x = drafts[j] as i32;
+        let px = dist_prob(&target_dists[j], x);
+        let qx = dist_prob(&draft_dists[j], x);
+        let accept = if px > 0.0 && qx > 0.0 {
+            if px >= qx {
+                true
+            } else {
+                let u = rand_f32_unit(rng_state);
+                u * qx <= px
+            }
+        } else {
+            false
+        };
+        if !accept {
+            let mut res: Vec<(i32, f32)> = Vec::with_capacity(target_dists[j].len());
+            let mut sum_r = 0.0f32;
+            for &(v, pv) in &target_dists[j] {
+                let qv = dist_prob(&draft_dists[j], v);
+                let rv = (pv - qv).max(0.0);
+                if rv > 0.0 {
+                    res.push((v, rv));
+                    sum_r += rv;
+                }
+            }
+            let tok = if sum_r > 0.0 && sum_r.is_finite() {
+                for (_, rv) in &mut res { *rv /= sum_r; }
+                sample_from_dist(&res, rng_state)
+            } else {
+                sample_from_dist(&target_dists[j], rng_state)
+            };
+            return (j, tok);
+        }
+    }
+    let bonus = sample_from_dist(&target_dists[k], rng_state);
+    (k, bonus)
 }
 
 pub enum TokEvent {
@@ -1377,5 +1451,42 @@ mod tests {
             &[],
         );
         assert!(with_low.starts_with("<|im_start|>system\nReasoning effort is set to low.\n\nBe accurate.<|im_end|>\n"));
+    }
+}
+
+#[cfg(test)]
+mod spec_sampling_tests {
+    use super::*;
+
+    #[test]
+    fn rejection_sampling_exact_marginal_invariance() {
+        let params = SamplingParams { temperature: 0.7, top_p: 0.9, top_k: 40, seed: 42 };
+        let target_cands = vec![
+            (10, 4.2f32), (20, 3.8), (30, 3.3), (40, 2.9), (50, 2.4), (60, 1.5), (70, 0.2),
+        ];
+        let draft_cands = vec![
+            (10, 3.7f32), (20, 4.1), (30, 2.6), (80, 3.4), (50, 2.9),
+        ];
+        let p = build_candidate_dist(&target_cands, &params);
+        let q = build_candidate_dist(&draft_cands, &params);
+        let bonus_p = vec![(99, 1.0f32)];
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let trials = 250_000usize;
+        let mut counts = std::collections::HashMap::<i32, usize>::new();
+        for _ in 0..trials {
+            let x = sample_from_dist(&q, &mut rng) as i64;
+            let (na, tok) = verify_speculative_sampling(&[x], &[q.clone()], &[p.clone(), bonus_p.clone()], &mut rng);
+            let emitted = if na == 1 { x as i32 } else { tok };
+            *counts.entry(emitted).or_insert(0) += 1;
+        }
+        let mut tv = 0.0f64;
+        for &(v, pv) in &p {
+            let emp = (*counts.get(&v).unwrap_or(&0) as f64) / (trials as f64);
+            let err = (emp - pv as f64).abs();
+            assert!(err < 0.004, "tok {} emp={:.5} target={:.5} err={:.5}", v, emp, pv, err);
+            tv += 0.5 * err;
+        }
+        assert_eq!(*counts.get(&80).unwrap_or(&0), 0, "out-of-support draft token must never be emitted");
+        assert!(tv < 0.01, "TV distance too large: {}", tv);
     }
 }

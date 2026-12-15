@@ -12,14 +12,14 @@ Pure-Rust + custom CUDA LLM inference engine built from scratch for legacy datac
 
 | Area | Native Capability |
 | --- | --- |
-| **Zero-Python Single Binary** | Pure-Rust OpenAI-compatible HTTP/SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`) with built-in BPE tokenizer, `<think>` reasoning split, unique multi-turn `tool_call` IDs, `tools`/`tool_choice`, and `response_format` (`json_object` / `json_schema`). |
-| **Custom Quantized CUDA Kernels** | Zero-spill `FITQ 5.1bpw` MoE (`g8pf` `M=4..64`, fused dual FWHT128), register-pipelined `sm_70` W8A16 WMMA (`BK64` `32x64`/`64x64`, `M=5..64` fused HC `down+silu+inj`, GDN dual, GQA triple, Router TopK-256, Shared Expert), `W4A8-g128` (`dp4a`), `Paged-Q8` Split-K GQA (up to `M=128`), and CUDA Graph batched decode. |
+| **Zero-Python Single Binary** | Pure-Rust OpenAI-compatible HTTP/SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`) with built-in BPE tokenizer (with per-chunk piece cache), `<think>` reasoning split, unique multi-turn `tool_call` IDs, `tools`/`tool_choice`, and `response_format` (`json_object` / `json_schema`). |
+| **Custom Quantized CUDA Kernels** | Zero-spill `FITQ 5.1bpw` MoE (decode `g8pf` `M=4..64`, fused dual FWHT128, and software-pipelined zero-atomic `64x64` WMMA prefill), register-pipelined `sm_70` W8A16 WMMA (`BK64` `32x64`/`64x64`, `M=5..64` fused HC `down+silu+inj`, GDN dual & chunkwise `WY` `dv=32` WMMA, GQA triple, Router TopK-256, Shared Expert), `W4A8-g128` (`dp4a`), `512`-thread `93KB` dynamic-smem `Paged-Q8` GQA + Split-K (decode up to `M=128` & short-suffix prefill), vectorized `TopK-16`, and CUDA Graph batched decode. |
 | **Pascal `sm_60` Native `__hfma2`** | Replaces emulated `dp4a` on Tesla P100 with bit-exact IEEE-754 half bit construction (`0x5000 = 32.0`, `-39.15625` bias) for FITQ 5.1bpw MoE and W8A16 projections, plus `M>=2` cuBLAS GEMM (+50.9% live throughput gain). |
-| **Adaptive Batched Speculative Decoding** | **35B TP2** & **125B TP4**: Batched DFlash2 (`C=1..32`, `B=8/16`) with read-only GDN `C=1` verification + 3-kernel commit, 4-bucket survival-cutoff verification (`LUCY_DF_SURV_THRESH`, `LUCY_DF_BUCKET`, `LUCY_DF_TRUNC_BLK`), 4-rank sharded W8A16 drafter (125B), real-time EMA `auto_k`, hybrid MTP, and zero-cost `Suffix` drafting. |
+| **Adaptive & Lossless `T > 0` Speculative Decoding** | **35B TP2** & **125B TP4**: Batched DFlash2 (`C=1..32`, `B=8/16`) with read-only GDN `C=1` verification + 3-kernel commit, **lossless `T > 0` speculative rejection sampling** across both `C=1` and `C=2..32` batched/mixed-temperature slots, 4-bucket survival-cutoff verification (`LUCY_DF_SURV_THRESH`, `LUCY_DF_BUCKET`, `LUCY_DF_TRUNC_BLK`), 4-rank sharded W8A16 drafter (125B), real-time EMA `auto_k`, hybrid MTP, and zero-cost `Suffix` drafting. |
 | **Thinking Budget & Reasoning Effort** | Per-request `thinking_token_budget`, `reasoning_effort` (`off`..`xhigh`), and HTTP headers enforced consistently across 35B, 125B, and Smart Router with speculative-safe `</think>` boundary clamping and answer-scoped `max_tokens`. |
-| **Memory & Prefix Cache Hierarchy** | Dynamic on-demand `Paged-Q8` `KvPagePool` (`1.04M–2.60M` tokens), full-state host RAM prefix cache (GQA KV + GDN recurrent + PLE states) with optional NVMe persistence (`LUCY_PREFIX_DISK_DIR`), and zero-VRAM `HostPleTable` streaming. |
+| **Memory & Prefix Cache Hierarchy** | Dynamic on-demand `Paged-Q8` `KvPagePool` (`1.04M–2.60M` tokens), full-state host RAM prefix cache (GQA KV + GDN recurrent + PLE states) with GPU-packed contiguous KV gather/scatter (`~62 ms` warm 32K restore), turn-boundary snapshotting, optional NVMe persistence (`LUCY_PREFIX_DISK_DIR`), and zero-VRAM `HostPleTable` streaming. |
 | **Multi-Island Smart Router** | Prefix-affinity (HRW) load balancing across multiple GPU islands, burst balancing, priority queue (`-100..100`), health-checked failover, and configurable unlimited upstream read timeout (`LUCY_ROUTER_READ_SECS=0`) for long agentic workflows. |
-| **Multi-GPU Interconnect** | **V100 (`sm_70`)**: NVLink P2P AllReduce + multi-block fused HyperConnection injection (`H=2048`/`2560`). **V100/P100 PCIe (`sm_70`/`sm_60`)**: PCIe Gen3 DDIO zero-copy AllReduce with hardware stream barriers. |
+| **Multi-GPU Interconnect** | **V100 (`sm_70`)**: NVLink P2P `uint4x4` AllReduce + vectorized `uint4` HyperConnection injection (`H=2048`/`2560`). **V100/P100 PCIe (`sm_70`/`sm_60`)**: PCIe Gen3 DDIO zero-copy AllReduce with hardware stream barriers. |
 
 ## Live Benchmark Summary
 
@@ -27,9 +27,18 @@ All results measured end-to-end on live OpenAI HTTP/SSE endpoints (`FITQ 5.1bpw`
 
 | Configuration (4-GPU Basis) | Quantization / Kernel Path | `C=1` Prose / sJSON / Code Peak | `C=16` sJSON | `C=32` Prose / sJSON | Peak Aggregate |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **V100 4x32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + Pipelined `sm_70` WMMA + `B=16` DFlash2 | `169.6 / 474.3 / 625.1` | `2,036.8` | `1,670.3 / 2,472.3` | **2,737.0 tok/s** (`C=64` sJSON) |
+| **V100 4x32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + Pipelined `sm_70` WMMA + `B=16` DFlash2 | `169.6 / 474.3 / 625.1` | `2,036.8` | `1,780.4 / 2,472.3` | **2,737.0 tok/s** (`C=64` sJSON) |
 | **V100 4x32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-Rank Sharded Batched DFlash2 | `106.2 / 108.0 / 155.3` | **623.7** | `433.5 / 594.6` | **623.7 tok/s** (`C=16` sJSON) |
 | **P100 4x16GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_60` Native `__hfma2` + cuBLAS | `69.1 / 99.7 / 107.7` | `316.3` | `409.4 / 408.6` | **453.8 tok/s** (`C=64` sJSON) |
+
+### Long-Context Prefill & Lossless `T=0.7` Sampling (V100 Qwen4-35B-A3B)
+
+| Workload | Hardware Scope | Live Measurement | Notes |
+| --- | --- | ---: | --- |
+| **Cold Prefill `4K` / `16K` / `32K`** | `2x V100` (`TP2`) | **`4,698` / `5,296` / `4,698` tok/s** | `0.865s` (4K) · `3.144s` (16K) · `6.900s` (32K, **2.09×** speedup) |
+| **Warm `32K` Prefix Cache Hit** | `2x V100` (`TP2`) | **`62.4 ms` TTFT** | GPU-packed contiguous KV gather/scatter (**115×** vs cold, bit-exact) |
+| **Lossless `T=0.7` (`top_p=0.9`) `C=1`** | `2x V100` (`TP2`) | **`386.7` avg / `587.3` peak tok/s** | 8-prompt suite (**2.88×** vs non-speculative `134.4 tok/s`) |
+| **Lossless `T=0.7` Batched `C=32` / `C=64`** | `4x V100` (`TP2x2`) | **`1,671.6` (Prose) / `2,031.8` (sJSON) tok/s** | `93.9%–96.9%` of greedy `T=0.0` speed; mixed `T=0.0`/`0.7` batches supported |
 
 ![Live 4-GPU Serving Benchmark](docs/lucy_v15_3way_report.png)
 

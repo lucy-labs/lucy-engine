@@ -10,14 +10,14 @@
 
 | 영역 | 구현 기능 |
 | --- | --- |
-| **파이썬 0% 단일 바이너리** | 순수 Rust OpenAI 호환 HTTP/SSE 서버(`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`), 내장 BPE 토크나이저, `<think>` 추론 분리, 다회차 고유 `tool_call` ID 생성, `tools`/`tool_choice`, `response_format`(`json_object` / `json_schema`). |
-| **커스텀 양자화 CUDA 커널** | Zero-spill `FITQ 5.1bpw` MoE(`g8pf` `M=4..64`, 이중 FWHT128 퓨전), 레지스터 파이프라인 `sm_70` W8A16 WMMA(`BK64` `32x64`/`64x64`, `M=5..64` 융합 HC `down+silu+inj`·GDN 듀얼·GQA 트리플·Router TopK-256·공유 전문가), `W4A8-g128`(`dp4a`), 최대 `M=128` `Paged-Q8` Split-K GQA, CUDA Graph 배치 디코딩. |
+| **파이썬 0% 단일 바이너리** | 순수 Rust OpenAI 호환 HTTP/SSE 서버(`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`), 내장 BPE 토크나이저(청크 단위 조각 캐시 포함), `<think>` 추론 분리, 다회차 고유 `tool_call` ID 생성, `tools`/`tool_choice`, `response_format`(`json_object` / `json_schema`). |
+| **커스텀 양자화 CUDA 커널** | Zero-spill `FITQ 5.1bpw` MoE(디코드 `g8pf` `M=4..64`·이중 FWHT128 퓨전·소프트웨어 파이프라인 무-아토믹 `64x64` WMMA 프리필), 레지스터 파이프라인 `sm_70` W8A16 WMMA(`BK64` `32x64`/`64x64`, `M=5..64` 융합 HC `down+silu+inj`·GDN 듀얼 및 청크와이즈 `WY` `dv=32` WMMA·GQA 트리플·Router TopK-256·공유 전문가), `W4A8-g128`(`dp4a`), `512`스레드 `93KB` 동적 공유메모리 `Paged-Q8` GQA + Split-K(최대 `M=128` 디코드 및 짧은 접미 프리필), 벡터화 `TopK-16`, CUDA Graph 배치 디코딩. |
 | **Pascal `sm_60` 네이티브 `__hfma2`** | P100의 소프트웨어 `dp4a` 에뮬레이션을 IEEE-754 반정밀도 비트 조립(`0x5000 = 32.0`, 편향 `-39.15625`) 기반 네이티브 `__hfma2` FITQ/W8A16 커널과 `M>=2` cuBLAS GEMM으로 교체해 실측 처리량 +50.9% 향상. |
-| **적응형 배치 투기 디코딩** | **35B TP2** 및 **125B TP4** 모두 배치 DFlash2(`C=1..32`, `B=8/16`) 지원. `C=1` 읽기 전용 GDN 검증 + 3-커널 커밋, 4-버킷 생존 컷오프(`LUCY_DF_SURV_THRESH`, `LUCY_DF_BUCKET`, `LUCY_DF_TRUNC_BLK`), 125B 4-랭크 분산 W8A16 드래프터, 실시간 EMA `auto_k`, 하이브리드 MTP 및 무비용 `Suffix` 드래프트 통합. |
+| **적응형 · 무손실 `T > 0` 배치 투기 디코딩** | **35B TP2** 및 **125B TP4** 모두 배치 DFlash2(`C=1..32`, `B=8/16`) 지원. `C=1` 읽기 전용 GDN 검증 + 3-커널 커밋, **`C=1` 및 `C=2..32` 배치·혼합 온도 무손실 `T > 0` 기각 투기 샘플링**, 4-버킷 생존 컷오프(`LUCY_DF_SURV_THRESH`, `LUCY_DF_BUCKET`, `LUCY_DF_TRUNC_BLK`), 125B 4-랭크 분산 W8A16 드래프터, 실시간 EMA `auto_k`, 하이브리드 MTP 및 무비용 `Suffix` 드래프트 통합. |
 | **사고 길이 예산 · 추론 강도 제어** | 요청별 `thinking_token_budget`, `reasoning_effort`(`off`..`xhigh`), HTTP 헤더를 35B·125B·스마트 라우터 전 구간에서 일관 강제. 투기 경계 안전 `</think>` 종료와 본문 전용 `max_tokens` 분리 지원. |
-| **메모리 · 프리픽스 캐시 계층** | 활성 페이지만 동적 할당하는 `Paged-Q8` `KvPagePool`(`1.04M–2.60M` 토큰), GQA+GDN+PLE 전체 상태 RAM 프리픽스 캐시 및 NVMe 영구 창고(`LUCY_PREFIX_DISK_DIR`), VRAM 0 호스트 RAM PLE 스트리밍. |
+| **메모리 · 프리픽스 캐시 계층** | 활성 페이지만 동적 할당하는 `Paged-Q8` `KvPagePool`(`1.04M–2.60M` 토큰), GPU 연속 패킹 KV gather/scatter(`~62 ms` 웜 32K 복원) 및 턴 경계 스냅샷 기반 GQA+GDN+PLE 전체 상태 RAM 프리픽스 캐시, NVMe 영구 창고(`LUCY_PREFIX_DISK_DIR`), VRAM 0 호스트 RAM PLE 스트리밍. |
 | **다중 섬 스마트 라우터** | Prefix 고정(HRW) 라우팅, 버스트 균등 분산, 우선순위 큐(`-100..100`), 헬스체크 장애 우회, 장기 에이전틱 작업을 위한 무제한 읽기(`LUCY_ROUTER_READ_SECS=0`) 지원. |
-| **멀티 GPU 인터커넥트** | **V100 (`sm_70`)**: NVLink P2P AllReduce + 멀티블록 융합 HyperConnection 주입(`H=2048`/`2560`). **V100/P100 PCIe (`sm_70`/`sm_60`)**: PCIe Gen3 DDIO 무복사 AllReduce + 하드웨어 스트림 배리어. |
+| **멀티 GPU 인터커넥트** | **V100 (`sm_70`)**: NVLink P2P `uint4x4` AllReduce + 벡터화 `uint4` HyperConnection 주입(`H=2048`/`2560`). **V100/P100 PCIe (`sm_70`/`sm_60`)**: PCIe Gen3 DDIO 무복사 AllReduce + 하드웨어 스트림 배리어. |
 
 ## 실측 벤치마크 요약
 
@@ -25,9 +25,18 @@
 
 | 구성 (4-GPU 실측 기준) | 양자화 · 커널 경로 | `C=1` 산문 / 정형 JSON / 코드 피크 | `C=16` 정형 JSON | `C=32` 산문 / 정형 JSON | 최대 합산 처리량 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **V100 4x32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + 파이프라인 `sm_70` WMMA + `B=16` DFlash2 | `169.6 / 474.3 / 625.1` | `2,036.8` | `1,670.3 / 2,472.3` | **2,737.0 tok/s** (`C=64` 정형) |
+| **V100 4x32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + 파이프라인 `sm_70` WMMA + `B=16` DFlash2 | `169.6 / 474.3 / 625.1` | `2,036.8` | `1,780.4 / 2,472.3` | **2,737.0 tok/s** (`C=64` 정형) |
 | **V100 4x32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-랭크 분산 배치 DFlash2 | `106.2 / 108.0 / 155.3` | **623.7** | `433.5 / 594.6` | **623.7 tok/s** (`C=16` 정형) |
 | **P100 4x16GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_60` 네이티브 `__hfma2` + cuBLAS | `69.1 / 99.7 / 107.7` | `316.3` | `409.4 / 408.6` | **453.8 tok/s** (`C=64` 정형) |
+
+### 장문 프리필 및 무손실 `T=0.7` 투기 샘플링 (V100 Qwen4-35B-A3B)
+
+| 항목 | 측정 범위 | 실측 수치 | 비고 |
+| --- | --- | ---: | --- |
+| **콜드 프리필 `4K` / `16K` / `32K`** | `2x V100` (`TP2`) | **`4,698` / `5,296` / `4,698` tok/s** | `0.865s` (4K) · `3.144s` (16K) · `6.900s` (32K, **2.09×** 가속) |
+| **웜 `32K` 프리픽스 캐시 히트** | `2x V100` (`TP2`) | **`62.4 ms` TTFT** | GPU 연속 패킹 KV gather/scatter (콜드 대비 **115×**, 비트 일치) |
+| **무손실 `T=0.7` (`top_p=0.9`) `C=1`** | `2x V100` (`TP2`) | **평균 `386.7` / 피크 `587.3` tok/s** | 8종 벤치마크 기준 (비투기 `134.4 tok/s` 대비 **2.88×**) |
+| **무손실 `T=0.7` 배치 `C=32` / `C=64`** | `4x V100` (`TP2x2`) | **`1,671.6` (산문) / `2,031.8` (정형) tok/s** | `T=0.0` 대비 `93.9%–96.9%` 유지 · `T=0.0`/`0.7` 혼합 배치 지원 |
 
 ![4-GPU 실기 서빙 3종 통합 벤치마크](docs/lucy_v15_3way_report_ko.png)
 

@@ -479,22 +479,40 @@ __global__ void __launch_bounds__(256) sm70_topk16_batch_f16_kernel(
     if (b >= B) return;
     const __half* row = logits + (size_t)b * n;
     const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
 
     float v0 = -1e30f, v1 = -1e30f;
     int32_t i0 = 0, i1 = 0;
-    for (int32_t i = tid; i < n; i += 256) {
-        float v = __half2float(__ldg(&row[i]));
-        if (v > v0) {
-            v1 = v0; i1 = i0;
-            v0 = v;  i0 = i;
-        } else if (v > v1) {
-            v1 = v;  i1 = i;
+    if ((n & 7) == 0 && (reinterpret_cast<uintptr_t>(row) & 15u) == 0) {
+        const int32_t n8 = n >> 3;
+        const uint4* row8 = reinterpret_cast<const uint4*>(row);
+        for (int32_t i8 = tid; i8 < n8; i8 += 256) {
+            uint4 u = __ldg(&row8[i8]);
+            const __half2* h2 = reinterpret_cast<const __half2*>(&u);
+            const int32_t base = i8 << 3;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __half22float2(h2[j]);
+                int32_t idx0 = base + (j << 1);
+                if (f.x > v0) { v1 = v0; i1 = i0; v0 = f.x; i0 = idx0; }
+                else if (f.x > v1) { v1 = f.x; i1 = idx0; }
+                int32_t idx1 = idx0 + 1;
+                if (f.y > v0) { v1 = v0; i1 = i0; v0 = f.y; i0 = idx1; }
+                else if (f.y > v1) { v1 = f.y; i1 = idx1; }
+            }
+        }
+    } else {
+        for (int32_t i = tid; i < n; i += 256) {
+            float v = __half2float(__ldg(&row[i]));
+            if (v > v0) { v1 = v0; i1 = i0; v0 = v; i0 = i; }
+            else if (v > v1) { v1 = v; i1 = i; }
         }
     }
     __shared__ float s_val[512];
     __shared__ int32_t s_id[512];
-    __shared__ float r_val[256];
-    __shared__ int32_t r_idx[256];
+    __shared__ float sh_wv[8];
+    __shared__ int32_t sh_wi[8];
     s_val[tid] = v0; s_id[tid] = i0;
     s_val[tid + 256] = v1; s_id[tid + 256] = i1;
     __syncthreads();
@@ -502,21 +520,30 @@ __global__ void __launch_bounds__(256) sm70_topk16_batch_f16_kernel(
     for (int k = 0; k < 16; ++k) {
         float a = s_val[tid];
         float c = s_val[tid + 256];
-        if (c > a) { r_val[tid] = c; r_idx[tid] = tid + 256; }
-        else       { r_val[tid] = a; r_idx[tid] = tid; }
-        __syncthreads();
-        for (int stride = 128; stride > 0; stride >>= 1) {
-            if (tid < stride && r_val[tid + stride] > r_val[tid]) {
-                r_val[tid] = r_val[tid + stride];
-                r_idx[tid] = r_idx[tid + stride];
-            }
-            __syncthreads();
+        float bv = (c > a) ? c : a;
+        int32_t bi = (c > a) ? (tid + 256) : tid;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        if (tid == 0) {
-            int best_slot = r_idx[0];
-            out_ids[b * 16 + k] = s_id[best_slot];
-            out_vals[b * 16 + k] = s_val[best_slot];
-            s_val[best_slot] = -1e30f;
+        if (lane == 0) { sh_wv[wid] = bv; sh_wi[wid] = bi; }
+        __syncthreads();
+        if (wid == 0) {
+            float wv = (lane < 8) ? sh_wv[lane] : -1e30f;
+            int32_t wi = (lane < 8) ? sh_wi[lane] : 0;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+                int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+            }
+            if (lane == 0) {
+                out_ids[b * 16 + k] = s_id[wi];
+                out_vals[b * 16 + k] = s_val[wi];
+                s_val[wi] = -1e30f;
+            }
         }
         __syncthreads();
     }
