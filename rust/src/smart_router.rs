@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::serve_http::{json_escape, JsonParser, JsonVal};
+use crate::think_budget::{parse_thinking_controls, ThinkingControls};
 
 #[derive(Debug, Clone)]
 pub struct BackendSpec {
@@ -353,7 +354,7 @@ impl SmartRouter {
         }
         let status = if healthy_cnt > 0 { "ok" } else { "degraded" };
         let body = format!(
-            "{{\"status\":\"{}\",\"router\":\"lucy-smart-router\",\"healthy_backends\":{},\"total_backends\":{},\"backends\":[{}]}}",
+            "{{\"status\":\"{}\",\"router\":\"lucy-smart-router\",\"features\":[\"thinking_token_budget\",\"reasoning_effort\"],\"healthy_backends\":{},\"total_backends\":{},\"backends\":[{}]}}",
             status, healthy_cnt, self.backends.len(), items.join(",")
         );
         (healthy_cnt > 0, body)
@@ -504,6 +505,30 @@ pub fn extract_prefix_info(session_hdr: Option<&str>, json: Option<&JsonVal>) ->
         extract_text_prefix(prompt, 256, &mut key_buf);
     }
 
+    if !key_buf.is_empty() {
+        let et_off = root
+            .get("chat_template_kwargs")
+            .and_then(|v| v.get("enable_thinking"))
+            .and_then(|v| v.as_bool())
+            .or_else(|| root.get("enable_thinking").and_then(|v| v.as_bool()))
+            == Some(false);
+        if et_off {
+            key_buf.extend_from_slice(b"|ET:0");
+        }
+        let eff = root
+            .get("reasoning_effort")
+            .and_then(|v| v.as_str())
+            .or_else(|| root.get("chat_template_kwargs").and_then(|v| v.get("reasoning_effort")).and_then(|v| v.as_str()))
+            .or_else(|| root.get("output_config").and_then(|v| v.get("effort")).and_then(|v| v.as_str()))
+            .or_else(|| root.get("reasoning").and_then(|v| v.get("effort")).and_then(|v| v.as_str()));
+        if let Some(e) = eff {
+            let t = e.trim();
+            if !t.is_empty() {
+                key_buf.extend_from_slice(b"|RE:");
+                key_buf.extend_from_slice(t.as_bytes());
+            }
+        }
+    }
     if key_buf.is_empty() { (None, 0, false) } else { (Some(fnv1a64(&key_buf)), key_buf.len(), false) }
 }
 
@@ -641,6 +666,7 @@ fn proxy_attempt(
     reason: RouteReason,
     prefix_hash: Option<u64>,
     priority: Option<i32>,
+    thinking: Option<ThinkingControls>,
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<u16, String> {
@@ -648,7 +674,7 @@ fn proxy_attempt(
     let mut upstream = TcpStream::connect_timeout(&sock, connect_timeout)
         .map_err(|e| format!("connect {} failed: {}", backend_addr, e))?;
     let _ = upstream.set_nodelay(true);
-    let _ = upstream.set_read_timeout(Some(read_timeout));
+    let _ = upstream.set_read_timeout(if read_timeout.is_zero() { None } else { Some(read_timeout) });
     let _ = upstream.set_write_timeout(Some(Duration::from_secs(30)));
 
     let mut out = String::with_capacity(256);
@@ -665,6 +691,12 @@ fn proxy_attempt(
     }
     if let Some(p) = priority {
         out.push_str(&format!("X-Lucy-Priority: {}\r\n", p));
+    }
+    if let Some(tb) = req.header("x-lucy-thinking-budget") {
+        out.push_str(&format!("X-Lucy-Thinking-Budget: {}\r\n", tb));
+    }
+    if let Some(re) = req.header("x-lucy-reasoning-effort") {
+        out.push_str(&format!("X-Lucy-Reasoning-Effort: {}\r\n", re));
     }
     out.push_str(&format!("Content-Length: {}\r\n\r\n", req.body.len()));
 
@@ -704,6 +736,21 @@ fn proxy_attempt(
     }
     if let Some(p) = priority {
         client_hdr.extend_from_slice(format!("X-Lucy-Priority: {}\r\n", p).as_bytes());
+    }
+    if let Some(tc) = thinking {
+        let hdr_lower = String::from_utf8_lossy(&hdr_buf[..hdr_end]).to_ascii_lowercase();
+        if let Some(ef) = tc.effort {
+            if !hdr_lower.contains("x-lucy-reasoning-effort:") {
+                client_hdr.extend_from_slice(format!("X-Lucy-Reasoning-Effort: {}\r\n", ef.as_str()).as_bytes());
+            }
+        }
+        if !hdr_lower.contains("x-lucy-think-budget:") {
+            if let Some(b) = tc.budget {
+                client_hdr.extend_from_slice(format!("X-Lucy-Think-Budget: {}\r\n", b).as_bytes());
+            } else if tc.explicit_budget {
+                client_hdr.extend_from_slice(b"X-Lucy-Think-Budget: unlimited\r\n");
+            }
+        }
     }
     client_hdr.extend_from_slice(b"\r\n");
 
@@ -767,6 +814,29 @@ fn handle_client(router: Arc<SmartRouter>, mut client: TcpStream) {
         None
     };
 
+    let is_chat_path = req.method == "POST" && path_only == "/v1/chat/completions";
+    let is_comp_path = req.method == "POST" && path_only == "/v1/completions";
+    let thinking = if (is_chat_path || is_comp_path) && parsed_json.is_some() {
+        match parse_thinking_controls(
+            parsed_json.as_ref().unwrap(),
+            req.header("x-lucy-thinking-budget"),
+            req.header("x-lucy-reasoning-effort"),
+            is_chat_path,
+        ) {
+            Ok(tc) => Some(tc),
+            Err(e) => {
+                let err_body = format!(
+                    "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\"}}}}",
+                    json_escape(&e)
+                );
+                write_simple_resp(&mut client, "400 Bad Request", "application/json", &err_body);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     let req_model = parsed_json.as_ref().and_then(|j| j.get("model")).and_then(|v| v.as_str());
     let session_hdr = req.header("x-lucy-session").or_else(|| req.header("x-session-id"));
     let (prefix_hash, prefix_bytes, has_session) = extract_prefix_info(session_hdr, parsed_json.as_ref());
@@ -807,7 +877,7 @@ fn handle_client(router: Arc<SmartRouter>, mut client: TcpStream) {
             _ => {}
         }
 
-        match proxy_attempt(&mut client, &req, &b.addr, reason, prefix_hash, priority, connect_timeout, read_timeout) {
+        match proxy_attempt(&mut client, &req, &b.addr, reason, prefix_hash, priority, thinking, connect_timeout, read_timeout) {
             Ok(_) => {
                 router.mark_success(idx);
                 return;
@@ -1014,6 +1084,16 @@ mod tests {
         let sreq = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}", sbody.len(), sbody);
         let sr = http_call(raddr, &sreq);
         assert!(sr.contains("text/event-stream") && sr.contains("data: [DONE]") && sr.contains("sse1"));
+
+        let bad_b = r#"{"model":"m35","thinking_token_budget":-2,"messages":[{"role":"user","content":"hi"}]}"#;
+        let bad_req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}", bad_b.len(), bad_b);
+        let bad_resp = http_call(raddr, &bad_req);
+        assert!(bad_resp.contains("400 Bad Request") && bad_resp.contains("invalid_request_error"));
+
+        let ok_b = r#"{"model":"m35","reasoning_effort":"low","thinking_token_budget":64,"messages":[{"role":"user","content":"hi"}]}"#;
+        let ok_req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}", ok_b.len(), ok_b);
+        let ok_resp = http_call(raddr, &ok_req);
+        assert!(ok_resp.contains("200 OK") && ok_resp.contains("X-Lucy-Reasoning-Effort: low") && ok_resp.contains("X-Lucy-Think-Budget: 64"));
 
         router.shutdown.store(true, Ordering::Relaxed);
     }

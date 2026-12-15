@@ -452,18 +452,24 @@ v100_status_t v100_sm70_w8a16_sh_down_gate_add_f16(
     const void* sh_g, const void* w_i8, const void* w_sc, const void* sh_gs, void* moe_io,
     int32_t M, int32_t N, int32_t K, void* st
 ) {
-    if (M <= 0 || M > 8 || (K & 15) != 0) return V100_ERR_CUDA;
+    if (M <= 0 || (K & 15) != 0) return V100_ERR_CUDA;
     cudaStream_t cst = static_cast<cudaStream_t>(st);
     dim3 b(32, 4); dim3 g((N + 3) >> 2, 1);
-    switch (M) {
-        case 1: sm70_v15_w8a16_sh_down_gate_add_kernel<1><<<g, b, 0, cst>>>((const __half*)sh_g, (const int8_t*)w_i8, (const __half*)w_sc, (const __half*)sh_gs, (__half*)moe_io, N, K); break;
-        case 2: sm70_v15_w8a16_sh_down_gate_add_kernel<2><<<g, b, 0, cst>>>((const __half*)sh_g, (const int8_t*)w_i8, (const __half*)w_sc, (const __half*)sh_gs, (__half*)moe_io, N, K); break;
-        case 3: sm70_v15_w8a16_sh_down_gate_add_kernel<3><<<g, b, 0, cst>>>((const __half*)sh_g, (const int8_t*)w_i8, (const __half*)w_sc, (const __half*)sh_gs, (__half*)moe_io, N, K); break;
-        case 4: sm70_v15_w8a16_sh_down_gate_add_kernel<4><<<g, b, 0, cst>>>((const __half*)sh_g, (const int8_t*)w_i8, (const __half*)w_sc, (const __half*)sh_gs, (__half*)moe_io, N, K); break;
-        case 5: sm70_v15_w8a16_sh_down_gate_add_kernel<5><<<g, b, 0, cst>>>((const __half*)sh_g, (const int8_t*)w_i8, (const __half*)w_sc, (const __half*)sh_gs, (__half*)moe_io, N, K); break;
-        case 6: sm70_v15_w8a16_sh_down_gate_add_kernel<6><<<g, b, 0, cst>>>((const __half*)sh_g, (const int8_t*)w_i8, (const __half*)w_sc, (const __half*)sh_gs, (__half*)moe_io, N, K); break;
-        case 7: sm70_v15_w8a16_sh_down_gate_add_kernel<7><<<g, b, 0, cst>>>((const __half*)sh_g, (const int8_t*)w_i8, (const __half*)w_sc, (const __half*)sh_gs, (__half*)moe_io, N, K); break;
-        case 8: sm70_v15_w8a16_sh_down_gate_add_kernel<8><<<g, b, 0, cst>>>((const __half*)sh_g, (const int8_t*)w_i8, (const __half*)w_sc, (const __half*)sh_gs, (__half*)moe_io, N, K); break;
+    for (int32_t off = 0; off < M; off += 8) {
+        int32_t sub = (M - off) > 8 ? 8 : (M - off);
+        const __half* p_shg = (const __half*)sh_g + (size_t)off * K;
+        const __half* p_gs  = (const __half*)sh_gs + (size_t)off;
+        __half* p_io        = (__half*)moe_io + (size_t)off * N;
+        switch (sub) {
+            case 1: sm70_v15_w8a16_sh_down_gate_add_kernel<1><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 2: sm70_v15_w8a16_sh_down_gate_add_kernel<2><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 3: sm70_v15_w8a16_sh_down_gate_add_kernel<3><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 4: sm70_v15_w8a16_sh_down_gate_add_kernel<4><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 5: sm70_v15_w8a16_sh_down_gate_add_kernel<5><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 6: sm70_v15_w8a16_sh_down_gate_add_kernel<6><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 7: sm70_v15_w8a16_sh_down_gate_add_kernel<7><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 8: sm70_v15_w8a16_sh_down_gate_add_kernel<8><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+        }
     }
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }

@@ -1542,7 +1542,7 @@ __global__ void sm70_p2p128_hc_inject_smallm_graph_kernel(
     int32_t M, int32_t bank, int32_t rank, int32_t world_size
 ) {
     __shared__ uint32_t s_seq;
-    __shared__ float s_iw[32];
+    __shared__ float s_iw[64];
     int tid = threadIdx.x;
     if (tid == 0) {
         uint32_t seq = *d_ar_seq;
@@ -1563,9 +1563,9 @@ __global__ void sm70_p2p128_hc_inject_smallm_graph_kernel(
 #endif
         }
     }
-    if (tid < M * 4) {
-        float rw = __half2float(inject_raw[tid]) * 0.25f;
-        s_iw[tid] = 2.0f / (1.0f + expf(-rw));
+    for (int i = tid; i < M * 4; i += blockDim.x) {
+        float rw = __half2float(inject_raw[i]) * 0.25f;
+        s_iw[i] = 2.0f / (1.0f + expf(-rw));
     }
     __syncthreads();
     for (int m = 0; m < M; ++m) {
@@ -1758,6 +1758,109 @@ __global__ void sm70_qwen35_gqa_verify_causal_gated_indirect_kernel(
     out_f16[((size_t)qi * num_q_heads + qh) * head_dim + tid] = __float2half((acc / fmaxf(l_run, 1e-6f)) / (1.0f + expf(-g)));
 }
 
+__global__ void sm70_p2p128_2560_arrive_graph_kernel(
+    volatile uint32_t* __restrict__ local_flags,
+    uint32_t* const* __restrict__ peer_flags,
+    const uint32_t* __restrict__ d_ar_seq,
+    int32_t bank, int32_t rank, int32_t world_size
+) {
+    if (threadIdx.x == 0) {
+        uint32_t seq = *d_ar_seq;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"((uint32_t*)(local_flags + bank)), "r"(seq) : "memory");
+#else
+        __threadfence_system(); *((volatile uint32_t*)(local_flags + bank)) = seq;
+#endif
+        for (int p = 0; p < world_size; ++p) {
+            if (p == rank) continue;
+            uint32_t* pf = peer_flags[p] + bank;
+            uint32_t v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+            do { asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(pf) : "memory"); } while (v < seq);
+#else
+            do { v = *((volatile uint32_t*)pf); } while (v < seq); __threadfence_system();
+#endif
+        }
+    }
+}
+
+__global__ void sm70_p2p128_hc_inject_2560_multiblk_kernel(
+    __half* __restrict__ hyper_io,
+    const __half* __restrict__ inject_raw,
+    const __half* const* __restrict__ peer_srcs,
+    int32_t M, int32_t world_size
+) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int col = threadIdx.x;
+    float iw[4];
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float rw = __half2float(__ldg(&inject_raw[m * 4 + s])) * 0.25f;
+        iw[s] = 2.0f / (1.0f + __expf(-rw));
+    }
+    const int32_t idx = m * 320 + col;
+#ifdef LUCY_TARGET_SM60
+    uint4 acc_u = sm60_ld_cv_u4(reinterpret_cast<const uint4*>(peer_srcs[0]) + idx);
+#else
+    uint4 acc_u;
+    asm volatile("ld.global.cv.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(acc_u.x), "=r"(acc_u.y), "=r"(acc_u.z), "=r"(acc_u.w) : "l"(reinterpret_cast<const uint4*>(peer_srcs[0]) + idx));
+#endif
+    __half2* acc = reinterpret_cast<__half2*>(&acc_u);
+    for (int p = 1; p < world_size; ++p) {
+#ifdef LUCY_TARGET_SM60
+        uint4 pv = sm60_ld_cv_u4(reinterpret_cast<const uint4*>(peer_srcs[p]) + idx);
+#else
+        uint4 pv;
+        asm volatile("ld.global.cv.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(pv.x), "=r"(pv.y), "=r"(pv.z), "=r"(pv.w) : "l"(reinterpret_cast<const uint4*>(peer_srcs[p]) + idx));
+#endif
+        const __half2* ph = reinterpret_cast<const __half2*>(&pv);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) acc[i] = __hadd2(acc[i], ph[i]);
+    }
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float w = iw[s];
+        uint4* h_ptr = reinterpret_cast<uint4*>(hyper_io + ((size_t)m * 4 + s) * 2560) + col;
+        uint4 hv = *h_ptr;
+        __half2* hh = reinterpret_cast<__half2*>(&hv);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 bf = __half22float2(acc[i]);
+            float2 hf = __half22float2(hh[i]);
+            hh[i] = __floats2half2_rn(fmaf(bf.x, w, hf.x), fmaf(bf.y, w, hf.y));
+        }
+        *h_ptr = hv;
+    }
+}
+
+__global__ void sm70_p2p128_2560_done_graph_kernel(
+    volatile uint32_t* __restrict__ local_flags,
+    uint32_t* const* __restrict__ peer_done_flags,
+    uint32_t* __restrict__ d_ar_seq,
+    int32_t bank, int32_t rank, int32_t world_size
+) {
+    if (threadIdx.x == 0) {
+        uint32_t s_seq = *d_ar_seq;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"((uint32_t*)(local_flags + 2 + bank)), "r"(s_seq) : "memory");
+#else
+        __threadfence_system(); *((volatile uint32_t*)(local_flags + 2 + bank)) = s_seq;
+#endif
+        for (int p = 0; p < world_size; ++p) {
+            if (p == rank) continue;
+            uint32_t* pdf = peer_done_flags[p] + bank;
+            uint32_t v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+            do { asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(pdf) : "memory"); } while (v < s_seq);
+#else
+            do { v = *((volatile uint32_t*)pdf); } while (v < s_seq); __threadfence_system();
+#endif
+        }
+        *d_ar_seq = s_seq + 1;
+    }
+}
+
 extern "C" {
 v100_status_t v100_sm70_p2p128_hc_inject_smallm_graph(
     void* hyper_io, const void* inject_raw,
@@ -1765,9 +1868,17 @@ v100_status_t v100_sm70_p2p128_hc_inject_smallm_graph(
     uint32_t* local_flags, uint32_t* const* peer_flags, uint32_t* const* peer_done_flags,
     uint32_t* d_ar_seq, int32_t M, int32_t bank, int32_t rank, int32_t world_size, void* st
 ) {
+    if (M <= 0) return V100_OK;
+    cudaStream_t cst = static_cast<cudaStream_t>(st);
     const __half* const* srcs = reinterpret_cast<const __half* const*>(bank == 0 ? peer_srcs_bank0 : peer_srcs_bank1);
-    sm70_p2p128_hc_inject_smallm_graph_kernel<<<1, 320, 0, static_cast<cudaStream_t>(st)>>>(
-        (__half*)hyper_io, (const __half*)inject_raw, srcs, local_flags, peer_flags, peer_done_flags, d_ar_seq, M, bank, rank, world_size);
+    if (M >= 16) {
+        sm70_p2p128_2560_arrive_graph_kernel<<<1, 32, 0, cst>>>(local_flags, peer_flags, d_ar_seq, bank, rank, world_size);
+        sm70_p2p128_hc_inject_2560_multiblk_kernel<<<M, 320, 0, cst>>>((__half*)hyper_io, (const __half*)inject_raw, srcs, M, world_size);
+        sm70_p2p128_2560_done_graph_kernel<<<1, 32, 0, cst>>>(local_flags, peer_done_flags, d_ar_seq, bank, rank, world_size);
+    } else {
+        sm70_p2p128_hc_inject_smallm_graph_kernel<<<1, 320, 0, cst>>>(
+            (__half*)hyper_io, (const __half*)inject_raw, srcs, local_flags, peer_flags, peer_done_flags, d_ar_seq, M, bank, rank, world_size);
+    }
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
 v100_status_t v100_sm70_qwen35_gqa_prep_kv_prefill_indirect(

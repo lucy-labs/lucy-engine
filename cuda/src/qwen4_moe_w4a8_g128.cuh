@@ -216,20 +216,12 @@ static sm70_w4a8_ws s_w4a8_ws[8] = {};
 static bool sm70_ensure_w4a8_ws(sm70_w4a8_ws& ws, int32_t M, int32_t top_k, int32_t H, int32_t inter) {
     int32_t slots = M * top_k;
     if (ws.x_q8 && ws.cap_m >= M && ws.cap_slots >= slots && ws.cap_h >= H && ws.cap_inter >= inter) return true;
-    if (ws.x_q8) cudaFree(ws.x_q8);
-    if (ws.mid_q8) cudaFree(ws.mid_q8);
-    if (ws.mid_f16) cudaFree(ws.mid_f16);
-    if (ws.y_f32) cudaFree(ws.y_f32);
-    if (ws.groups) cudaFree(ws.groups);
-    if (ws.d_num_groups) cudaFree(ws.d_num_groups);
-#ifdef LUCY_TARGET_SM60
+    /* Keep previous allocations alive so captured CUDA graphs stay valid. */
     int32_t cm = M > 512 ? M : 512;
-#else
-    int32_t cm = M > 128 ? M : 128;
-#endif
+    if (cm < ws.cap_m * 2) cm = ws.cap_m * 2;
     int32_t cs = cm * top_k;
     int32_t ch = H > 2560 ? H : 2560;
-    int32_t ci = inter > 512 ? inter : 512;
+    int32_t ci = inter > 640 ? inter : 640;
     if (cudaMalloc(&ws.x_q8, (size_t)cm * (ch >> 5) * sizeof(sm70_q8_1_blk)) != cudaSuccess) return false;
     if (cudaMalloc(&ws.mid_q8, (size_t)cs * (ci >> 5) * sizeof(sm70_q8_1_blk)) != cudaSuccess) return false;
     if (cudaMalloc(&ws.mid_f16, (size_t)cs * ci * sizeof(__half)) != cudaSuccess) return false;
@@ -252,7 +244,7 @@ v100_status_t v100_sm70_repack_awq_g32_to_w4a8_g128(
     int32_t e_local, int32_t K, int32_t N, void* st
 ) {
     int dev = 0; cudaGetDevice(&dev);
-    if (dev >= 0 && dev < 8) sm70_ensure_w4a8_ws(s_w4a8_ws[dev], 512, 10, 2560, 512);
+    if (dev >= 0 && dev < 8) sm70_ensure_w4a8_ws(s_w4a8_ws[dev], 512, 10, 2560, 640);
     dim3 grid(K >> 7, (N + 255) / 256, e_local);
     sm70_repack_awq_g32_to_w4a8_g128_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(st)>>>(
         awq_qw, awq_qz, (const __half*)awq_sc, out_qw, (__half*)out_sc, e_local, K, N);

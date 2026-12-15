@@ -588,6 +588,22 @@ mod cuda_rt {
         fn v100_sm70_qwen35_gqa_prefill_causal_gated_paged_q8(q: *const c_void, g: *const c_void, kc: *const c_void, vc: *const c_void, ks: *const c_void, vs: *const c_void, pt: *const i32, slot: i32, max_pages_per_slot: i32, out: *mut c_void, s: i32, pos_offset: i32, nqh: i32, nkvh: i32, hd: i32, scale: f32, st: *mut c_void) -> i32;
         fn v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(qp: *const c_void, kp: *const c_void, vp: *const c_void, qn: *const c_void, kn: *const c_void, qo: *mut c_void, go: *mut c_void, kc: *mut c_void, vc: *mut c_void, ks: *mut c_void, vs: *mut c_void, pt: *const i32, slots: *const i32, pos: *const i32, b: i32, max_pages_per_slot: i32, nqh: i32, nkvh: i32, hd: i32, rdim: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
         fn v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8(q: *const c_void, g: *const c_void, kc: *const c_void, vc: *const c_void, ks: *const c_void, vs: *const c_void, pt: *const i32, slots: *const i32, pos: *const i32, out: *mut c_void, b: i32, max_pages_per_slot: i32, nqh: i32, nkvh: i32, hd: i32, scale: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_mem_free_mb() -> i32;
+        fn v100_sm70_bdf_rmsnorm_f16_to_f16(x: *const c_void, w: *const c_void, y: *mut c_void, b: i32, h: i32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_dyn_conv_f16_to_f16(x: *const c_void, dyn_p: *const c_void, base: *const c_void, out: *mut c_void, c_loc: i32, b_blk: i32, h: i32, gs: i32, dyn_stride: i32, dyn_off: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_dyn_conv_f16_add_f32(x: *const c_void, dyn_p: *const c_void, base: *const c_void, res: *mut f32, c_loc: i32, b_blk: i32, h: i32, gs: i32, dyn_stride: i32, dyn_off: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_qk_norm_rope_batch_f16(qk: *mut c_void, nw: *const c_void, c_loc: i32, b_blk: i32, nh: i32, hd: i32, d_meta: *const i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_attn_ring_batch_f16(q: *const c_void, kc: *const c_void, vc: *const c_void, kn: *const c_void, vn: *const c_void, out: *mut c_void, c_loc: i32, b_blk: i32, d_meta: *const i32, win: i32, nh: i32, nkv: i32, hd: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_gather_pred_rows_off_f16(src: *const c_void, dst: *mut c_void, c_loc: i32, b_blk: i32, pred_start: i32, m_pred: i32, h: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_bdf_kv_write_ring_batch_f16(k_in: *const c_void, v_in: *const c_void, k_norm: *const c_void, kc_all: *mut c_void, vc_all: *mut c_void, d_slots: *const i32, d_pos: *const i32, n_tok: i32, win: i32, nkv: i32, hd: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
+        fn v100_sm70_bmtp_gather_rows_f16(src: *const c_void, row_ids: *const i32, dst: *mut c_void, b: i32, dim: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_bmtp_scatter_accept_hyper_f16(verify_hyper: *const c_void, slot_ids_c: *const i32, keep_k: *const i32, dst_last_hyper_slots: *mut c_void, c: i32, vm: i32, dim: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_ple_dilated_conv_verify_batch_f16(gv: *const c_void, gn: *const c_void, cs: *const c_void, cw: *const c_void, hio: *mut c_void, slot_ids_c: *const i32, b_slots: i32, vm: i32, c: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_qwen4_ple_conv_commit_batch_f16(gn: *const c_void, cs: *mut c_void, slot_ids_c: *const i32, keep_k: *const i32, b_slots: i32, vm: i32, c: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_conv1d_silu_verify_batch_f16(qi: *const c_void, cs: *const c_void, cw: *const c_void, qo: *mut c_void, slot_ids_c: *const i32, b_slots: i32, vm: i32, c: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_conv_commit_all30_f16(saved_qkv_in_ptrs: *const *const c_void, conv_state_ptrs: *const *mut c_void, slot_ids_c: *const i32, keep_k: *const i32, b_slots: i32, vm: i32, c: i32, num_layers: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(qo: *const c_void, zb: *const c_void, dec: *const f32, beta: *const f32, nw: *const c_void, sf: *const f32, out: *mut c_void, slot_ids_c: *const i32, b_slots: i32, vm: i32, nkh: i32, nvh: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_gdn_rec_commit_all30_f16(saved_qkv_out_ptrs: *const *const c_void, saved_dec_ptrs: *const *const f32, saved_beta_ptrs: *const *const f32, state_f32_ptrs: *const *mut f32, slot_ids_c: *const i32, keep_k: *const i32, b_slots: i32, vm: i32, nkh: i32, nvh: i32, num_layers: i32, st: *mut c_void) -> i32;
     }
 
     fn dbg_f16(ptr: *const c_void, st: *mut c_void, label: &str) {
@@ -3380,6 +3396,7 @@ mod cuda_rt {
     }
 
     use crate::serve_http::{handle_openai_conn, sample_from_candidates, SamplingParams, ServeReq, TokEvent};
+    use crate::think_budget::{clamp_room, ThinkBudget, ThinkMarkers};
     use crate::speculative::{verify_topk_sequence, RelaxConfig};
     #[derive(Clone)]
     enum StepCmd {
@@ -3413,6 +3430,13 @@ mod cuda_rt {
             cur_tok: i64,
             ple_prev2: [i64; 2],
             suf_drafts: Option<Vec<i64>>,
+        },
+        DecodeMtpBatch {
+            slots: Vec<i32>,
+            pos: Vec<i32>,
+            cur_toks: Vec<i64>,
+            ple_prev2s: Vec<[i64; 2]>,
+            bmtp_k: usize,
         },
     }
 
@@ -3454,9 +3478,14 @@ mod cuda_rt {
         }
         let ring = P2pRing { s0, s1, flags: fl, done_flags: df };
         let bar = Arc::new(Barrier::new(4));
+        let logit_cap_shared: usize = max_slots.max(128);
         let argmax_slots: Arc<Vec<[AtomicU64; 4]>> = Arc::new(
-            (0..max_slots).map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]).collect()
+            (0..logit_cap_shared).map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]).collect()
         );
+        let graph_cap_flags: Arc<[AtomicUsize; 4]> = Arc::new([
+            AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+        ]);
+        let bdf_drafts_shared: Arc<Mutex<Vec<Vec<i64>>>> = Arc::new(Mutex::new(vec![Vec::new(); max_slots]));
         let topk_slots: Arc<Vec<[[AtomicU64; 16]; 4]>> = Arc::new(
             (0..max_slots).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)))).collect()
         );
@@ -3524,7 +3553,7 @@ mod cuda_rt {
             read_raw_u16_srv(dm, "candidate_selector.successor_codebook")?
         } else { Vec::new() });
         let srv_df_use_flag = Arc::new(AtomicUsize::new(0));
-        let srv_df_drafts: Arc<Vec<AtomicU64>> = Arc::new((0..8).map(|_| AtomicU64::new(0)).collect());
+        let srv_df_drafts: Arc<Vec<AtomicU64>> = Arc::new((0..16).map(|_| AtomicU64::new(0)).collect());
         let shared_cmd: Arc<Mutex<StepCmd>> = Arc::new(Mutex::new(StepCmd::Idle));
         let bind_owned = bind_addr.to_string();
         let model_owned = model_name.to_string();
@@ -3553,6 +3582,8 @@ mod cuda_rt {
             let srv_df_sel_b = Arc::clone(&srv_df_sel_b);
             let srv_df_use_flag = Arc::clone(&srv_df_use_flag);
             let srv_df_drafts = Arc::clone(&srv_df_drafts);
+            let graph_cap_flags = Arc::clone(&graph_cap_flags);
+            let bdf_drafts_shared = Arc::clone(&bdf_drafts_shared);
             let bind_s = bind_owned.clone();
             let model_s = model_owned.clone();
             let dev = devs[r];
@@ -3714,30 +3745,45 @@ mod cuda_rt {
                 let lm_head = upload_w8a16(&slice_rows_u16(&lm_full, H, r * vocab_rank, vocab_rank), vocab_rank, H, st)?;
                 struct SrvDfLayer {
                     in_ln: *mut c_void, post_ln: *mut c_void,
-                    ac_kp: *mut c_void, ac_b0: *mut c_void, ac_b1: *mut c_void,
-                    mc_kp: *mut c_void, mc_b0: *mut c_void, mc_b1: *mut c_void,
-                    q_proj: *mut c_void, k_proj: *mut c_void, v_proj: *mut c_void, o_proj: *mut c_void,
+                    ac_kp: W8Mat, ac_b0: *mut c_void, ac_b1: *mut c_void,
+                    mc_kp: W8Mat, mc_b0: *mut c_void, mc_b1: *mut c_void,
+                    q_proj: W8Mat, k_proj: W8Mat, v_proj: W8Mat, o_proj: W8Mat,
                     q_norm: *mut c_void, k_norm: *mut c_void,
-                    gate: *mut c_void, up: *mut c_void, down: *mut c_void,
+                    gate: W8Mat, up: W8Mat, down: W8Mat,
                 }
                 struct SrvDfState {
-                    fc: *mut c_void, hidden_norm: *mut c_void, norm: *mut c_void, hp_w: *mut c_void,
-                    head_64k: *mut c_void, d_vocab_map: *mut i32, vocab_n: i32,
+                    fc: W8Mat, hidden_norm: *mut c_void, norm: *mut c_void, hp_w: W8Mat,
+                    head_64k: W8Mat, d_vocab_map: *mut i32, vocab_n: i32,
+                    block_size: usize, max_ctx: usize, local_slots: usize,
                     d_df_logits: *mut c_void, d_part_v: *mut f32, d_part_i: *mut i32,
-                    d_df_topv: *mut f32, d_df_topi: *mut i32,
+                    d_df_topv: *mut f32, d_df_topi: *mut i32, d_meta: *mut i32,
                     layers: Vec<SrvDfLayer>,
                     kc: Vec<*mut c_void>, vc: Vec<*mut c_void>,
-                    d_tap: *mut c_void, d_ctx_f32: *mut f32, d_ctx_hn: *mut c_void,
-                    d_h: *mut c_void, d_h_f32: *mut f32, d_x: *mut c_void, d_x2: *mut c_void, d_dyn_f32: *mut f32,
+                    d_tap: *mut c_void, d_tap_compact: *mut c_void, d_tap_idx: *mut i32,
+                    d_ctx_f16: *mut c_void, d_ctx_hn: *mut c_void,
+                    d_ctx_k: *mut c_void, d_ctx_v: *mut c_void,
+                    d_ctx_slots: *mut i32, d_ctx_pos: *mut i32,
+                    d_h: *mut c_void, d_h_f32: *mut f32, d_x: *mut c_void, d_x2: *mut c_void, d_dyn_f16: *mut c_void,
                     d_q: *mut c_void, d_kn: *mut c_void, d_vn: *mut c_void, d_ao: *mut c_void,
-                    d_o_f32: *mut f32, d_gate: *mut c_void, d_up: *mut c_void, d_mid: *mut c_void, d_out: *mut c_void, d_hp: *mut c_void,
+                    d_o_f16: *mut c_void, d_gate: *mut c_void, d_up: *mut c_void, d_mid: *mut c_void,
+                    d_out: *mut c_void, d_pred_in: *mut c_void, d_hp: *mut c_void,
                 }
-                let srv_df_state: Option<SrvDfState> = if srv_use_dflash2 && r == 0 {
+                let df_max_ctx: usize = std::env::var("LUCY_DF_MAX_CTX").ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|&v| v == 512 || v == 1024 || v == 2048)
+                    .unwrap_or(1024);
+                let df_b_model: usize = std::env::var("LUCY_DF_MAX_BLOCK").ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .map(|v| v.clamp(8, 16))
+                    .unwrap_or(16);
+                let df_k_model: usize = df_b_model.saturating_sub(1);
+                let df_local_slots: usize = (max_slots + 3) / 4;
+                let srv_df_state: Option<SrvDfState> = if srv_use_dflash2 {
                     let dm = srv_df_map.as_ref().unwrap();
-                    let fc = upload_u16(&read_f16_u16_vec(dm, "fc.weight")?, st)?;
+                    let fc = upload_w8a16(&read_f16_u16_vec(dm, "fc.weight")?, H, 5 * H, st)?;
                     let hidden_norm = upload_u16(&read_f16_u16_vec(dm, "hidden_norm.weight")?, st)?;
                     let norm = upload_u16(&read_f16_u16_vec(dm, "norm.weight")?, st)?;
-                    let hp_w = upload_u16(&read_f16_u16_vec(dm, "candidate_selector.hidden_projection.weight")?, st)?;
+                    let hp_w = upload_w8a16(&read_f16_u16_vec(dm, "candidate_selector.hidden_projection.weight")?, 256, H, st)?;
                     let vpath = std::env::var("LUCY_DFLASH2_VOCAB").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| {
                         format!("{}/vocab64k_ko_en.txt", srv_dflash2_dir.as_deref().unwrap_or(""))
                     });
@@ -3750,11 +3796,13 @@ mod cuda_rt {
                             let u = id as usize;
                             h64.extend_from_slice(&lm_full[u * H..(u + 1) * H]);
                         }
-                        let d_h64 = upload_u16(&h64, st)?;
+                        let d_h64 = upload_w8a16(&h64, vn, H, st)?;
                         let d_vm = dev_alloc(vn * 4)? as *mut i32;
                         unsafe { v100_sm70_memcpy_h2d(d_vm as *mut c_void, ids.as_ptr() as *const c_void, vn * 4, st); }
-                        eprintln!("[Lucy Serve DFlash2] Loaded FP16+FP32-accum + 64K shortlist ({} tok) hybrid={} k_mtp={} promote_k={} suffix={}",
-                            vn, srv_hybrid_df, srv_hybrid_k_mtp, srv_hybrid_promote_k, srv_use_suffix);
+                        if r == 0 {
+                            eprintln!("[Lucy Serve DFlash2 TP4] Loaded W8A16 4-rank sharded drafter + 64K shortlist ({} tok, block={}, win={}, local_slots={}) hybrid={} k_mtp={} promote_k={} suffix={}",
+                                vn, df_b_model, df_max_ctx, df_local_slots, srv_hybrid_df, srv_hybrid_k_mtp, srv_hybrid_promote_k, srv_use_suffix);
+                        }
                         (d_h64, d_vm, vn as i32)
                     } else {
                         return Err(format!("Serve DFlash2 requires vocab64k shortlist at {}", vpath));
@@ -3762,6 +3810,7 @@ mod cuda_rt {
                     let mut dfl = Vec::with_capacity(5);
                     let mut kc = Vec::with_capacity(5);
                     let mut vc = Vec::with_capacity(5);
+                    let ring_bytes = df_local_slots * df_max_ctx * 1024 * 2;
                     for dl in 0..5 {
                         let dp = format!("layers.{}", dl);
                         let ac_b = read_f16_u16_vec(dm, &format!("{}.attention_conv.base_kernel", dp))?;
@@ -3769,76 +3818,143 @@ mod cuda_rt {
                         dfl.push(SrvDfLayer {
                             in_ln: upload_u16(&read_f16_u16_vec(dm, &format!("{}.input_layernorm.weight", dp))?, st)?,
                             post_ln: upload_u16(&read_f16_u16_vec(dm, &format!("{}.post_attention_layernorm.weight", dp))?, st)?,
-                            ac_kp: upload_u16(&read_f16_u16_vec(dm, &format!("{}.attention_conv.kernel_projection.weight", dp))?, st)?,
+                            ac_kp: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.attention_conv.kernel_projection.weight", dp))?, 640, H, st)?,
                             ac_b0: upload_u16(&ac_b[0..2*H], st)?,
                             ac_b1: upload_u16(&ac_b[2*H..4*H], st)?,
-                            mc_kp: upload_u16(&read_f16_u16_vec(dm, &format!("{}.mlp_conv.kernel_projection.weight", dp))?, st)?,
+                            mc_kp: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.mlp_conv.kernel_projection.weight", dp))?, 640, H, st)?,
                             mc_b0: upload_u16(&mc_b[0..2*H], st)?,
                             mc_b1: upload_u16(&mc_b[2*H..4*H], st)?,
-                            q_proj: upload_u16(&read_f16_u16_vec(dm, &format!("{}.self_attn.q_proj.weight", dp))?, st)?,
-                            k_proj: upload_u16(&read_f16_u16_vec(dm, &format!("{}.self_attn.k_proj.weight", dp))?, st)?,
-                            v_proj: upload_u16(&read_f16_u16_vec(dm, &format!("{}.self_attn.v_proj.weight", dp))?, st)?,
-                            o_proj: upload_u16(&read_f16_u16_vec(dm, &format!("{}.self_attn.o_proj.weight", dp))?, st)?,
+                            q_proj: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.self_attn.q_proj.weight", dp))?, 4096, H, st)?,
+                            k_proj: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.self_attn.k_proj.weight", dp))?, 1024, H, st)?,
+                            v_proj: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.self_attn.v_proj.weight", dp))?, 1024, H, st)?,
+                            o_proj: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.self_attn.o_proj.weight", dp))?, H, 4096, st)?,
                             q_norm: upload_u16(&read_f16_u16_vec(dm, &format!("{}.self_attn.q_norm.weight", dp))?, st)?,
                             k_norm: upload_u16(&read_f16_u16_vec(dm, &format!("{}.self_attn.k_norm.weight", dp))?, st)?,
-                            gate: upload_u16(&read_f16_u16_vec(dm, &format!("{}.mlp.gate_proj.weight", dp))?, st)?,
-                            up: upload_u16(&read_f16_u16_vec(dm, &format!("{}.mlp.up_proj.weight", dp))?, st)?,
-                            down: upload_u16(&read_f16_u16_vec(dm, &format!("{}.mlp.down_proj.weight", dp))?, st)?,
+                            gate: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.mlp.gate_proj.weight", dp))?, 7680, H, st)?,
+                            up: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.mlp.up_proj.weight", dp))?, 7680, H, st)?,
+                            down: upload_w8a16(&read_f16_u16_vec(dm, &format!("{}.mlp.down_proj.weight", dp))?, H, 7680, st)?,
                         });
-                        let kbuf = dev_alloc(2048 * 1024 * 2)?; let vbuf = dev_alloc(2048 * 1024 * 2)?;
-                        unsafe { v100_sm70_memset_zero(kbuf, 2048 * 1024 * 2, st); v100_sm70_memset_zero(vbuf, 2048 * 1024 * 2, st); }
+                        let kbuf = dev_alloc(ring_bytes)?; let vbuf = dev_alloc(ring_bytes)?;
+                        unsafe { v100_sm70_memset_zero(kbuf, ring_bytes, st); v100_sm70_memset_zero(vbuf, ring_bytes, st); }
                         kc.push(kbuf); vc.push(vbuf);
                     }
-                    let df_ctx_cap = chunk_cap.max(8);
-                    let df_blk_cap = 8usize;
+                    let df_ctx_cap = chunk_cap.max(128);
+                    let bdf_max_c_loc = df_local_slots.max(1);
+                    let bdf_max_n = bdf_max_c_loc * df_b_model;
+                    let bdf_max_pred = bdf_max_c_loc * df_k_model;
                     Some(SrvDfState {
                         fc, hidden_norm, norm, hp_w, head_64k, d_vocab_map, vocab_n,
-                        d_df_logits: dev_alloc(df_blk_cap * (vocab_n as usize) * 2)?,
-                        d_part_v: dev_alloc(df_blk_cap * 16 * 16 * 4)? as *mut f32,
-                        d_part_i: dev_alloc(df_blk_cap * 16 * 16 * 4)? as *mut i32,
-                        d_df_topv: dev_alloc(df_blk_cap * 16 * 4)? as *mut f32,
-                        d_df_topi: dev_alloc(df_blk_cap * 16 * 4)? as *mut i32,
+                        block_size: df_b_model, max_ctx: df_max_ctx, local_slots: df_local_slots,
+                        d_df_logits: dev_alloc(bdf_max_pred * (vocab_n as usize) * 2)?,
+                        d_part_v: dev_alloc(bdf_max_pred * 16 * 16 * 4)? as *mut f32,
+                        d_part_i: dev_alloc(bdf_max_pred * 16 * 16 * 4)? as *mut i32,
+                        d_df_topv: dev_alloc(bdf_max_pred * 16 * 4)? as *mut f32,
+                        d_df_topi: dev_alloc(bdf_max_pred * 16 * 4)? as *mut i32,
+                        d_meta: dev_alloc(bdf_max_c_loc * 4 * 4)? as *mut i32,
                         layers: dfl, kc, vc,
                         d_tap: dev_alloc(df_ctx_cap * 5 * H * 2)?,
-                        d_ctx_f32: dev_alloc(df_ctx_cap * H * 4)? as *mut f32,
+                        d_tap_compact: dev_alloc(128 * 5 * H * 2)?,
+                        d_tap_idx: dev_alloc(128 * 4)? as *mut i32,
+                        d_ctx_f16: dev_alloc(df_ctx_cap * H * 2)?,
                         d_ctx_hn: dev_alloc(df_ctx_cap * H * 2)?,
-                        d_h: dev_alloc(df_blk_cap * H * 2)?,
-                        d_h_f32: dev_alloc(df_blk_cap * H * 4)? as *mut f32,
-                        d_x: dev_alloc(df_blk_cap * H * 2)?,
-                        d_x2: dev_alloc(df_blk_cap * H * 2)?,
-                        d_dyn_f32: dev_alloc(df_blk_cap * 640 * 4)? as *mut f32,
-                        d_q: dev_alloc(df_blk_cap * 4096 * 2)?,
-                        d_kn: dev_alloc(df_blk_cap * 1024 * 2)?,
-                        d_vn: dev_alloc(df_blk_cap * 1024 * 2)?,
-                        d_ao: dev_alloc(df_blk_cap * 4096 * 2)?,
-                        d_o_f32: dev_alloc(df_blk_cap * H * 4)? as *mut f32,
-                        d_gate: dev_alloc(df_blk_cap * 7680 * 2)?,
-                        d_up: dev_alloc(df_blk_cap * 7680 * 2)?,
-                        d_mid: dev_alloc(df_blk_cap * 7680 * 2)?,
-                        d_out: dev_alloc(df_blk_cap * H * 2)?,
-                        d_hp: dev_alloc(df_blk_cap * 256 * 2)?,
+                        d_ctx_k: dev_alloc(df_ctx_cap * 1024 * 2)?,
+                        d_ctx_v: dev_alloc(df_ctx_cap * 1024 * 2)?,
+                        d_ctx_slots: dev_alloc(df_ctx_cap * 4)? as *mut i32,
+                        d_ctx_pos: dev_alloc(df_ctx_cap * 4)? as *mut i32,
+                        d_h: dev_alloc(bdf_max_n * H * 2)?,
+                        d_h_f32: dev_alloc(bdf_max_n * H * 4)? as *mut f32,
+                        d_x: dev_alloc(bdf_max_n * H * 2)?,
+                        d_x2: dev_alloc(bdf_max_n * H * 2)?,
+                        d_dyn_f16: dev_alloc(bdf_max_n * 640 * 2)?,
+                        d_q: dev_alloc(bdf_max_n * 4096 * 2)?,
+                        d_kn: dev_alloc(bdf_max_n * 1024 * 2)?,
+                        d_vn: dev_alloc(bdf_max_n * 1024 * 2)?,
+                        d_ao: dev_alloc(bdf_max_n * 4096 * 2)?,
+                        d_o_f16: dev_alloc(bdf_max_n * H * 2)?,
+                        d_gate: dev_alloc(bdf_max_n * 7680 * 2)?,
+                        d_up: dev_alloc(bdf_max_n * 7680 * 2)?,
+                        d_mid: dev_alloc(bdf_max_n * 7680 * 2)?,
+                        d_out: dev_alloc(bdf_max_n * H * 2)?,
+                        d_pred_in: dev_alloc(bdf_max_pred * H * 2)?,
+                        d_hp: dev_alloc(bdf_max_pred * 256 * 2)?,
                     })
                 } else { None };
-                let mut srv_df_owner: Option<usize> = None;
-                let mut srv_df_ctx_len: usize = 0;
+                let mut df_slot_ctx_start: Vec<usize> = vec![usize::MAX; max_slots];
+                let mut df_slot_ctx_end: Vec<usize> = vec![0; max_slots];
                 let mut srv_df_active: bool = false;
                 let mut srv_df_cooldown: usize = 0;
-                let srv_df_append_ctx = |n_toks: usize, pos_start: usize| {
-                    if let Some(ref df) = srv_df_state {
-                        let nt = n_toks as i32;
-                        unsafe {
-                            v100_sm70_f16_linear_f32_out(df.d_tap, df.fc, df.d_ctx_f32, nt, H as i32, (5 * H) as i32, st);
-                            v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_ctx_f32, df.hidden_norm, df.d_ctx_hn, nt, H as i32, RMS_EPS, st);
-                            for dl in 0..5 {
-                                let byte_off = pos_start * 1024 * 2;
-                                let kdst = (df.kc[dl] as *mut u8).add(byte_off) as *mut c_void;
-                                let vdst = (df.vc[dl] as *mut u8).add(byte_off) as *mut c_void;
-                                v100_sm70_f16_linear_tc_f16(df.d_ctx_hn, df.layers[dl].k_proj, kdst, nt, 1024, H as i32, st);
-                                v100_sm70_f16_linear_tc_f16(df.d_ctx_hn, df.layers[dl].v_proj, vdst, nt, 1024, H as i32, st);
-                                v100_sm70_dflash2_qk_norm_rope_f16(kdst, df.layers[dl].k_norm, nt, 8, 128, pos_start as i32, 10000.0, RMS_EPS, st);
+                let mut bdf_graphs: HashMap<(usize, usize, usize), Option<*mut c_void>> = HashMap::new();
+                let mut bdf_graph_warmed: HashMap<(usize, usize, usize), usize> = HashMap::new();
+                let df_append_ctx_ring = |df: &SrvDfState, tap_src: *const c_void, local_slots_v: &[i32], pos_v: &[i32]| {
+                    let n_tok = local_slots_v.len();
+                    if n_tok == 0 || n_tok > chunk_cap.max(128) { return; }
+                    let nt = n_tok as i32;
+                    unsafe {
+                        v100_sm70_memcpy_h2d(df.d_ctx_slots as *mut c_void, local_slots_v.as_ptr() as *const c_void, n_tok * 4, st);
+                        v100_sm70_memcpy_h2d(df.d_ctx_pos as *mut c_void, pos_v.as_ptr() as *const c_void, n_tok * 4, st);
+                        v100_sm70_w8a16_linear_f16(tap_src, df.fc.i8p, df.fc.sc, df.d_ctx_f16, nt, H as i32, (5 * H) as i32, st);
+                        v100_sm70_bdf_rmsnorm_f16_to_f16(df.d_ctx_f16, df.hidden_norm, df.d_ctx_hn, nt, H as i32, RMS_EPS, st);
+                        for dl in 0..5 {
+                            if n_tok <= 8 {
+                                v100_sm70_w8a16_dual_linear_f16(df.d_ctx_hn, df.layers[dl].k_proj.i8p, df.layers[dl].k_proj.sc, df.d_ctx_k, 1024, df.layers[dl].v_proj.i8p, df.layers[dl].v_proj.sc, df.d_ctx_v, 1024, nt, H as i32, st);
+                            } else {
+                                v100_sm70_w8a16_linear_f16(df.d_ctx_hn, df.layers[dl].k_proj.i8p, df.layers[dl].k_proj.sc, df.d_ctx_k, nt, 1024, H as i32, st);
+                                v100_sm70_w8a16_linear_f16(df.d_ctx_hn, df.layers[dl].v_proj.i8p, df.layers[dl].v_proj.sc, df.d_ctx_v, nt, 1024, H as i32, st);
                             }
+                            v100_sm70_bdf_kv_write_ring_batch_f16(
+                                df.d_ctx_k, df.d_ctx_v, df.layers[dl].k_norm,
+                                df.kc[dl], df.vc[dl],
+                                df.d_ctx_slots, df.d_ctx_pos,
+                                nt, df.max_ctx as i32, 8, 128, 10000.0, RMS_EPS, st,
+                            );
                         }
                     }
+                };
+                let run_bdf_body = |df: &SrvDfState, c_loc: usize, b_eff: usize, m_pred_slot: usize| unsafe {
+                    let ci = c_loc as i32;
+                    let be = b_eff as i32;
+                    let bi = (c_loc * b_eff) as i32;
+                    let m_pred_tot = (c_loc * m_pred_slot) as i32;
+                    v100_sm70_dflash2_f16_to_f32(df.d_h, df.d_h_f32, bi * H as i32, st);
+                    for dl in 0..5 {
+                        let lyr = &df.layers[dl];
+                        v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, lyr.in_ln, df.d_x, bi, H as i32, RMS_EPS, st);
+                        v100_sm70_w8a16_linear_f16(df.d_x, lyr.ac_kp.i8p, lyr.ac_kp.sc, df.d_dyn_f16, bi, 640, H as i32, st);
+                        v100_sm70_bdf_dyn_conv_f16_to_f16(df.d_x, df.d_dyn_f16, lyr.ac_b0, df.d_x2, ci, be, H as i32, 16, 640, 0, st);
+                        if bi <= 8 {
+                            v100_sm70_w8a16_triple_linear_f16(df.d_x2, lyr.q_proj.i8p, lyr.q_proj.sc, df.d_q, 4096, lyr.k_proj.i8p, lyr.k_proj.sc, df.d_kn, 1024, lyr.v_proj.i8p, lyr.v_proj.sc, df.d_vn, 1024, bi, H as i32, st);
+                        } else {
+                            v100_sm70_w8a16_linear_f16(df.d_x2, lyr.q_proj.i8p, lyr.q_proj.sc, df.d_q, bi, 4096, H as i32, st);
+                            v100_sm70_w8a16_linear_f16(df.d_x2, lyr.k_proj.i8p, lyr.k_proj.sc, df.d_kn, bi, 1024, H as i32, st);
+                            v100_sm70_w8a16_linear_f16(df.d_x2, lyr.v_proj.i8p, lyr.v_proj.sc, df.d_vn, bi, 1024, H as i32, st);
+                        }
+                        v100_sm70_bdf_qk_norm_rope_batch_f16(df.d_q, lyr.q_norm, ci, be, 32, 128, df.d_meta, 10000.0, RMS_EPS, st);
+                        v100_sm70_bdf_qk_norm_rope_batch_f16(df.d_kn, lyr.k_norm, ci, be, 8, 128, df.d_meta, 10000.0, RMS_EPS, st);
+                        v100_sm70_bdf_attn_ring_batch_f16(df.d_q, df.kc[dl], df.vc[dl], df.d_kn, df.d_vn, df.d_ao, ci, be, df.d_meta, df.max_ctx as i32, 32, 8, 128, st);
+                        v100_sm70_w8a16_linear_f16(df.d_ao, lyr.o_proj.i8p, lyr.o_proj.sc, df.d_o_f16, bi, H as i32, 4096, st);
+                        v100_sm70_bdf_dyn_conv_f16_add_f32(df.d_o_f16, df.d_dyn_f16, lyr.ac_b1, df.d_h_f32, ci, be, H as i32, 16, 640, 320, st);
+                        v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, lyr.post_ln, df.d_x, bi, H as i32, RMS_EPS, st);
+                        v100_sm70_w8a16_linear_f16(df.d_x, lyr.mc_kp.i8p, lyr.mc_kp.sc, df.d_dyn_f16, bi, 640, H as i32, st);
+                        v100_sm70_bdf_dyn_conv_f16_to_f16(df.d_x, df.d_dyn_f16, lyr.mc_b0, df.d_x2, ci, be, H as i32, 16, 640, 0, st);
+                        if bi <= 8 {
+                            v100_sm70_w8a16_shared_gate_up_swiglu_multim_f16(df.d_x2, lyr.gate.i8p, lyr.gate.sc, lyr.up.i8p, lyr.up.sc, df.d_mid, bi, 7680, H as i32, st);
+                        } else {
+                            v100_sm70_w8a16_linear_f16(df.d_x2, lyr.gate.i8p, lyr.gate.sc, df.d_gate, bi, 7680, H as i32, st);
+                            v100_sm70_w8a16_linear_f16(df.d_x2, lyr.up.i8p, lyr.up.sc, df.d_up, bi, 7680, H as i32, st);
+                            v100_sm70_dflash2_swiglu_f16(df.d_gate, df.d_up, df.d_mid, bi * 7680, st);
+                        }
+                        v100_sm70_w8a16_linear_f16(df.d_mid, lyr.down.i8p, lyr.down.sc, df.d_o_f16, bi, H as i32, 7680, st);
+                        v100_sm70_bdf_dyn_conv_f16_add_f32(df.d_o_f16, df.d_dyn_f16, lyr.mc_b1, df.d_h_f32, ci, be, H as i32, 16, 640, 320, st);
+                    }
+                    v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, df.norm, df.d_out, bi, H as i32, RMS_EPS, st);
+                    v100_sm70_bdf_gather_pred_rows_off_f16(df.d_out, df.d_pred_in, ci, be, 1, m_pred_slot as i32, H as i32, st);
+                    if m_pred_tot <= 8 {
+                        v100_sm70_w8a16_dual_linear_f16(df.d_pred_in, df.hp_w.i8p, df.hp_w.sc, df.d_hp, 256, df.head_64k.i8p, df.head_64k.sc, df.d_df_logits, df.vocab_n, m_pred_tot, H as i32, st);
+                    } else {
+                        v100_sm70_w8a16_linear_f16(df.d_pred_in, df.hp_w.i8p, df.hp_w.sc, df.d_hp, m_pred_tot, 256, H as i32, st);
+                        v100_sm70_w8a16_linear_f16(df.d_pred_in, df.head_64k.i8p, df.head_64k.sc, df.d_df_logits, m_pred_tot, df.vocab_n, H as i32, st);
+                    }
+                    v100_sm70_dflash2_topk16_mapped_f16(df.d_df_logits, df.vocab_n, df.d_vocab_map, df.d_part_v, df.d_part_i, df.d_df_topv, df.d_df_topi, m_pred_tot, st);
                 };
                 struct SrvMtpWeights {
                     norm_emb: *mut c_void, norm_hid: *mut c_void, fc_emb: *mut c_void, fc_hid: *mut c_void,
@@ -3971,13 +4087,65 @@ mod cuda_rt {
                 let d_y_f32 = dev_alloc(chunk_cap * H * 4)? as *mut f32;
                 let d_gath_idx = dev_alloc(chunk_cap * TOP_K * 4)? as *mut i32;
                 let d_gath_w = dev_alloc(chunk_cap * TOP_K * 4)? as *mut f32;
-                let d_logits = dev_alloc(max_slots * vocab_rank * 2)?;
-                let d_arg_id = dev_alloc(max_slots * 4)? as *mut i32;
-                let d_arg_val = dev_alloc(max_slots * 4)? as *mut f32;
+                const BMTP_MAX_M: usize = 128;
+                let use_batch_dflash2: bool = srv_use_dflash2 && std::env::var("LUCY_BATCH_DFLASH2").map(|v| v != "0").unwrap_or(true);
+                let bdf_k_override: Option<usize> = std::env::var("LUCY_BDF_K").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v >= 1 && v <= df_k_model);
+                let logit_cap = max_slots.max(BMTP_MAX_M);
+                let d_logits = dev_alloc(logit_cap * vocab_rank * 2)?;
+                let d_arg_id = dev_alloc(logit_cap * 4)? as *mut i32;
+                let d_arg_val = dev_alloc(logit_cap * 4)? as *mut f32;
                 let d_topk_id = dev_alloc(max_slots * 16 * 4)? as *mut i32;
                 let d_topk_val = dev_alloc(max_slots * 16 * 4)? as *mut f32;
+                struct BmtpState {
+                    d_verify_hyper: *mut c_void,
+                    d_slot_c: *mut i32,
+                    d_keep_k: *mut i32,
+                    saved_qkv_in: Vec<*mut c_void>,
+                    saved_qkv_out: Vec<*mut c_void>,
+                    saved_dec: Vec<*mut f32>,
+                    saved_beta: Vec<*mut f32>,
+                    d_saved_qkv_in_ptrs: *mut *const c_void,
+                    d_saved_qkv_out_ptrs: *mut *const c_void,
+                    d_saved_dec_ptrs: *mut *const f32,
+                    d_saved_beta_ptrs: *mut *const f32,
+                }
+                let bmtp_state: Option<BmtpState> = if use_batch_dflash2 && max_slots > 1 {
+                    let mut saved_qkv_in = Vec::with_capacity(36);
+                    let mut saved_qkv_out = Vec::with_capacity(36);
+                    let mut saved_dec = Vec::with_capacity(36);
+                    let mut saved_beta = Vec::with_capacity(36);
+                    for _ in 0..36 {
+                        saved_qkv_in.push(dev_alloc(BMTP_MAX_M * GDN_CONV_CH_RANK * 2)?);
+                        saved_qkv_out.push(dev_alloc(BMTP_MAX_M * GDN_CONV_CH_RANK * 2)?);
+                        saved_dec.push(dev_alloc(BMTP_MAX_M * GDN_NVH_RANK * 4)? as *mut f32);
+                        saved_beta.push(dev_alloc(BMTP_MAX_M * GDN_NVH_RANK * 4)? as *mut f32);
+                    }
+                    let d_saved_qkv_in_ptrs = dev_alloc(36 * 8)? as *mut *const c_void;
+                    let d_saved_qkv_out_ptrs = dev_alloc(36 * 8)? as *mut *const c_void;
+                    let d_saved_dec_ptrs = dev_alloc(36 * 8)? as *mut *const f32;
+                    let d_saved_beta_ptrs = dev_alloc(36 * 8)? as *mut *const f32;
+                    let h_qin: Vec<*const c_void> = saved_qkv_in.iter().map(|&p| p as *const c_void).collect();
+                    let h_qout: Vec<*const c_void> = saved_qkv_out.iter().map(|&p| p as *const c_void).collect();
+                    let h_dec: Vec<*const f32> = saved_dec.iter().map(|&p| p as *const f32).collect();
+                    let h_beta: Vec<*const f32> = saved_beta.iter().map(|&p| p as *const f32).collect();
+                    unsafe {
+                        v100_sm70_memcpy_h2d(d_saved_qkv_in_ptrs as *mut c_void, h_qin.as_ptr() as *const c_void, 36 * 8, st);
+                        v100_sm70_memcpy_h2d(d_saved_qkv_out_ptrs as *mut c_void, h_qout.as_ptr() as *const c_void, 36 * 8, st);
+                        v100_sm70_memcpy_h2d(d_saved_dec_ptrs as *mut c_void, h_dec.as_ptr() as *const c_void, 36 * 8, st);
+                        v100_sm70_memcpy_h2d(d_saved_beta_ptrs as *mut c_void, h_beta.as_ptr() as *const c_void, 36 * 8, st);
+                    }
+                    Some(BmtpState {
+                        d_verify_hyper: dev_alloc(BMTP_MAX_M * HC_H * 2)?,
+                        d_slot_c: dev_alloc(logit_cap * 4)? as *mut i32,
+                        d_keep_k: dev_alloc(logit_cap * 4)? as *mut i32,
+                        saved_qkv_in, saved_qkv_out, saved_dec, saved_beta,
+                        d_saved_qkv_in_ptrs, d_saved_qkv_out_ptrs, d_saved_dec_ptrs, d_saved_beta_ptrs,
+                    })
+                } else { None };
+                let mut bmtp_verify_graphs: HashMap<(usize, usize, i32), Option<*mut c_void>> = HashMap::new();
+                let mut bmtp_verify_warmed: HashMap<(usize, usize, i32), usize> = HashMap::new();
                 let d_ar_seq = dev_alloc(4)? as *mut u32;
-                const GQA_SPLITK_MAX_M: usize = 8;
+                const GQA_SPLITK_MAX_M: usize = 128;
                 const GQA_SPLITK_SPLITS: usize = 8;
                 let d_gqa_part_o = dev_alloc(GQA_SPLITK_MAX_M * GQA_NQH_RANK * GQA_SPLITK_SPLITS * GQA_HD * 4)?;
                 let d_gqa_part_m = dev_alloc(GQA_SPLITK_MAX_M * GQA_NQH_RANK * GQA_SPLITK_SPLITS * 4)?;
@@ -3999,10 +4167,20 @@ mod cuda_rt {
                 let mut adaptive_k = crate::speculative::AdaptiveSpecController::new(2, mtp_k_max.max(2), mtp_k_max.max(2));
                 let mtp_vm: usize = 1 + mtp_k;
                 let mtp_vmi: i32 = mtp_vm as i32;
-                let mut decode_graph_warmed: std::collections::HashSet<(usize, i32, bool)> = std::collections::HashSet::new();
+                let sync_all_ok = |ok: bool| -> bool {
+                    graph_cap_flags[r].store(if ok { 1 } else { 0 }, Ordering::Release);
+                    bar.wait();
+                    let all = (0..4).all(|k| graph_cap_flags[k].load(Ordering::Acquire) != 0);
+                    bar.wait();
+                    all
+                };
+                let mut decode_graph_warmed: HashMap<(usize, i32, bool), usize> = HashMap::new();
                 let mut decode_graphs: HashMap<(usize, i32, bool), Option<*mut c_void>> = HashMap::new();
-                let d_slot_ids = dev_alloc(max_slots * 4)? as *mut i32;
-                let d_pos_arr = dev_alloc(max_slots * 4)? as *mut i32;
+                let mut bdf_ema_ms: [[f32; 16]; 33] = [[0.0f32; 16]; 33];
+                let mut bdf_ema_n: [[u32; 16]; 33] = [[0u32; 16]; 33];
+                let mut bdf_base_tries: [u8; 33] = [0u8; 33];
+                let d_slot_ids = dev_alloc(logit_cap * 4)? as *mut i32;
+                let d_pos_arr = dev_alloc(logit_cap * 4)? as *mut i32;
 
                 let mut gdn_conv_st = Vec::with_capacity(36);
                 let mut gdn_rec_st = Vec::with_capacity(36);
@@ -4245,7 +4423,12 @@ mod cuda_rt {
                         v100_sm70_swiglu_f16(d_sh_g, d_sh_u, d_sh_g, mi * SHARED_INTER_RANK as i32, st);
                     }
                     v100_sm70_f16_linear_f16(d_mixed, moe.sh_gate_scalar, d_sh_gs, mi, 1, H as i32, st);
-                    v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, moe.sh_down.i8p, moe.sh_down.sc, d_sh_gs, out_buf, mi, H as i32, SHARED_INTER_RANK as i32, st);
+                    if m <= 64 {
+                        v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, moe.sh_down.i8p, moe.sh_down.sc, d_sh_gs, out_buf, mi, H as i32, SHARED_INTER_RANK as i32, st);
+                    } else {
+                        v100_sm70_w8a16_linear_f16(d_sh_g, moe.sh_down.i8p, moe.sh_down.sc, d_sh_o, mi, H as i32, SHARED_INTER_RANK as i32, st);
+                        v100_sm70_qwen4_shared_gate_add_f16(out_buf, d_sh_o, d_sh_gs, mi, H as i32, st);
+                    }
                 };
 
                 struct ActiveSlot {
@@ -4258,30 +4441,50 @@ mod cuda_rt {
                     max_new: usize,
                     in_thinking: bool,
                     answer_tokens: usize,
+                    think_tokens: usize,
+                    think_budget: Option<ThinkBudget>,
                     stop_strs: Vec<String>,
                     emitted_bytes: usize,
                     sampling: SamplingParams,
                     rng_state: u64,
                     has_last_hyper: bool,
                     suffix_hist: Vec<i64>,
+                    bmtp_acc_num: f32,
+                    bmtp_acc_den: f32,
                 }
                 let init_rng_state = |seed: u64, salt: u64| -> u64 {
                     let x = if seed != 0 { seed } else { 0x9E37_79B9_7F4A_7C15u64 ^ salt.wrapping_mul(0xBF58_476D_1CE4_E5B9) };
                     if x == 0 { 1 } else { x }
                 };
+                const THINK_START_ID: i32 = 248068;
                 const THINK_END_ID: i32 = 248069;
+                let think_markers = ThinkMarkers::from_tokenizer(&tok);
                 let think_excl_max_new: bool = std::env::var("LUCY_THINK_EXCLUDED_FROM_MAX_TOKENS")
                     .map(|v| v != "0" && !v.eq_ignore_ascii_case("false")).unwrap_or(true);
                 let max_think_safety: usize = std::env::var("LUCY_MAX_THINK_SAFETY")
                     .ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
-                let observe_tok = |in_th: &mut bool, ans: &mut usize, nt: i32| {
-                    if *in_th { if nt == THINK_END_ID { *in_th = false; } } else { *ans += 1; }
+                let observe_tok = |in_th: &mut bool, ans: &mut usize, think_toks: &mut usize, nt: i32| {
+                    if *in_th {
+                        if nt == THINK_END_ID {
+                            *in_th = false;
+                        } else if nt != THINK_START_ID {
+                            *think_toks += 1;
+                        }
+                    } else if nt == THINK_START_ID {
+                        *in_th = true;
+                    } else {
+                        *ans += 1;
+                    }
                 };
-                let hit_max_new = |in_th: bool, ans: usize, gl: usize, mn: usize| -> bool {
-                    if in_th { gl >= max_think_safety } else { ans >= mn }
+                let eff_think_safety = |tb: Option<&ThinkBudget>| -> usize {
+                    tb.map_or(max_think_safety, |b| max_think_safety.max(b.budget().saturating_add(16)))
                 };
-                let rem_budget = |in_th: bool, ans: usize, gl: usize, mn: usize| -> usize {
-                    if in_th { max_think_safety.saturating_sub(gl) } else { mn.saturating_sub(ans) }
+                let hit_max_new = |in_th: bool, ans: usize, gl: usize, mn: usize, tb: Option<&ThinkBudget>| -> bool {
+                    if think_excl_max_new && in_th { gl >= eff_think_safety(tb) } else if think_excl_max_new { ans >= mn } else { gl >= mn }
+                };
+                let rem_budget = |in_th: bool, ans: usize, gl: usize, mn: usize, tb: Option<&ThinkBudget>| -> usize {
+                    let base = if think_excl_max_new && in_th { eff_think_safety(tb).saturating_sub(gl) } else if think_excl_max_new { mn.saturating_sub(ans) } else { mn.saturating_sub(gl) };
+                    clamp_room(base, tb.and_then(|b| b.room()))
                 };
                 struct PendingPrefill {
                     slot: usize,
@@ -4569,6 +4772,7 @@ mod cuda_rt {
                             let mut pos = Vec::new();
                             let mut tokens = Vec::new();
                             let mut ple_flat = Vec::new();
+                            let mut ple_prev2_before: Vec<[i64; 2]> = Vec::new();
                             let mut pt_changed = false;
                             let mut oom_slots: Vec<usize> = Vec::new();
                             {
@@ -4581,6 +4785,7 @@ mod cuda_rt {
                                                 slots.push(si as i32);
                                                 pos.push(st_s.pos as i32);
                                                 tokens.push(st_s.cur_tok);
+                                                ple_prev2_before.push(st_s.ple_prev2);
                                                 let one_ple = ple_host.lookup_sequence(&mut st_s.ple_prev2, &[st_s.cur_tok]).unwrap_or_else(|_| vec![0u16; H]);
                                                 ple_flat.extend_from_slice(&one_ple);
                                             }
@@ -4589,6 +4794,8 @@ mod cuda_rt {
                                                     finish_reason: "length",
                                                     prompt_tokens: st_s.prompt_tokens,
                                                     completion_tokens: st_s.generated.len(),
+                                                    reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                    think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
                                                 });
                                                 kv_pool.free_slot(si, &mut pt);
                                                 pt_changed = true;
@@ -4612,7 +4819,7 @@ mod cuda_rt {
                                 if mtp_k > 0 && slots.len() == 1 {
                                     let si = slots[0] as usize;
                                     if let Some(st_s) = active_slots[si].as_ref() {
-                                        if st_s.has_last_hyper && st_s.sampling.is_greedy() && st_s.pos + mtp_vm < max_seq && rem_budget(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new) >= mtp_vm {
+                                        if st_s.has_last_hyper && st_s.sampling.is_greedy() && st_s.pos + mtp_vm < max_seq && rem_budget(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new, st_s.think_budget.as_ref()) >= mtp_vm {
                                             let mut pt = shared_page_table.lock().unwrap();
                                             if let Ok(added) = kv_pool.ensure_pages(si, st_s.pos + mtp_vm, &mut pt) {
                                                 if added {
@@ -4647,7 +4854,123 @@ mod cuda_rt {
                                                         }
                                                     }
                                                 }
-                                                cmd = StepCmd::DecodeMtp { slot: si, pos: st_s.pos, cur_tok: st_s.cur_tok, ple_prev2: p2_before, suf_drafts };
+                                                cmd = StepCmd::DecodeMtp { slot: si, pos: st_s.pos, cur_tok: st_s.cur_tok, ple_prev2: ple_prev2_before[0], suf_drafts };
+                                                dispatched_mtp = true;
+                                            }
+                                        }
+                                    }
+                                } else if use_batch_dflash2 && bmtp_state.is_some() && slots.len() >= 2 && slots.len() <= max_slots.min(32) {
+                                    let c_now = slots.len();
+                                    let max_k_by_m = (BMTP_MAX_M / c_now).saturating_sub(1).min(df_k_model);
+                                    let auto_k = {
+                                        let (mut sn, mut sd) = (0.0f32, 0.0f32);
+                                        for &si_i in &slots {
+                                            if let Some(st_s) = active_slots[si_i as usize].as_ref() {
+                                                sn += st_s.bmtp_acc_num;
+                                                sd += st_s.bmtp_acc_den;
+                                            }
+                                        }
+                                        if c_now <= 32 && bdf_ema_n[c_now][0] < 2 && bdf_base_tries[c_now] < 8 {
+                                            bdf_base_tries[c_now] = bdf_base_tries[c_now].saturating_add(1);
+                                            0usize
+                                        } else if sd < 0.5 {
+                                            2usize.min(max_k_by_m)
+                                        } else {
+                                            let p_hat = (sn / sd).clamp(0.0, 0.99);
+                                            let cands: &[usize] = if c_now <= 4 {
+                                                &[2, 3, 5, 7, 11]
+                                            } else if c_now <= 8 {
+                                                &[2, 3, 5, 7]
+                                            } else if c_now <= 16 {
+                                                &[2, 3, 5, 7]
+                                            } else {
+                                                &[2, 3]
+                                            };
+                                            let mut best_k = 0usize;
+                                            let mut best_score = 1.08f32;
+                                            let mut prev_k = 0usize;
+                                            for &raw_k in cands {
+                                                let k = raw_k.min(max_k_by_m);
+                                                if k == 0 || k == prev_k { continue; }
+                                                prev_k = k;
+                                                let p_eff = p_hat;
+                                                let mut emit_k = 1.0f32;
+                                                let mut pw = p_eff;
+                                                for _ in 0..k {
+                                                    emit_k += pw;
+                                                    pw *= p_eff;
+                                                }
+                                                let cost_k = if c_now <= 32 && k < 16 && bdf_ema_n[c_now][0] >= 2 && bdf_ema_n[c_now][k] >= 2 && bdf_ema_ms[c_now][0] > 0.5 {
+                                                    (bdf_ema_ms[c_now][k] / bdf_ema_ms[c_now][0]).clamp(1.20, 6.5)
+                                                } else if c_now <= 4 {
+                                                    match k { 1 => 1.85, 2 => 2.15, 3 => 2.40, 4 => 2.65, 5 => 2.90, 6 => 3.10, 7 => 3.30, 8..=11 => 4.30, _ => 5.20 }
+                                                } else if c_now <= 8 {
+                                                    match k { 1 => 1.90, 2 => 2.25, 3 => 2.55, 4 => 2.85, 5 => 3.15, 6 => 3.40, 7 => 3.65, _ => 4.80 }
+                                                } else if c_now <= 16 {
+                                                    match k { 1 => 1.85, 2 => 2.20, 3 => 2.55, 4 => 2.85, 5 => 3.15, 6 => 3.40, _ => 3.65 }
+                                                } else {
+                                                    match k { 1 => 1.70, 2 => 2.05, 3 => 2.40, 4 => 2.75, 5 => 3.05, _ => 3.50 }
+                                                };
+                                                let sc = emit_k / cost_k;
+                                                if sc > best_score {
+                                                    best_score = sc;
+                                                    best_k = k;
+                                                }
+                                            }
+                                            let chosen = if best_k > 0 {
+                                                best_k
+                                            } else if (decode_round & 63) == 0 {
+                                                2usize.min(max_k_by_m)
+                                            } else {
+                                                0
+                                            };
+                                            chosen
+                                        }
+                                    };
+                                    let want_k = bdf_k_override.unwrap_or(auto_k).min(max_k_by_m);
+                                    if want_k >= 1 {
+                                        let mut eff_k = want_k;
+                                        let mut all_ok = true;
+                                        for &si_i in &slots {
+                                            let si = si_i as usize;
+                                            if let Some(st_s) = active_slots[si].as_ref() {
+                                                if !st_s.has_last_hyper || !st_s.sampling.is_greedy() {
+                                                    all_ok = false;
+                                                    break;
+                                                }
+                                                let rb = rem_budget(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new, st_s.think_budget.as_ref());
+                                                let sr = max_seq.saturating_sub(st_s.pos + 1);
+                                                eff_k = eff_k.min(rb.saturating_sub(1)).min(sr.saturating_sub(1));
+                                                if eff_k == 0 { all_ok = false; break; }
+                                            } else {
+                                                all_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if all_ok && eff_k >= 1 {
+                                            let mut pt = shared_page_table.lock().unwrap();
+                                            let mut pages_ok = true;
+                                            let mut added_any = false;
+                                            for &si_i in &slots {
+                                                let si = si_i as usize;
+                                                let st_pos = active_slots[si].as_ref().unwrap().pos;
+                                                match kv_pool.ensure_pages(si, st_pos + 1 + eff_k, &mut pt) {
+                                                    Ok(added) => { if added { added_any = true; } }
+                                                    Err(()) => { pages_ok = false; break; }
+                                                }
+                                            }
+                                            if added_any {
+                                                kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
+                                                mark_pt_dirty();
+                                            }
+                                            if pages_ok {
+                                                cmd = StepCmd::DecodeMtpBatch {
+                                                    slots: slots.clone(),
+                                                    pos: pos.clone(),
+                                                    cur_toks: tokens.clone(),
+                                                    ple_prev2s: ple_prev2_before.clone(),
+                                                    bmtp_k: eff_k,
+                                                };
                                                 dispatched_mtp = true;
                                             }
                                         }
@@ -4683,7 +5006,9 @@ mod cuda_rt {
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
                         StepCmd::RestoreFull { slot, restore_cache_id } => {
-                            if r == 0 { srv_df_owner = None; srv_df_ctx_len = 0; srv_df_active = false; srv_df_cooldown = 0; }
+                            df_slot_ctx_start[slot] = usize::MAX;
+                            df_slot_ctx_end[slot] = 0;
+                            if r == 0 { srv_df_active = false; srv_df_cooldown = 0; }
                             if !rank_snapshots.contains_key(&restore_cache_id) {
                                 if let Some(ref d) = prefix_disk_dir {
                                     if let Some(snap) = RankSnapshot::load_from_disk(d, restore_cache_id, r) {
@@ -4699,19 +5024,26 @@ mod cuda_rt {
                             bar.wait();
                             if r == 0 {
                                 let pf = pending_prefill.take().unwrap();
-                                let nt = pf.full_hit_first_tok.unwrap();
+                                let mut think_budget = pf.req.thinking_token_budget.and_then(|b| {
+                                    think_markers.clone().map(|m| ThinkBudget::new(b, m, &pf.req.prompt_ids, pf.req.enable_thinking))
+                                });
+                                let mut nt = pf.full_hit_first_tok.unwrap();
+                                if let Some(tb) = &mut think_budget {
+                                    nt = tb.filter(nt).0;
+                                }
                                 let p_len = pf.req.prompt_ids.len();
                                 let is_eos = nt as i64 == EOS_ID || nt == 248046;
                                 let mut generated = Vec::with_capacity(pf.req.max_new.min(1024));
-                                    let mut in_thinking = think_excl_max_new && pf.req.enable_thinking;
-                                    let mut answer_tokens: usize = 0;
+                                let mut in_thinking = think_excl_max_new && pf.req.enable_thinking;
+                                let mut answer_tokens: usize = 0;
+                                let mut think_tokens: usize = 0;
                                 let mut done_reason: Option<&'static str> = None;
                                 let mut emitted_bytes = 0usize;
                                 if is_eos {
                                     done_reason = Some("stop");
                                 } else {
                                     generated.push(nt);
-                                    observe_tok(&mut in_thinking, &mut answer_tokens, nt);
+                                    observe_tok(&mut in_thinking, &mut answer_tokens, &mut think_tokens, nt);
                                     let full_txt = tok.decode(&generated, false);
                                     let mut hit_stop = false;
                                     let mut out_txt = full_txt.clone();
@@ -4728,10 +5060,16 @@ mod cuda_rt {
                                         emitted_bytes = out_txt.len();
                                     }
                                     if hit_stop { done_reason = Some("stop"); }
-                                    else if hit_max_new(in_thinking, answer_tokens, generated.len(), pf.req.max_new) || p_len + 1 >= max_seq { done_reason = Some("length"); }
+                                    else if hit_max_new(in_thinking, answer_tokens, generated.len(), pf.req.max_new, think_budget.as_ref()) || p_len + 1 >= max_seq { done_reason = Some("length"); }
                                 }
                                 if let Some(fr) = done_reason {
-                                    let _ = pf.req.tx.send(TokEvent::Done { finish_reason: fr, prompt_tokens: p_len, completion_tokens: generated.len() });
+                                    let _ = pf.req.tx.send(TokEvent::Done {
+                                        finish_reason: fr,
+                                        prompt_tokens: p_len,
+                                        completion_tokens: generated.len(),
+                                        reasoning_tokens: think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(think_tokens),
+                                        think_budget_forced: think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                    });
                                     let mut pt = shared_page_table.lock().unwrap();
                                     kv_pool.free_slot(pf.slot, &mut pt);
                                     kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
@@ -4745,13 +5083,15 @@ mod cuda_rt {
                                         cur_tok: nt as i64,
                                         prompt_tokens: p_len,
                                         generated,
-                                        max_new: pf.req.max_new, in_thinking, answer_tokens,
+                                        max_new: pf.req.max_new, in_thinking, answer_tokens, think_tokens, think_budget,
                                         stop_strs: pf.req.stop_strs,
                                         emitted_bytes,
                                         sampling: pf.req.sampling,
                                         rng_state,
                                         has_last_hyper: false,
                                         suffix_hist: { let mut sh = pf.req.prompt_ids.clone(); sh.push(nt as i64); sh },
+                                        bmtp_acc_num: 0.0,
+                                        bmtp_acc_den: 0.0,
                                     });
                                     active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
                                 }
@@ -4855,7 +5195,7 @@ mod cuda_rt {
                                 run_moe(&lg.moe, clen, moe_in);
                                 do_allreduce(ci, ar_step); ar_step = ar_step.wrapping_add(1);
                                 unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, ci, HC as i32, H as i32, st); }
-                                if r == 0 && restore_cache_id.is_none() && start_pos + clen <= 2048 && (is_first || (srv_df_owner == Some(slot) && srv_df_ctx_len == start_pos)) {
+                                if (slot % 4) == r {
                                     if let Some(ref df) = srv_df_state {
                                         if l == 5 || l == 15 || l == 25 || l == 35 || l == 45 {
                                             let tidx = ((l - 5) / 10) as i32;
@@ -4864,14 +5204,17 @@ mod cuda_rt {
                                     }
                                 }
                             }
-                            if r == 0 && srv_df_state.is_some() {
-                                if restore_cache_id.is_none() && start_pos + clen <= 2048 && (is_first || (srv_df_owner == Some(slot) && srv_df_ctx_len == start_pos)) {
-                                    srv_df_append_ctx(clen, start_pos);
-                                    srv_df_owner = Some(slot);
-                                    srv_df_ctx_len = start_pos + clen;
-                                    if is_first { srv_df_active = false; srv_df_cooldown = 0; }
-                                } else if is_first || srv_df_owner == Some(slot) {
-                                    srv_df_owner = None; srv_df_ctx_len = 0; srv_df_active = false; srv_df_cooldown = 0;
+                            if srv_df_state.is_some() {
+                                if is_first || restore_cache_id.is_some() || df_slot_ctx_start[slot] == usize::MAX || df_slot_ctx_end[slot] != start_pos {
+                                    df_slot_ctx_start[slot] = start_pos;
+                                }
+                                df_slot_ctx_end[slot] = start_pos + clen;
+                                if r == 0 && is_first { srv_df_active = false; srv_df_cooldown = 0; }
+                                if (slot % 4) == r {
+                                    let df = srv_df_state.as_ref().unwrap();
+                                    let lslots: Vec<i32> = vec![(slot / 4) as i32; clen];
+                                    let lpos: Vec<i32> = (0..clen).map(|k| (start_pos + k) as i32).collect();
+                                    df_append_ctx_ring(df, df.d_tap, &lslots, &lpos);
                                 }
                             }
                             let pending_snap = save_cache_id.map(|sid| (sid, capture_slot_to_snapshot(slot, start_pos + clen, &local_page_table)));
@@ -4957,18 +5300,23 @@ mod cuda_rt {
                                     if let Some(sid) = pf.last_save_id {
                                         prefix_index.set_first_tok(sid, nt); if let Some(ref d) = prefix_disk_dir { let _ = prefix_index.save_disk_index(d); }
                                     }
+                                    let mut think_budget = pf.req.thinking_token_budget.and_then(|b| {
+                                        think_markers.clone().map(|m| ThinkBudget::new(b, m, &pf.req.prompt_ids, pf.req.enable_thinking))
+                                    });
+                                    let nt = if let Some(tb) = &mut think_budget { tb.filter(nt).0 } else { nt };
                                     let p_len = pf.req.prompt_ids.len();
                                     let is_eos = nt as i64 == EOS_ID || nt == 248046;
                                     let mut generated = Vec::with_capacity(pf.req.max_new.min(1024));
                                     let mut in_thinking = think_excl_max_new && pf.req.enable_thinking;
                                     let mut answer_tokens: usize = 0;
+                                    let mut think_tokens: usize = 0;
                                     let mut done_reason: Option<&'static str> = None;
                                     let mut emitted_bytes = 0usize;
                                     if is_eos {
                                         done_reason = Some("stop");
                                     } else {
                                         generated.push(nt);
-                                        observe_tok(&mut in_thinking, &mut answer_tokens, nt);
+                                        observe_tok(&mut in_thinking, &mut answer_tokens, &mut think_tokens, nt);
                                         let full_txt = tok.decode(&generated, false);
                                         let mut hit_stop = false;
                                         let mut out_txt = full_txt.clone();
@@ -4985,10 +5333,16 @@ mod cuda_rt {
                                             emitted_bytes = out_txt.len();
                                         }
                                         if hit_stop { done_reason = Some("stop"); }
-                                        else if hit_max_new(in_thinking, answer_tokens, generated.len(), pf.req.max_new) || p_len + 1 >= max_seq { done_reason = Some("length"); }
+                                        else if hit_max_new(in_thinking, answer_tokens, generated.len(), pf.req.max_new, think_budget.as_ref()) || p_len + 1 >= max_seq { done_reason = Some("length"); }
                                     }
                                     if let Some(fr) = done_reason {
-                                        let _ = pf.req.tx.send(TokEvent::Done { finish_reason: fr, prompt_tokens: p_len, completion_tokens: generated.len() });
+                                        let _ = pf.req.tx.send(TokEvent::Done {
+                                            finish_reason: fr,
+                                            prompt_tokens: p_len,
+                                            completion_tokens: generated.len(),
+                                            reasoning_tokens: think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(think_tokens),
+                                            think_budget_forced: think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                        });
                                         let mut pt = shared_page_table.lock().unwrap();
                                         kv_pool.free_slot(pf.slot, &mut pt);
                                         kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
@@ -5001,13 +5355,15 @@ mod cuda_rt {
                                             cur_tok: nt as i64,
                                             prompt_tokens: p_len,
                                             generated,
-                                            max_new: pf.req.max_new, in_thinking, answer_tokens,
+                                            max_new: pf.req.max_new, in_thinking, answer_tokens, think_tokens, think_budget,
                                             stop_strs: pf.req.stop_strs,
                                             emitted_bytes,
                                             sampling: pf.req.sampling,
                                             rng_state,
                                             has_last_hyper: true,
                                             suffix_hist: { let mut sh = pf.req.prompt_ids.clone(); sh.push(nt as i64); sh },
+                                            bmtp_acc_num: 0.0,
+                                            bmtp_acc_den: 0.0,
                                         });
                                         active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
                                     }
@@ -5035,7 +5391,8 @@ mod cuda_rt {
                             }
                         }
                         StepCmd::Decode { slots, pos, tokens, ple_flat, use_topk } => {
-                            if r == 0 && srv_df_owner.is_some() { srv_df_owner = None; srv_df_ctx_len = 0; srv_df_active = false; srv_df_cooldown = 0; }
+                            let step_t0 = if r == 0 { Some(Instant::now()) } else { None };
+                            let mut just_captured_any = false;
                             let m = slots.len();
                             let mi = m as i32;
                             let mut h_emb = Vec::with_capacity(m * H);
@@ -5053,12 +5410,15 @@ mod cuda_rt {
                             let bank1 = bank0 ^ 1;
                             let gkey = (m, bank0, use_topk);
                             let mut ran_graph = false;
-                            if use_serve_graph && m <= GQA_SPLITK_MAX_M && decode_graph_warmed.contains(&gkey) {
+                            let dgw_ok = *decode_graph_warmed.get(&gkey).unwrap_or(&0) >= 2;
+                            if use_serve_graph && m <= GQA_SPLITK_MAX_M && dgw_ok {
                                 if !decode_graphs.contains_key(&gkey) {
+                                    just_captured_any = true;
                                     let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
                                     let ar_buf1 = if bank1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                    let can_cap = sync_all_ok(decode_graphs.len() < 32 && unsafe { v100_sm70_mem_free_mb() } >= 384);
                                     let mut exec: *mut c_void = std::ptr::null_mut();
-                                    let cap_ok = unsafe {
+                                    let cap_ok = if can_cap { unsafe {
                                         if v100_sm70_q4_graph_begin_capture(st) == 0 {
                                             v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, mi, HC as i32, H as i32, st);
                                             let mut gi = 0usize; let mut qi = 0usize;
@@ -5126,6 +5486,12 @@ mod cuda_rt {
                                                     d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
                                                     pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank1, r as i32, 4, st,
                                                 );
+                                                if let Some(ref df) = srv_df_state {
+                                                    if l == 5 || l == 15 || l == 25 || l == 35 || l == 45 {
+                                                        let tidx = ((l - 5) / 10) as i32;
+                                                        v100_sm70_hc_mean_strided_f16(d_hyper, df.d_tap, mi, H as i32, (5 * H) as i32, tidx * H as i32, st);
+                                                    }
+                                                }
                                             }
                                             run_hc_mix(&final_hc, mi, false);
                                             v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, mi, vocab_rank as i32, H as i32, st);
@@ -5138,8 +5504,10 @@ mod cuda_rt {
                                         } else {
                                             false
                                         }
-                                    };
-                                    decode_graphs.insert(gkey, if cap_ok { Some(exec) } else { None });
+                                    } } else { false };
+                                    let all_ok = sync_all_ok(cap_ok);
+                                    if !all_ok && cap_ok && !exec.is_null() { unsafe { v100_sm70_q4_graph_destroy(exec); } }
+                                    decode_graphs.insert(gkey, if all_ok { Some(exec) } else { None });
                                 }
                                 if let Some(Some(exec)) = decode_graphs.get(&gkey).copied() {
                                     unsafe {
@@ -5152,7 +5520,7 @@ mod cuda_rt {
                             }
                             if !ran_graph {
                                 if use_serve_graph && m <= GQA_SPLITK_MAX_M {
-                                    decode_graph_warmed.insert(gkey);
+                                    *decode_graph_warmed.entry(gkey).or_insert(0) += 1;
                                 }
                                 unsafe {
                                     v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, mi, HC as i32, H as i32, st);
@@ -5226,6 +5594,12 @@ mod cuda_rt {
                                     run_moe(&lg.moe, m, moe_in);
                                     do_allreduce(mi, ar_step); ar_step = ar_step.wrapping_add(1);
                                     unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
+                                    if let Some(ref df) = srv_df_state {
+                                        if l == 5 || l == 15 || l == 25 || l == 35 || l == 45 {
+                                            let tidx = ((l - 5) / 10) as i32;
+                                            unsafe { v100_sm70_hc_mean_strided_f16(d_hyper, df.d_tap, mi, H as i32, (5 * H) as i32, tidx * H as i32, st); }
+                                        }
+                                    }
                                 }
                                 run_hc_mix(&final_hc, mi, false);
                                 unsafe {
@@ -5237,7 +5611,7 @@ mod cuda_rt {
                                     }
                                 }
                             }
-                            if srv_mtp.is_some() {
+                            if srv_mtp.is_some() || bmtp_state.is_some() {
                                 unsafe {
                                     for bi in 0..m {
                                         let sidx = slots[bi] as usize;
@@ -5246,6 +5620,35 @@ mod cuda_rt {
                                             (d_hyper as *const u8).add(bi * HC_H * 2) as *const c_void,
                                             HC_H * 2, st,
                                         );
+                                    }
+                                }
+                            }
+                            if let Some(ref df) = srv_df_state {
+                                let mut loc_rows: Vec<i32> = Vec::new();
+                                let mut loc_lslots: Vec<i32> = Vec::new();
+                                let mut loc_pos: Vec<i32> = Vec::new();
+                                for bi in 0..m {
+                                    let s = slots[bi] as usize;
+                                    let p_u = pos[bi] as usize;
+                                    if df_slot_ctx_start[s] == usize::MAX || df_slot_ctx_end[s] != p_u {
+                                        df_slot_ctx_start[s] = p_u;
+                                    }
+                                    df_slot_ctx_end[s] = p_u + 1;
+                                    if (s % 4) == r {
+                                        loc_rows.push(bi as i32);
+                                        loc_lslots.push((s / 4) as i32);
+                                        loc_pos.push(p_u as i32);
+                                    }
+                                }
+                                if !loc_rows.is_empty() {
+                                    if loc_rows.len() == m {
+                                        df_append_ctx_ring(df, df.d_tap, &loc_lslots, &loc_pos);
+                                    } else {
+                                        unsafe {
+                                            v100_sm70_memcpy_h2d(df.d_tap_idx as *mut c_void, loc_rows.as_ptr() as *const c_void, loc_rows.len() * 4, st);
+                                            v100_sm70_bmtp_gather_rows_f16(df.d_tap, df.d_tap_idx, df.d_tap_compact, loc_rows.len() as i32, (5 * H) as i32, st);
+                                        }
+                                        df_append_ctx_ring(df, df.d_tap_compact, &loc_lslots, &loc_pos);
                                     }
                                 }
                             }
@@ -5278,6 +5681,14 @@ mod cuda_rt {
                             }
                             bar.wait();
                             if r == 0 {
+                                if let Some(t0) = step_t0 {
+                                    if ran_graph && !just_captured_any && m >= 2 && m <= 32 {
+                                        let dt_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                                        if bdf_ema_n[m][0] == 0 { bdf_ema_ms[m][0] = dt_ms; }
+                                        else { bdf_ema_ms[m][0] = bdf_ema_ms[m][0] * 0.75 + dt_ms * 0.25; }
+                                        bdf_ema_n[m][0] = bdf_ema_n[m][0].saturating_add(1);
+                                    }
+                                }
                                 for bi in 0..m {
                                     let si = slots[bi] as usize;
                                     let mut remove_slot = false;
@@ -5314,13 +5725,20 @@ mod cuda_rt {
                                         };
                                         st_s.pos += 1;
                                         st_s.has_last_hyper = true;
+                                        let nt = if let Some(tb) = &mut st_s.think_budget { tb.filter(nt).0 } else { nt };
                                         let is_eos = nt as i64 == EOS_ID || nt == 248046;
                                         if is_eos {
-                                            let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                            let _ = st_s.tx.send(TokEvent::Done {
+                                                finish_reason: "stop",
+                                                prompt_tokens: st_s.prompt_tokens,
+                                                completion_tokens: st_s.generated.len(),
+                                                reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                            });
                                             remove_slot = true;
                                         } else {
                                             st_s.generated.push(nt);
-                                            observe_tok(&mut st_s.in_thinking, &mut st_s.answer_tokens, nt);
+                                            observe_tok(&mut st_s.in_thinking, &mut st_s.answer_tokens, &mut st_s.think_tokens, nt);
                                             st_s.cur_tok = nt as i64;
                                             st_s.suffix_hist.push(nt as i64);
                                             let full_txt = tok.decode(&st_s.generated, false);
@@ -5342,10 +5760,22 @@ mod cuda_rt {
                                                 st_s.emitted_bytes = safe_end;
                                             }
                                             if !remove_slot && hit_stop {
-                                                let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                                let _ = st_s.tx.send(TokEvent::Done {
+                                                    finish_reason: "stop",
+                                                    prompt_tokens: st_s.prompt_tokens,
+                                                    completion_tokens: st_s.generated.len(),
+                                                    reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                    think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                });
                                                 remove_slot = true;
-                                            } else if !remove_slot && (hit_max_new(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new) || st_s.pos + 1 >= max_seq) {
-                                                let _ = st_s.tx.send(TokEvent::Done { finish_reason: "length", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                            } else if !remove_slot && (hit_max_new(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new, st_s.think_budget.as_ref()) || st_s.pos + 1 >= max_seq) {
+                                                let _ = st_s.tx.send(TokEvent::Done {
+                                                    finish_reason: "length",
+                                                    prompt_tokens: st_s.prompt_tokens,
+                                                    completion_tokens: st_s.generated.len(),
+                                                    reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                    think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                });
                                                 remove_slot = true;
                                             }
                                         }
@@ -5364,7 +5794,7 @@ mod cuda_rt {
                         StepCmd::DecodeMtp { slot, pos, cur_tok, ple_prev2, suf_drafts } => {
                             let mtp = srv_mtp.as_ref().unwrap();
                             if r == 0 {
-                                let df_ok = srv_df_state.is_some() && srv_df_owner == Some(slot) && srv_df_ctx_len == pos && pos + mtp_k_max < 2048;
+                                let df_ok = srv_df_state.is_some() && df_slot_ctx_start[slot] <= pos && df_slot_ctx_end[slot] == pos;
                                 let (mode, sk): (usize, usize) = if let Some(ref sv) = suf_drafts {
                                     (2usize, sv.len().min(mtp_k_max))
                                 } else if df_ok && (!srv_hybrid_df || srv_df_active) {
@@ -5532,49 +5962,49 @@ mod cuda_rt {
                             let drafts: Vec<i64> = if step_mode == 2 {
                                 suf_drafts.unwrap()
                             } else if step_mode == 1 {
-                                if r == 0 {
+                                if (slot % 4) == r {
                                     let df = srv_df_state.as_ref().unwrap();
-                                    let b = 1 + mtp_k;
-                                    let bi = b as i32;
+                                    let b = (1 + mtp_k).min(df.block_size);
                                     let mut h_emb = Vec::with_capacity(b * H);
                                     h_emb.extend_from_slice(&embed_host[(cur_tok as usize).min(VOCAB - 1) * H..((cur_tok as usize).min(VOCAB - 1) + 1) * H]);
                                     let mask_id: usize = 248077;
                                     for _ in 1..b { h_emb.extend_from_slice(&embed_host[mask_id * H..(mask_id + 1) * H]); }
-                                    let lo = pos.saturating_sub(2047);
-                                    let c_len = pos - lo;
+                                    let has_ctx = df_slot_ctx_start[slot] <= pos && df_slot_ctx_end[slot] > df_slot_ctx_start[slot];
+                                    let lo = if has_ctx { df_slot_ctx_start[slot].max(pos.saturating_sub(df.max_ctx - 1)) } else { pos };
+                                    let c_len = if has_ctx { df_slot_ctx_end[slot].min(pos).saturating_sub(lo) } else { 0 };
+                                    let meta_h: [i32; 4] = [(slot / 4) as i32, pos as i32, c_len as i32, lo as i32];
                                     let mut top_v = vec![0.0f32; mtp_k * 16];
                                     let mut top_i = vec![0i32; mtp_k * 16];
                                     let mut hp_u16 = vec![0u16; mtp_k * 256];
                                     unsafe {
+                                        v100_sm70_memcpy_h2d(df.d_meta as *mut c_void, meta_h.as_ptr() as *const c_void, 16, st);
                                         v100_sm70_memcpy_h2d(df.d_h, h_emb.as_ptr() as *const c_void, b * H * 2, st);
-                                        v100_sm70_dflash2_f16_to_f32(df.d_h, df.d_h_f32, bi * H as i32, st);
-                                        for dl in 0..5 {
-                                            let lyr = &df.layers[dl];
-                                            v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, lyr.in_ln, df.d_x, bi, H as i32, RMS_EPS, st);
-                                            v100_sm70_f16_linear_f32_out(df.d_x, lyr.ac_kp, df.d_dyn_f32, bi, 640, H as i32, st);
-                                            v100_sm70_dflash2_dyn_conv_f32_to_f16(df.d_x, df.d_dyn_f32, lyr.ac_b0, df.d_x2, bi, H as i32, 16, 640, 0, st);
-                                            v100_sm70_f16_linear_tc_f16(df.d_x2, lyr.q_proj, df.d_q, bi, 4096, H as i32, st);
-                                            v100_sm70_f16_linear_tc_f16(df.d_x2, lyr.k_proj, df.d_kn, bi, 1024, H as i32, st);
-                                            v100_sm70_f16_linear_tc_f16(df.d_x2, lyr.v_proj, df.d_vn, bi, 1024, H as i32, st);
-                                            v100_sm70_dflash2_qk_norm_rope_f16(df.d_q, lyr.q_norm, bi, 32, 128, pos as i32, 10000.0, RMS_EPS, st);
-                                            v100_sm70_dflash2_qk_norm_rope_f16(df.d_kn, lyr.k_norm, bi, 8, 128, pos as i32, 10000.0, RMS_EPS, st);
-                                            v100_sm70_dflash2_attn_f16(df.d_q, df.kc[dl], df.vc[dl], df.d_kn, df.d_vn, df.d_ao, bi, c_len as i32, lo as i32, pos as i32, 2048, 32, 8, 128, st);
-                                            v100_sm70_f16_linear_f32_out(df.d_ao, lyr.o_proj, df.d_o_f32, bi, H as i32, 4096, st);
-                                            v100_sm70_dflash2_dyn_conv_f32_add_f32(df.d_o_f32, df.d_dyn_f32, lyr.ac_b1, df.d_h_f32, bi, H as i32, 16, 640, 320, st);
-                                            v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, lyr.post_ln, df.d_x, bi, H as i32, RMS_EPS, st);
-                                            v100_sm70_f16_linear_f32_out(df.d_x, lyr.mc_kp, df.d_dyn_f32, bi, 640, H as i32, st);
-                                            v100_sm70_dflash2_dyn_conv_f32_to_f16(df.d_x, df.d_dyn_f32, lyr.mc_b0, df.d_x2, bi, H as i32, 16, 640, 0, st);
-                                            v100_sm70_f16_linear_tc_f16(df.d_x2, lyr.gate, df.d_gate, bi, 7680, H as i32, st);
-                                            v100_sm70_f16_linear_tc_f16(df.d_x2, lyr.up, df.d_up, bi, 7680, H as i32, st);
-                                            v100_sm70_dflash2_swiglu_f16(df.d_gate, df.d_up, df.d_mid, bi * 7680, st);
-                                            v100_sm70_f16_linear_f32_out(df.d_mid, lyr.down, df.d_o_f32, bi, H as i32, 7680, st);
-                                            v100_sm70_dflash2_dyn_conv_f32_add_f32(df.d_o_f32, df.d_dyn_f32, lyr.mc_b1, df.d_h_f32, bi, H as i32, 16, 640, 320, st);
+                                    }
+                                    let gkey_bdf = (1usize, b, mtp_k);
+                                    let mut ran_bdf_g = false;
+                                    if use_serve_graph && *bdf_graph_warmed.get(&gkey_bdf).unwrap_or(&0) >= 2 {
+                                        if !bdf_graphs.contains_key(&gkey_bdf) {
+                                            let mut exec: *mut c_void = std::ptr::null_mut();
+                                            let cap_ok = if bdf_graphs.len() < 24 && unsafe { v100_sm70_mem_free_mb() } >= 384 {
+                                                unsafe {
+                                                    if v100_sm70_q4_graph_begin_capture(st) == 0 {
+                                                        run_bdf_body(df, 1, b, mtp_k);
+                                                        v100_sm70_q4_graph_end_instantiate(st, &mut exec) == 0 && !exec.is_null()
+                                                    } else { false }
+                                                }
+                                            } else { false };
+                                            bdf_graphs.insert(gkey_bdf, if cap_ok { Some(exec) } else { None });
                                         }
-                                        v100_sm70_dflash2_rmsnorm_f32_to_f16(df.d_h_f32, df.norm, df.d_out, bi, H as i32, RMS_EPS, st);
-                                        let out1 = (df.d_out as *const u8).add(H * 2) as *const c_void;
-                                        v100_sm70_f16_linear_tc_f16(out1, df.hp_w, df.d_hp, mtp_k as i32, 256, H as i32, st);
-                                        v100_sm70_f16_linear_tc_f16(out1, df.head_64k, df.d_df_logits, mtp_k as i32, df.vocab_n, H as i32, st);
-                                        v100_sm70_dflash2_topk16_mapped_f16(df.d_df_logits, df.vocab_n, df.d_vocab_map, df.d_part_v, df.d_part_i, df.d_df_topv, df.d_df_topi, mtp_k as i32, st);
+                                        if let Some(Some(exec)) = bdf_graphs.get(&gkey_bdf).copied() {
+                                            unsafe { v100_sm70_q4_graph_launch(exec, st); }
+                                            ran_bdf_g = true;
+                                        }
+                                    }
+                                    if !ran_bdf_g {
+                                        run_bdf_body(df, 1, b, mtp_k);
+                                        if use_serve_graph { *bdf_graph_warmed.entry(gkey_bdf).or_insert(0) += 1; }
+                                    }
+                                    unsafe {
                                         v100_sm70_memcpy_d2h(top_v.as_mut_ptr() as *mut c_void, df.d_df_topv as *const c_void, mtp_k * 16 * 4, st);
                                         v100_sm70_memcpy_d2h(top_i.as_mut_ptr() as *mut c_void, df.d_df_topi as *const c_void, mtp_k * 16 * 4, st);
                                         v100_sm70_memcpy_d2h(hp_u16.as_mut_ptr() as *mut c_void, df.d_hp, mtp_k * 256 * 2, st);
@@ -5937,12 +6367,16 @@ mod cuda_rt {
                                     }
                                 }
                             }
-                            if r == 0 && srv_df_state.is_some() && srv_df_owner == Some(slot) && srv_df_ctx_len == pos {
-                                if pos + n_accept + 1 <= 2048 {
-                                    srv_df_append_ctx(n_accept + 1, pos);
-                                    srv_df_ctx_len += n_accept + 1;
-                                } else {
-                                    srv_df_owner = None; srv_df_ctx_len = 0; srv_df_active = false;
+                            if let Some(ref df) = srv_df_state {
+                                let keep = n_accept + 1;
+                                if df_slot_ctx_start[slot] == usize::MAX || df_slot_ctx_end[slot] != pos {
+                                    df_slot_ctx_start[slot] = pos;
+                                }
+                                df_slot_ctx_end[slot] = pos + keep;
+                                if (slot % 4) == r {
+                                    let lslots: Vec<i32> = vec![(slot / 4) as i32; keep];
+                                    let lpos: Vec<i32> = (0..keep).map(|k| (pos + k) as i32).collect();
+                                    df_append_ctx_ring(df, df.d_tap, &lslots, &lpos);
                                 }
                             }
                             if r == 0 && srv_hybrid_df && step_mode != 2 {
@@ -5950,7 +6384,7 @@ mod cuda_rt {
                                     if n_accept <= 2 { srv_df_active = false; srv_df_cooldown = 4; }
                                 } else if srv_df_cooldown > 0 {
                                     srv_df_cooldown -= 1;
-                                } else if n_accept >= srv_hybrid_promote_k && srv_df_owner == Some(slot) && srv_df_ctx_len == pos + n_accept + 1 && pos + n_accept + 1 + mtp_k_max < 2048 {
+                                } else if n_accept >= srv_hybrid_promote_k && df_slot_ctx_start[slot] <= pos + n_accept + 1 && df_slot_ctx_end[slot] == pos + n_accept + 1 {
                                     srv_df_active = true;
                                 }
                             }
@@ -5977,15 +6411,22 @@ mod cuda_rt {
                                     st_s.ple_prev2 = p2_new;
                                     st_s.pos += n_accept + 1;
                                     st_s.has_last_hyper = true;
-                                    for &nt in &emitted_list {
+                                    for &raw_nt in &emitted_list {
+                                        let nt = if let Some(tb) = &mut st_s.think_budget { tb.filter(raw_nt).0 } else { raw_nt };
                                         let is_eos = nt as i64 == EOS_ID || nt == 248046;
                                         if is_eos {
-                                            let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                            let _ = st_s.tx.send(TokEvent::Done {
+                                                finish_reason: "stop",
+                                                prompt_tokens: st_s.prompt_tokens,
+                                                completion_tokens: st_s.generated.len(),
+                                                reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                            });
                                             remove_slot = true;
                                             break;
                                         }
                                         st_s.generated.push(nt);
-                                        observe_tok(&mut st_s.in_thinking, &mut st_s.answer_tokens, nt);
+                                        observe_tok(&mut st_s.in_thinking, &mut st_s.answer_tokens, &mut st_s.think_tokens, nt);
                                         st_s.cur_tok = nt as i64;
                                         st_s.suffix_hist.push(nt as i64);
                                         let full_txt = tok.decode(&st_s.generated, false);
@@ -6008,12 +6449,24 @@ mod cuda_rt {
                                             st_s.emitted_bytes = safe_end;
                                         }
                                         if hit_stop {
-                                            let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                            let _ = st_s.tx.send(TokEvent::Done {
+                                                finish_reason: "stop",
+                                                prompt_tokens: st_s.prompt_tokens,
+                                                completion_tokens: st_s.generated.len(),
+                                                reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                            });
                                             remove_slot = true;
                                             break;
                                         }
-                                        if hit_max_new(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new) || st_s.pos + 1 >= max_seq {
-                                            let _ = st_s.tx.send(TokEvent::Done { finish_reason: "length", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                        if hit_max_new(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new, st_s.think_budget.as_ref()) || st_s.pos + 1 >= max_seq {
+                                            let _ = st_s.tx.send(TokEvent::Done {
+                                                finish_reason: "length",
+                                                prompt_tokens: st_s.prompt_tokens,
+                                                completion_tokens: st_s.generated.len(),
+                                                reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                            });
                                             remove_slot = true;
                                             break;
                                         }
@@ -6023,6 +6476,534 @@ mod cuda_rt {
                                     active_slots[slot] = None;
                                     let mut pt = shared_page_table.lock().unwrap();
                                     kv_pool.free_slot(slot, &mut pt);
+                                    kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
+                                    mark_pt_dirty();
+                                }
+                                active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
+                            }
+                            bar.wait();
+                        }
+                        StepCmd::DecodeMtpBatch { slots, pos, cur_toks, ple_prev2s, bmtp_k } => {
+                            let step_t0 = if r == 0 { Some(Instant::now()) } else { None };
+                            let mut just_captured_any = false;
+                            let mut step_bdf_graphed = false;
+                            let bmtp = bmtp_state.as_ref().unwrap();
+                            let df = srv_df_state.as_ref().unwrap();
+                            let c = slots.len();
+                            let ci = c as i32;
+                            let vm = 1 + bmtp_k;
+                            let vmi = vm as i32;
+                            let m = c * vm;
+                            let mi = m as i32;
+                            unsafe {
+                                v100_sm70_memcpy_h2d(bmtp.d_slot_c as *mut c_void, slots.as_ptr() as *const c_void, c * 4, st);
+                            }
+                            // 1) 4-rank parallel W8A16 + CUDA-graphed DFlash2 draft generation
+                            let mut loc_bis: Vec<usize> = Vec::with_capacity(c);
+                            for bi in 0..c {
+                                if ((slots[bi] as usize) % 4) == r {
+                                    loc_bis.push(bi);
+                                }
+                            }
+                            let c_loc = loc_bis.len();
+                            if c_loc > 0 {
+                                let b_eff: usize = if bmtp_k <= 7 { 8 } else { 16 }.min(df.block_size);
+                                let m_pred_slot = bmtp_k.min(b_eff - 1).max(1);
+                                let mut h_in = Vec::with_capacity(c_loc * b_eff * H);
+                                let mut meta_h = Vec::with_capacity(c_loc * 4);
+                                let mask_id: usize = 248077;
+                                for &bi in &loc_bis {
+                                    let s = slots[bi] as usize;
+                                    let p_u = pos[bi] as usize;
+                                    let has_ctx = df_slot_ctx_start[s] <= p_u && df_slot_ctx_end[s] > df_slot_ctx_start[s];
+                                    let lo = if has_ctx { df_slot_ctx_start[s].max(p_u.saturating_sub(df.max_ctx - 1)) } else { p_u };
+                                    let c_len = if has_ctx { df_slot_ctx_end[s].min(p_u).saturating_sub(lo) } else { 0 };
+                                    meta_h.push((s / 4) as i32);
+                                    meta_h.push(p_u as i32);
+                                    meta_h.push(c_len as i32);
+                                    meta_h.push(lo as i32);
+                                    let cidx = (cur_toks[bi] as usize).min(VOCAB - 1);
+                                    h_in.extend_from_slice(&embed_host[cidx * H..(cidx + 1) * H]);
+                                    for _ in 1..b_eff {
+                                        h_in.extend_from_slice(&embed_host[mask_id * H..(mask_id + 1) * H]);
+                                    }
+                                }
+                                let tot_pred = c_loc * m_pred_slot;
+                                let mut top_v = vec![0.0f32; tot_pred * 16];
+                                let mut top_i = vec![0i32; tot_pred * 16];
+                                let mut hp_u16 = vec![0u16; tot_pred * 256];
+                                unsafe {
+                                    v100_sm70_memcpy_h2d(df.d_meta as *mut c_void, meta_h.as_ptr() as *const c_void, c_loc * 16, st);
+                                    v100_sm70_memcpy_h2d(df.d_h, h_in.as_ptr() as *const c_void, c_loc * b_eff * H * 2, st);
+                                }
+                                let gkey_bdf = (c_loc, b_eff, m_pred_slot);
+                                let mut ran_bdf_g = false;
+                                if use_serve_graph && *bdf_graph_warmed.get(&gkey_bdf).unwrap_or(&0) >= 2 {
+                                    if !bdf_graphs.contains_key(&gkey_bdf) {
+                                        just_captured_any = true;
+                                        let mut exec: *mut c_void = std::ptr::null_mut();
+                                        let cap_ok = if bdf_graphs.len() < 24 && unsafe { v100_sm70_mem_free_mb() } >= 384 {
+                                            unsafe {
+                                                if v100_sm70_q4_graph_begin_capture(st) == 0 {
+                                                    run_bdf_body(df, c_loc, b_eff, m_pred_slot);
+                                                    v100_sm70_q4_graph_end_instantiate(st, &mut exec) == 0 && !exec.is_null()
+                                                } else { false }
+                                            }
+                                        } else { false };
+                                        bdf_graphs.insert(gkey_bdf, if cap_ok { Some(exec) } else { None });
+                                    }
+                                    if let Some(Some(exec)) = bdf_graphs.get(&gkey_bdf).copied() {
+                                        unsafe { v100_sm70_q4_graph_launch(exec, st); }
+                                        ran_bdf_g = true;
+                                    }
+                                }
+                                if !ran_bdf_g {
+                                    run_bdf_body(df, c_loc, b_eff, m_pred_slot);
+                                    if use_serve_graph { *bdf_graph_warmed.entry(gkey_bdf).or_insert(0) += 1; }
+                                }
+                                step_bdf_graphed = ran_bdf_g;
+                                unsafe {
+                                    v100_sm70_memcpy_d2h(top_v.as_mut_ptr() as *mut c_void, df.d_df_topv as *const c_void, tot_pred * 16 * 4, st);
+                                    v100_sm70_memcpy_d2h(top_i.as_mut_ptr() as *mut c_void, df.d_df_topi as *const c_void, tot_pred * 16 * 4, st);
+                                    v100_sm70_memcpy_d2h(hp_u16.as_mut_ptr() as *mut c_void, df.d_hp, tot_pred * 256 * 2, st);
+                                    v100_sm70_stream_sync(st);
+                                }
+                                let mut loc_paths: Vec<(usize, Vec<i64>)> = Vec::with_capacity(c_loc);
+                                for (loc_i, &bi) in loc_bis.iter().enumerate() {
+                                    let mut pred = (cur_toks[bi] as usize).min(VOCAB - 1);
+                                    let mut path = Vec::with_capacity(bmtp_k);
+                                    for step_j in 0..m_pred_slot {
+                                        let row_idx = loc_i * m_pred_slot + step_j;
+                                        let a_row = &srv_df_sel_a[pred * 256..(pred + 1) * 256];
+                                        let hp_row = &hp_u16[row_idx * 256..(row_idx + 1) * 256];
+                                        let mut ah = [0.0f32; 256];
+                                        for d in 0..256 { ah[d] = bf16_to_f32(a_row[d]) * f16_u16_to_f32_fast(hp_row[d]); }
+                                        let mut best_sc = -1e30f32;
+                                        let mut best_id = top_i[row_idx * 16];
+                                        for j in 0..16 {
+                                            let unary = top_v[row_idx * 16 + j];
+                                            let cid = top_i[row_idx * 16 + j];
+                                            if cid < 0 || (cid as usize) >= VOCAB { continue; }
+                                            let b_row = &srv_df_sel_b[(cid as usize) * 256..(cid as usize + 1) * 256];
+                                            let mut dot = 0.0f32;
+                                            for d in 0..256 { dot += bf16_to_f32(b_row[d]) * ah[d]; }
+                                            let sc = unary + dot;
+                                            if sc > best_sc { best_sc = sc; best_id = cid; }
+                                        }
+                                        pred = (best_id.max(0) as usize).min(VOCAB - 1);
+                                        path.push(best_id as i64);
+                                    }
+                                    while path.len() < bmtp_k { path.push(EOS_ID); }
+                                    loc_paths.push((bi, path));
+                                }
+                                let mut sh = bdf_drafts_shared.lock().unwrap();
+                                for (bi, path) in loc_paths { sh[bi] = path; }
+                            } else {
+                                step_bdf_graphed = true;
+                            }
+                            bar.wait();
+                            let mut drafts: Vec<Vec<i64>> = Vec::with_capacity(c);
+                            {
+                                let sh = bdf_drafts_shared.lock().unwrap();
+                                for bi in 0..c { drafts.push(sh[bi].clone()); }
+                            }
+                            // 2) Pack target verify batch (M = C * (1 + bmtp_k))
+                            let mut cand_per_slot: Vec<Vec<i64>> = Vec::with_capacity(c);
+                            let mut h_emb = Vec::with_capacity(m * H);
+                            let mut h_ple = Vec::with_capacity(m * H);
+                            let mut slots_v = Vec::with_capacity(m);
+                            let mut pos_v = Vec::with_capacity(m);
+                            for bi in 0..c {
+                                let mut cand = Vec::with_capacity(vm);
+                                cand.push(cur_toks[bi]);
+                                cand.extend_from_slice(&drafts[bi]);
+                                for (k, &tid) in cand.iter().enumerate() {
+                                    let idx = (tid as usize).min(VOCAB - 1);
+                                    h_emb.extend_from_slice(&embed_host[idx * H..(idx + 1) * H]);
+                                    slots_v.push(slots[bi]);
+                                    pos_v.push(pos[bi] + k as i32);
+                                }
+                                let mut p2_work = ple_prev2s[bi];
+                                let s_ple = ple_host.lookup_sequence(&mut p2_work, &cand).unwrap_or_else(|_| vec![0u16; vm * H]);
+                                h_ple.extend_from_slice(&s_ple);
+                                cand_per_slot.push(cand);
+                            }
+                            unsafe {
+                                v100_sm70_memcpy_h2d(d_slot_ids as *mut c_void, slots_v.as_ptr() as *const c_void, m * 4, st);
+                                v100_sm70_memcpy_h2d(d_pos_arr as *mut c_void, pos_v.as_ptr() as *const c_void, m * 4, st);
+                                v100_sm70_memcpy_h2d(d_x_in, h_emb.as_ptr() as *const c_void, m * H * 2, st);
+                                v100_sm70_memcpy_h2d(d_ple_emb, h_ple.as_ptr() as *const c_void, m * H * 2, st);
+                            }
+                            // 3) 48-layer target batch verification (CUDA graph + 4-rank sync_all_ok)
+                            let bank0 = (ar_step & 1) as i32;
+                            let bank1 = bank0 ^ 1;
+                            let vg_key = (c, bmtp_k, bank0);
+                            let mut ran_vg = false;
+                            if use_serve_graph && m <= GQA_SPLITK_MAX_M && *bmtp_verify_warmed.get(&vg_key).unwrap_or(&0) >= 2 {
+                                if !bmtp_verify_graphs.contains_key(&vg_key) {
+                                    just_captured_any = true;
+                                    let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                    let ar_buf1 = if bank1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                    let can_cap = sync_all_ok(bmtp_verify_graphs.len() < 24 && unsafe { v100_sm70_mem_free_mb() } >= 512);
+                                    let mut exec: *mut c_void = std::ptr::null_mut();
+                                    let cap_ok = if can_cap { unsafe {
+                                        if v100_sm70_q4_graph_begin_capture(st) == 0 {
+                                            v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, mi, HC as i32, H as i32, st);
+                                            let mut gi = 0usize; let mut qi = 0usize;
+                                            for l in 0..NUM_LAYERS {
+                                                let lg = &layers[l];
+                                                if let Some(ple) = &lg.ple {
+                                                    v100_sm70_f16_linear_f16(d_ple_emb, ple.key_proj, d_ple_k, mi, HC_H as i32, H as i32, st);
+                                                    v100_sm70_f16_linear_f16(d_ple_emb, ple.value_proj, d_ple_v, mi, H as i32, H as i32, st);
+                                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_k, ple.norm_key, d_ple_kn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, ple.norm_query, d_ple_qn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                                    v100_sm70_qwen4_ple_gate_f16(d_ple_kn, d_ple_qn, d_ple_v, d_ple_gv, mi, HC as i32, H as i32, st);
+                                                    v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_gv, ple.norm_conv, d_ple_gn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                                    v100_sm70_qwen4_ple_dilated_conv_verify_batch_f16(d_ple_gv, d_ple_gn, d_ple_conv_st, ple.conv1d, d_hyper, bmtp.d_slot_c, ci, vmi, HC_H as i32, st);
+                                                }
+                                                run_hc_mix(&lg.attn_hc, mi, true);
+                                                match &lg.attn {
+                                                    SrvW8Attn::Gdn(g) => {
+                                                        v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, bmtp.saved_qkv_in[gi], GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mi, H as i32, st);
+                                                        v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, bmtp.saved_dec[gi], bmtp.saved_beta[gi], mi, GDN_NVH_RANK as i32, H as i32, st);
+                                                        v100_sm70_gdn_conv1d_silu_verify_batch_f16(bmtp.saved_qkv_in[gi], gdn_conv_st[gi], g.conv1d, bmtp.saved_qkv_out[gi], bmtp.d_slot_c, ci, vmi, GDN_CONV_CH_RANK as i32, st);
+                                                        v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(bmtp.saved_qkv_out[gi], d_z, bmtp.saved_dec[gi], bmtp.saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, bmtp.d_slot_c, ci, vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                        v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_buf0, mi, H as i32, GDN_Z_RANK as i32, st);
+                                                        gi += 1;
+                                                    }
+                                                    SrvW8Attn::Gqa(a) => {
+                                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mi, H as i32, st);
+                                                        v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(
+                                                            d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
+                                                            d_gqa_q, d_gqa_gate,
+                                                            gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                            d_page_table, d_slot_ids, d_pos_arr, mi, max_pages_per_slot as i32,
+                                                            GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                            GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                                        );
+                                                        if use_gqa_splitk {
+                                                            v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8_splitk(
+                                                                d_gqa_q, d_gqa_gate,
+                                                                gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                                d_page_table, d_slot_ids, d_pos_arr,
+                                                                d_gqa_part_o, d_gqa_part_m, d_gqa_part_l,
+                                                                d_gqa_out, mi, max_pages_per_slot as i32,
+                                                                GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                                GQA_HD as i32, GQA_SPLITK_SPLITS as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                            );
+                                                        } else {
+                                                            v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8(
+                                                                d_gqa_q, d_gqa_gate,
+                                                                gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                                d_page_table, d_slot_ids, d_pos_arr, d_gqa_out, mi, max_pages_per_slot as i32,
+                                                                GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                                GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                            );
+                                                        }
+                                                        v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_buf0, mi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                                        qi += 1;
+                                                    }
+                                                }
+                                                v100_sm70_p2p128_hc_inject_smallm_graph(
+                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank0, r as i32, 4, st,
+                                                );
+                                                run_hc_mix(&lg.mlp_hc, mi, true);
+                                                run_moe(&lg.moe, m, ar_buf1);
+                                                v100_sm70_p2p128_hc_inject_smallm_graph(
+                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank1, r as i32, 4, st,
+                                                );
+                                                if l == 5 || l == 15 || l == 25 || l == 35 || l == 45 {
+                                                    let tidx = ((l - 5) / 10) as i32;
+                                                    v100_sm70_hc_mean_strided_f16(d_hyper, df.d_tap, mi, H as i32, (5 * H) as i32, tidx * H as i32, st);
+                                                }
+                                            }
+                                            v100_sm70_memcpy_d2d(bmtp.d_verify_hyper, d_hyper, m * HC_H * 2, st);
+                                            run_hc_mix(&final_hc, mi, false);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, mi, vocab_rank as i32, H as i32, st);
+                                            v100_sm70_argmax_batch_f16(d_logits, mi, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                                            v100_sm70_q4_graph_end_instantiate(st, &mut exec) == 0 && !exec.is_null()
+                                        } else { false }
+                                    } } else { false };
+                                    let all_ok = sync_all_ok(cap_ok);
+                                    if !all_ok && cap_ok && !exec.is_null() { unsafe { v100_sm70_q4_graph_destroy(exec); } }
+                                    bmtp_verify_graphs.insert(vg_key, if all_ok { Some(exec) } else { None });
+                                }
+                                if let Some(Some(exec)) = bmtp_verify_graphs.get(&vg_key).copied() {
+                                    unsafe {
+                                        v100_sm70_memcpy_h2d(d_ar_seq as *mut c_void, &ar_step as *const u32 as *const c_void, 4, st);
+                                        v100_sm70_q4_graph_launch(exec, st);
+                                    }
+                                    ar_step = ar_step.wrapping_add((NUM_LAYERS * 2) as u32);
+                                    ran_vg = true;
+                                }
+                            }
+                            if !ran_vg {
+                                unsafe { v100_sm70_qwen4_expand_hc_f16(d_x_in, d_hyper, mi, HC as i32, H as i32, st); }
+                                let mut gi = 0usize; let mut qi = 0usize;
+                                for l in 0..NUM_LAYERS {
+                                    let lg = &layers[l];
+                                    if let Some(ple) = &lg.ple {
+                                        unsafe {
+                                            v100_sm70_f16_linear_f16(d_ple_emb, ple.key_proj, d_ple_k, mi, HC_H as i32, H as i32, st);
+                                            v100_sm70_f16_linear_f16(d_ple_emb, ple.value_proj, d_ple_v, mi, H as i32, H as i32, st);
+                                            v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_k, ple.norm_key, d_ple_kn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                            v100_sm70_qwen4_hc_group_rmsnorm_f16(d_hyper, ple.norm_query, d_ple_qn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                            v100_sm70_qwen4_ple_gate_f16(d_ple_kn, d_ple_qn, d_ple_v, d_ple_gv, mi, HC as i32, H as i32, st);
+                                            v100_sm70_qwen4_hc_group_rmsnorm_f16(d_ple_gv, ple.norm_conv, d_ple_gn, mi, HC as i32, H as i32, RMS_EPS, st);
+                                            v100_sm70_qwen4_ple_dilated_conv_verify_batch_f16(d_ple_gv, d_ple_gn, d_ple_conv_st, ple.conv1d, d_hyper, bmtp.d_slot_c, ci, vmi, HC_H as i32, st);
+                                        }
+                                    }
+                                    run_hc_mix(&lg.attn_hc, mi, true);
+                                    let ar_in = cur_ar_src(ar_step);
+                                    match &lg.attn {
+                                        SrvW8Attn::Gdn(g) => {
+                                            unsafe {
+                                                v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, bmtp.saved_qkv_in[gi], GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mi, H as i32, st);
+                                                v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, bmtp.saved_dec[gi], bmtp.saved_beta[gi], mi, GDN_NVH_RANK as i32, H as i32, st);
+                                                v100_sm70_gdn_conv1d_silu_verify_batch_f16(bmtp.saved_qkv_in[gi], gdn_conv_st[gi], g.conv1d, bmtp.saved_qkv_out[gi], bmtp.d_slot_c, ci, vmi, GDN_CONV_CH_RANK as i32, st);
+                                                v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(bmtp.saved_qkv_out[gi], d_z, bmtp.saved_dec[gi], bmtp.saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, bmtp.d_slot_c, ci, vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, mi, H as i32, GDN_Z_RANK as i32, st);
+                                            }
+                                            gi += 1;
+                                        }
+                                        SrvW8Attn::Gqa(a) => {
+                                            unsafe {
+                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mi, H as i32, st);
+                                                v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(
+                                                    d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
+                                                    d_gqa_q, d_gqa_gate,
+                                                    gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                    d_page_table, d_slot_ids, d_pos_arr, mi, max_pages_per_slot as i32,
+                                                    GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                    GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                                );
+                                                if use_gqa_splitk && m <= GQA_SPLITK_MAX_M {
+                                                    v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8_splitk(
+                                                        d_gqa_q, d_gqa_gate,
+                                                        gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                        d_page_table, d_slot_ids, d_pos_arr,
+                                                        d_gqa_part_o, d_gqa_part_m, d_gqa_part_l,
+                                                        d_gqa_out, mi, max_pages_per_slot as i32,
+                                                        GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                        GQA_HD as i32, GQA_SPLITK_SPLITS as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                    );
+                                                } else {
+                                                    v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8(
+                                                        d_gqa_q, d_gqa_gate,
+                                                        gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
+                                                        d_page_table, d_slot_ids, d_pos_arr, d_gqa_out, mi, max_pages_per_slot as i32,
+                                                        GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                        GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                    );
+                                                }
+                                                v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, mi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                            }
+                                            qi += 1;
+                                        }
+                                    }
+                                    do_allreduce(mi, ar_step); ar_step = ar_step.wrapping_add(1);
+                                    unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
+                                    run_hc_mix(&lg.mlp_hc, mi, true);
+                                    let moe_in = cur_ar_src(ar_step);
+                                    run_moe(&lg.moe, m, moe_in);
+                                    do_allreduce(mi, ar_step); ar_step = ar_step.wrapping_add(1);
+                                    unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
+                                    if l == 5 || l == 15 || l == 25 || l == 35 || l == 45 {
+                                        let tidx = ((l - 5) / 10) as i32;
+                                        unsafe { v100_sm70_hc_mean_strided_f16(d_hyper, df.d_tap, mi, H as i32, (5 * H) as i32, tidx * H as i32, st); }
+                                    }
+                                }
+                                unsafe { v100_sm70_memcpy_d2d(bmtp.d_verify_hyper, d_hyper, m * HC_H * 2, st); }
+                                run_hc_mix(&final_hc, mi, false);
+                                unsafe {
+                                    v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, mi, vocab_rank as i32, H as i32, st);
+                                    v100_sm70_argmax_batch_f16(d_logits, mi, vocab_rank as i32, d_arg_id, d_arg_val, st);
+                                }
+                                if use_serve_graph && m <= GQA_SPLITK_MAX_M {
+                                    *bmtp_verify_warmed.entry(vg_key).or_insert(0) += 1;
+                                }
+                            }
+                            // 4) Gather 4-rank argmax & determine accept counts
+                            let mut loc_ids = vec![0i32; m];
+                            let mut loc_vals = vec![-1e30f32; m];
+                            unsafe {
+                                v100_sm70_memcpy_d2h(loc_ids.as_mut_ptr() as *mut c_void, d_arg_id as *const c_void, m * 4, st);
+                                v100_sm70_memcpy_d2h(loc_vals.as_mut_ptr() as *mut c_void, d_arg_val as *const c_void, m * 4, st);
+                                v100_sm70_stream_sync(st);
+                            }
+                            for ri in 0..m {
+                                let gid = (r * vocab_rank) as u32 + (loc_ids[ri] as u32);
+                                argmax_slots[ri][r].store(((loc_vals[ri].to_bits() as u64) << 32) | (gid as u64), Ordering::Release);
+                            }
+                            bar.wait();
+                            let mut target_outs = vec![0i32; m];
+                            for ri in 0..m {
+                                let mut bv = -1e30f32; let mut best = 0i32;
+                                for k in 0..4 {
+                                    let pv = argmax_slots[ri][k].load(Ordering::Acquire);
+                                    let v = f32::from_bits((pv >> 32) as u32);
+                                    let id = (pv & 0xFFFF_FFFF) as i32;
+                                    if v > bv { bv = v; best = id; }
+                                }
+                                target_outs[ri] = best;
+                            }
+                            let mut na_vec = vec![0usize; c];
+                            let mut bonus_vec = vec![0i32; c];
+                            let mut keep_k_h = vec![1i32; c];
+                            for bi in 0..c {
+                                let base = bi * vm;
+                                let mut na = 0usize;
+                                while na < bmtp_k && target_outs[base + na] as i64 == drafts[bi][na] {
+                                    na += 1;
+                                }
+                                na_vec[bi] = na;
+                                bonus_vec[bi] = target_outs[base + na];
+                                keep_k_h[bi] = (na + 1) as i32;
+                            }
+                            // 5) Commit accepted PLE + 36 GDN conv/rec + last_hyper_slots + DFlash2 ring
+                            unsafe {
+                                v100_sm70_memcpy_h2d(bmtp.d_keep_k as *mut c_void, keep_k_h.as_ptr() as *const c_void, c * 4, st);
+                                v100_sm70_bmtp_scatter_accept_hyper_f16(bmtp.d_verify_hyper, bmtp.d_slot_c, bmtp.d_keep_k, d_last_hyper_slots, ci, vmi, HC_H as i32, st);
+                                if let Some(ple) = &layers[PLE_LAYER].ple {
+                                    v100_sm70_qwen4_ple_conv_commit_batch_f16(d_ple_gn, d_ple_conv_st, bmtp.d_slot_c, bmtp.d_keep_k, ci, vmi, HC_H as i32, st);
+                                }
+                                v100_sm70_gdn_conv_commit_all30_f16(
+                                    bmtp.d_saved_qkv_in_ptrs, d_gdn_conv_ptrs as *const *mut c_void,
+                                    bmtp.d_slot_c, bmtp.d_keep_k, ci, vmi, GDN_CONV_CH_RANK as i32, 36, st,
+                                );
+                                v100_sm70_gdn_rec_commit_all30_f16(
+                                    bmtp.d_saved_qkv_out_ptrs, bmtp.d_saved_dec_ptrs, bmtp.d_saved_beta_ptrs,
+                                    d_gdn_rec_ptrs as *const *mut f32,
+                                    bmtp.d_slot_c, bmtp.d_keep_k, ci, vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, 36, st,
+                                );
+                            }
+                            let mut acc_rows: Vec<i32> = Vec::new();
+                            let mut acc_lslots: Vec<i32> = Vec::new();
+                            let mut acc_pos: Vec<i32> = Vec::new();
+                            for bi in 0..c {
+                                let s = slots[bi] as usize;
+                                let p_u = pos[bi] as usize;
+                                let keep = na_vec[bi] + 1;
+                                if df_slot_ctx_start[s] == usize::MAX || df_slot_ctx_end[s] != p_u {
+                                    df_slot_ctx_start[s] = p_u;
+                                }
+                                df_slot_ctx_end[s] = p_u + keep;
+                                if (s % 4) == r {
+                                    for j in 0..keep {
+                                        acc_rows.push((bi * vm + j) as i32);
+                                        acc_lslots.push((s / 4) as i32);
+                                        acc_pos.push((p_u + j) as i32);
+                                    }
+                                }
+                            }
+                            if !acc_rows.is_empty() {
+                                unsafe {
+                                    v100_sm70_memcpy_h2d(df.d_tap_idx as *mut c_void, acc_rows.as_ptr() as *const c_void, acc_rows.len() * 4, st);
+                                    v100_sm70_bmtp_gather_rows_f16(df.d_tap, df.d_tap_idx, df.d_tap_compact, acc_rows.len() as i32, (5 * H) as i32, st);
+                                }
+                                df_append_ctx_ring(df, df.d_tap_compact, &acc_lslots, &acc_pos);
+                            }
+                            mtp_kv_owner = None;
+                            mtp_kv_pos = 0;
+                            unsafe { v100_sm70_stream_sync(st); }
+                            if r == 0 {
+                                if let Some(t0) = step_t0 {
+                                    if ran_vg && !just_captured_any && step_bdf_graphed && c >= 2 && c <= 32 && bmtp_k <= 15 {
+                                        let dt_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                                        if bdf_ema_n[c][bmtp_k] == 0 { bdf_ema_ms[c][bmtp_k] = dt_ms; }
+                                        else { bdf_ema_ms[c][bmtp_k] = bdf_ema_ms[c][bmtp_k] * 0.75 + dt_ms * 0.25; }
+                                        bdf_ema_n[c][bmtp_k] = bdf_ema_n[c][bmtp_k].saturating_add(1);
+                                    }
+                                }
+                                let mut freed_any = false;
+                                for bi in 0..c {
+                                    let slot = slots[bi] as usize;
+                                    let n_accept = na_vec[bi];
+                                    let bonus = bonus_vec[bi];
+                                    let mut remove_slot = false;
+                                    if let Some(st_s) = active_slots[slot].as_mut() {
+                                        let mut emitted_list: Vec<i32> = Vec::with_capacity(n_accept + 1);
+                                        for k in 0..n_accept { emitted_list.push(drafts[bi][k] as i32); }
+                                        emitted_list.push(bonus);
+                                        let mut p2_new = ple_prev2s[bi];
+                                        let _ = ple_host.lookup_sequence(&mut p2_new, &cand_per_slot[bi][0..=n_accept]);
+                                        st_s.ple_prev2 = p2_new;
+                                        st_s.pos += n_accept + 1;
+                                        st_s.has_last_hyper = true;
+                                        let trials = (n_accept + 1).min(bmtp_k) as f32;
+                                        st_s.bmtp_acc_num = st_s.bmtp_acc_num * 0.65 + (n_accept as f32);
+                                        st_s.bmtp_acc_den = st_s.bmtp_acc_den * 0.65 + trials;
+                                        for &raw_nt in &emitted_list {
+                                            let nt = if let Some(tb) = &mut st_s.think_budget { tb.filter(raw_nt).0 } else { raw_nt };
+                                            let is_eos = nt as i64 == EOS_ID || nt == 248046;
+                                            if is_eos {
+                                                let _ = st_s.tx.send(TokEvent::Done {
+                                                    finish_reason: "stop",
+                                                    prompt_tokens: st_s.prompt_tokens,
+                                                    completion_tokens: st_s.generated.len(),
+                                                    reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                    think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                });
+                                                remove_slot = true;
+                                                break;
+                                            }
+                                            st_s.generated.push(nt);
+                                            observe_tok(&mut st_s.in_thinking, &mut st_s.answer_tokens, &mut st_s.think_tokens, nt);
+                                            st_s.cur_tok = nt as i64;
+                                            st_s.suffix_hist.push(nt as i64);
+                                            let full_txt = tok.decode(&st_s.generated, false);
+                                            let mut hit_stop = false;
+                                            let mut out_txt = full_txt;
+                                            for stp in &st_s.stop_strs {
+                                                if !stp.is_empty() {
+                                                    if let Some(idx) = out_txt.find(stp) {
+                                                        out_txt.truncate(idx);
+                                                        hit_stop = true;
+                                                    }
+                                                }
+                                            }
+                                            let safe_end = if out_txt.ends_with('\u{FFFD}') { st_s.emitted_bytes } else { out_txt.len() };
+                                            if safe_end > st_s.emitted_bytes {
+                                                if st_s.tx.send(TokEvent::Delta(out_txt[st_s.emitted_bytes..safe_end].to_string())).is_err() {
+                                                    remove_slot = true;
+                                                    break;
+                                                }
+                                                st_s.emitted_bytes = safe_end;
+                                            }
+                                            if hit_stop {
+                                                let _ = st_s.tx.send(TokEvent::Done {
+                                                    finish_reason: "stop",
+                                                    prompt_tokens: st_s.prompt_tokens,
+                                                    completion_tokens: st_s.generated.len(),
+                                                    reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                    think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                });
+                                                remove_slot = true;
+                                                break;
+                                            }
+                                            if hit_max_new(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new, st_s.think_budget.as_ref()) || st_s.pos + 1 >= max_seq {
+                                                let _ = st_s.tx.send(TokEvent::Done {
+                                                    finish_reason: "length",
+                                                    prompt_tokens: st_s.prompt_tokens,
+                                                    completion_tokens: st_s.generated.len(),
+                                                    reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                    think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                });
+                                                remove_slot = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if remove_slot {
+                                        active_slots[slot] = None;
+                                        let mut pt = shared_page_table.lock().unwrap();
+                                        kv_pool.free_slot(slot, &mut pt);
+                                        freed_any = true;
+                                    }
+                                }
+                                if freed_any {
                                     kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
                                     mark_pt_dirty();
                                 }

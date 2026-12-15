@@ -291,6 +291,7 @@ mod cuda_impl {
     use std::sync::{Arc, Barrier};
     use std::time::Instant;
     use crate::serve_http::{handle_openai_conn, sample_from_candidates, SamplingParams, ServeReq, TokEvent};
+    use crate::think_budget::{ThinkBudget, ThinkMarkers};
     use crate::speculative::{verify_topk_sequence, RelaxConfig};
     #[derive(Clone)]
     enum StepCmd {
@@ -1873,6 +1874,9 @@ mod cuda_impl {
                     prompt_tokens: usize,
                     generated: Vec<i32>,
                     max_new: usize,
+                    in_thinking: bool,
+                    think_tokens: usize,
+                    think_budget: Option<ThinkBudget>,
                     stop_strs: Vec<String>,
                     emitted_bytes: usize,
                     sampling: SamplingParams,
@@ -1882,6 +1886,17 @@ mod cuda_impl {
                 let init_rng_state = |seed: u64, salt: u64| -> u64 {
                     let x = if seed != 0 { seed } else { 0x9E37_79B9_7F4A_7C15u64 ^ salt.wrapping_mul(0xBF58_476D_1CE4_E5B9) };
                     if x == 0 { 1 } else { x }
+                };
+                const THINK_START_ID: i32 = 248068;
+                const THINK_END_ID: i32 = 248069;
+                let think_markers = ThinkMarkers::from_tokenizer(&tok);
+                let track_think = |in_th: &mut bool, think_toks: &mut usize, nt: i32| {
+                    if *in_th {
+                        if nt == THINK_END_ID { *in_th = false; }
+                        else if nt != THINK_START_ID { *think_toks += 1; }
+                    } else if nt == THINK_START_ID {
+                        *in_th = true;
+                    }
                 };
                 struct PendingPrefill {
                     slot: usize,
@@ -2189,6 +2204,8 @@ mod cuda_impl {
                                                     finish_reason: "length",
                                                     prompt_tokens: st_s.prompt_tokens,
                                                     completion_tokens: st_s.generated.len(),
+                                                    reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                    think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
                                                 });
                                                 kv_pool.free_slot(si, &mut pt);
                                                 pt_changed = true;
@@ -2212,7 +2229,7 @@ mod cuda_impl {
                                 if mtp_k > 0 && slots.len() == 1 {
                                     let si = slots[0] as usize;
                                     if let Some(st_s) = active_slots[si].as_ref() {
-                                        if st_s.has_last_hyper && st_s.sampling.is_greedy() && st_s.pos + mtp_vm < max_seq && st_s.generated.len() + mtp_vm <= st_s.max_new {
+                                        if st_s.has_last_hyper && st_s.sampling.is_greedy() && st_s.pos + mtp_vm < max_seq && st_s.generated.len() + mtp_vm <= st_s.max_new && st_s.think_budget.as_ref().and_then(|tb| tb.room()).map_or(true, |rm| rm >= mtp_vm) {
                                             let mut pt = shared_page_table.lock().unwrap();
                                             if let Ok(added) = kv_pool.ensure_pages(si, st_s.pos + mtp_vm, &mut pt) {
                                                 if added {
@@ -2275,16 +2292,23 @@ mod cuda_impl {
                             bar.wait();
                             if r == 0 {
                                 let pf = pending_prefill.take().unwrap();
-                                let nt = pf.full_hit_first_tok.unwrap();
+                                let mut think_budget = pf.req.thinking_token_budget.and_then(|b| {
+                                    think_markers.clone().map(|m| ThinkBudget::new(b, m, &pf.req.prompt_ids, pf.req.enable_thinking))
+                                });
+                                let mut nt = pf.full_hit_first_tok.unwrap();
+                                if let Some(tb) = &mut think_budget { nt = tb.filter(nt).0; }
                                 let p_len = pf.req.prompt_ids.len();
                                 let is_eos = nt as i64 == EOS_ID || nt == 248046;
                                 let mut generated = Vec::with_capacity(pf.req.max_new.min(1024));
+                                let mut in_thinking = pf.req.enable_thinking;
+                                let mut think_tokens: usize = 0;
                                 let mut done_reason: Option<&'static str> = None;
                                 let mut emitted_bytes = 0usize;
                                 if is_eos {
                                     done_reason = Some("stop");
                                 } else {
                                     generated.push(nt);
+                                    track_think(&mut in_thinking, &mut think_tokens, nt);
                                     let full_txt = tok.decode(&generated, false);
                                     let mut hit_stop = false;
                                     let mut out_txt = full_txt.clone();
@@ -2304,7 +2328,13 @@ mod cuda_impl {
                                     else if generated.len() >= pf.req.max_new || p_len + 1 >= max_seq { done_reason = Some("length"); }
                                 }
                                 if let Some(fr) = done_reason {
-                                    let _ = pf.req.tx.send(TokEvent::Done { finish_reason: fr, prompt_tokens: p_len, completion_tokens: generated.len() });
+                                    let _ = pf.req.tx.send(TokEvent::Done {
+                                        finish_reason: fr,
+                                        prompt_tokens: p_len,
+                                        completion_tokens: generated.len(),
+                                        reasoning_tokens: think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(think_tokens),
+                                        think_budget_forced: think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                    });
                                     let mut pt = shared_page_table.lock().unwrap();
                                     kv_pool.free_slot(pf.slot, &mut pt);
                                     kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
@@ -2318,7 +2348,7 @@ mod cuda_impl {
                                         cur_tok: nt as i64,
                                         prompt_tokens: p_len,
                                         generated,
-                                        max_new: pf.req.max_new,
+                                        max_new: pf.req.max_new, in_thinking, think_tokens, think_budget,
                                         stop_strs: pf.req.stop_strs,
                                         emitted_bytes,
                                         sampling: pf.req.sampling,
@@ -2510,15 +2540,22 @@ mod cuda_impl {
                                     if let Some(sid) = pf.last_save_id {
                                         prefix_index.set_first_tok(sid, nt); if let Some(ref d) = prefix_disk_dir { let _ = prefix_index.save_disk_index(d); }
                                     }
+                                    let mut think_budget = pf.req.thinking_token_budget.and_then(|b| {
+                                        think_markers.clone().map(|m| ThinkBudget::new(b, m, &pf.req.prompt_ids, pf.req.enable_thinking))
+                                    });
+                                    let nt = if let Some(tb) = &mut think_budget { tb.filter(nt).0 } else { nt };
                                     let p_len = pf.req.prompt_ids.len();
                                     let is_eos = nt as i64 == EOS_ID || nt == 248046;
                                     let mut generated = Vec::with_capacity(pf.req.max_new.min(1024));
+                                    let mut in_thinking = pf.req.enable_thinking;
+                                    let mut think_tokens: usize = 0;
                                     let mut done_reason: Option<&'static str> = None;
                                     let mut emitted_bytes = 0usize;
                                     if is_eos {
                                         done_reason = Some("stop");
                                     } else {
                                         generated.push(nt);
+                                        track_think(&mut in_thinking, &mut think_tokens, nt);
                                         let full_txt = tok.decode(&generated, false);
                                         let mut hit_stop = false;
                                         let mut out_txt = full_txt.clone();
@@ -2538,7 +2575,13 @@ mod cuda_impl {
                                         else if generated.len() >= pf.req.max_new || p_len + 1 >= max_seq { done_reason = Some("length"); }
                                     }
                                     if let Some(fr) = done_reason {
-                                        let _ = pf.req.tx.send(TokEvent::Done { finish_reason: fr, prompt_tokens: p_len, completion_tokens: generated.len() });
+                                        let _ = pf.req.tx.send(TokEvent::Done {
+                                            finish_reason: fr,
+                                            prompt_tokens: p_len,
+                                            completion_tokens: generated.len(),
+                                            reasoning_tokens: think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(think_tokens),
+                                            think_budget_forced: think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                        });
                                         let mut pt = shared_page_table.lock().unwrap();
                                         kv_pool.free_slot(pf.slot, &mut pt);
                                         kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
@@ -2551,7 +2594,7 @@ mod cuda_impl {
                                             cur_tok: nt as i64,
                                             prompt_tokens: p_len,
                                             generated,
-                                            max_new: pf.req.max_new,
+                                            max_new: pf.req.max_new, in_thinking, think_tokens, think_budget,
                                             stop_strs: pf.req.stop_strs,
                                             emitted_bytes,
                                             sampling: pf.req.sampling,
@@ -2862,12 +2905,20 @@ mod cuda_impl {
                                         };
                                         st_s.pos += 1;
                                         st_s.has_last_hyper = true;
+                                        let nt = if let Some(tb) = &mut st_s.think_budget { tb.filter(nt).0 } else { nt };
                                         let is_eos = nt as i64 == EOS_ID || nt == 248046;
                                         if is_eos {
-                                            let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                            let _ = st_s.tx.send(TokEvent::Done {
+                                                finish_reason: "stop",
+                                                prompt_tokens: st_s.prompt_tokens,
+                                                completion_tokens: st_s.generated.len(),
+                                                reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                            });
                                             remove_slot = true;
                                         } else {
                                             st_s.generated.push(nt);
+                                            track_think(&mut st_s.in_thinking, &mut st_s.think_tokens, nt);
                                             st_s.cur_tok = nt as i64;
                                             let full_txt = tok.decode(&st_s.generated, false);
                                             let mut hit_stop = false;
@@ -2888,10 +2939,22 @@ mod cuda_impl {
                                                 st_s.emitted_bytes = safe_end;
                                             }
                                             if !remove_slot && hit_stop {
-                                                let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                                let _ = st_s.tx.send(TokEvent::Done {
+                                                    finish_reason: "stop",
+                                                    prompt_tokens: st_s.prompt_tokens,
+                                                    completion_tokens: st_s.generated.len(),
+                                                    reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                    think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                });
                                                 remove_slot = true;
                                             } else if !remove_slot && (st_s.generated.len() >= st_s.max_new || st_s.pos + 1 >= max_seq) {
-                                                let _ = st_s.tx.send(TokEvent::Done { finish_reason: "length", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                                let _ = st_s.tx.send(TokEvent::Done {
+                                                    finish_reason: "length",
+                                                    prompt_tokens: st_s.prompt_tokens,
+                                                    completion_tokens: st_s.generated.len(),
+                                                    reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                    think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                });
                                                 remove_slot = true;
                                             }
                                         }
@@ -3394,14 +3457,22 @@ mod cuda_impl {
                                     st_s.ple_prev2 = p2_new;
                                     st_s.pos += n_accept + 1;
                                     st_s.has_last_hyper = true;
-                                    for &nt in &emitted_list {
+                                    for &raw_nt in &emitted_list {
+                                        let nt = if let Some(tb) = &mut st_s.think_budget { tb.filter(raw_nt).0 } else { raw_nt };
                                         let is_eos = nt as i64 == EOS_ID || nt == 248046;
                                         if is_eos {
-                                            let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                            let _ = st_s.tx.send(TokEvent::Done {
+                                                finish_reason: "stop",
+                                                prompt_tokens: st_s.prompt_tokens,
+                                                completion_tokens: st_s.generated.len(),
+                                                reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                            });
                                             remove_slot = true;
                                             break;
                                         }
                                         st_s.generated.push(nt);
+                                        track_think(&mut st_s.in_thinking, &mut st_s.think_tokens, nt);
                                         st_s.cur_tok = nt as i64;
                                         let full_txt = tok.decode(&st_s.generated, false);
                                         let mut hit_stop = false;
@@ -3423,12 +3494,24 @@ mod cuda_impl {
                                             st_s.emitted_bytes = safe_end;
                                         }
                                         if hit_stop {
-                                            let _ = st_s.tx.send(TokEvent::Done { finish_reason: "stop", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                            let _ = st_s.tx.send(TokEvent::Done {
+                                                finish_reason: "stop",
+                                                prompt_tokens: st_s.prompt_tokens,
+                                                completion_tokens: st_s.generated.len(),
+                                                reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                            });
                                             remove_slot = true;
                                             break;
                                         }
                                         if st_s.generated.len() >= st_s.max_new || st_s.pos + 1 >= max_seq {
-                                            let _ = st_s.tx.send(TokEvent::Done { finish_reason: "length", prompt_tokens: st_s.prompt_tokens, completion_tokens: st_s.generated.len() });
+                                            let _ = st_s.tx.send(TokEvent::Done {
+                                                finish_reason: "length",
+                                                prompt_tokens: st_s.prompt_tokens,
+                                                completion_tokens: st_s.generated.len(),
+                                                reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
+                                                think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                            });
                                             remove_slot = true;
                                             break;
                                         }

@@ -201,10 +201,10 @@ impl BpeTokenizer {
         };
         while i < n {
             if bytes[i] == b'\'' {
-                let rem = &chunk[i + 1..];
-                let clen = if rem.len() >= 2 && (rem[..2].eq_ignore_ascii_case("re") || rem[..2].eq_ignore_ascii_case("ve") || rem[..2].eq_ignore_ascii_case("ll")) {
+                let rem = &chunk.as_bytes()[i + 1..];
+                let clen = if rem.len() >= 2 && (rem[..2].eq_ignore_ascii_case(b"re") || rem[..2].eq_ignore_ascii_case(b"ve") || rem[..2].eq_ignore_ascii_case(b"ll")) {
                     3
-                } else if rem.len() >= 1 && matches!(rem.as_bytes()[0], b's'|b'S'|b't'|b'T'|b'm'|b'M'|b'd'|b'D') {
+                } else if rem.len() >= 1 && matches!(rem[0], b's'|b'S'|b't'|b'T'|b'm'|b'M'|b'd'|b'D') {
                     2
                 } else { 0 };
                 if clen > 0 {

@@ -3,6 +3,7 @@ pub mod engine;
 pub mod ffi;
 pub mod http_server;
 pub mod serve_http;
+pub mod think_budget;
 pub mod smart_router;
 pub mod model_loader;
 pub mod model_spec;

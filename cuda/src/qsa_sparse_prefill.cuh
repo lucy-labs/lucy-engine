@@ -1607,7 +1607,8 @@ static __half* get_w8_deq_scratch(size_t bytes) {
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 8) return nullptr;
     if (s_w8_deq_cap[dev] < bytes) {
-        if (s_w8_deq_buf[dev]) cudaFree(s_w8_deq_buf[dev]);
+        if (bytes < s_w8_deq_cap[dev] * 2) bytes = s_w8_deq_cap[dev] * 2;
+        /* Keep previous allocation alive so captured CUDA graphs stay valid. */
         s_w8_deq_buf[dev] = nullptr;
         s_w8_deq_cap[dev] = 0;
         if (cudaMalloc(&s_w8_deq_buf[dev], bytes) != cudaSuccess) return nullptr;

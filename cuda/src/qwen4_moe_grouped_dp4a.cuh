@@ -397,27 +397,27 @@ static bool ensure_moe_dp4a_scratch(int dev, int32_t M, int32_t top_k, int32_t H
     size_t need_yf32 = (size_t)M * H;
     if (!sc.d_num_groups && cudaMalloc(&sc.d_num_groups, sizeof(int32_t)) != cudaSuccess) return false;
     if (need_xq8 > sc.x_q8_cap) {
-        if (sc.x_q8) cudaFree(sc.x_q8);
+        if (need_xq8 < sc.x_q8_cap * 2) need_xq8 = sc.x_q8_cap * 2;
         if (cudaMalloc(&sc.x_q8, need_xq8 * sizeof(sm70_q8_1_blk)) != cudaSuccess) { sc.x_q8 = nullptr; sc.x_q8_cap = 0; return false; }
         sc.x_q8_cap = need_xq8;
     }
     if (need_mq8 > sc.mid_q8_cap) {
-        if (sc.mid_q8) cudaFree(sc.mid_q8);
+        if (need_mq8 < sc.mid_q8_cap * 2) need_mq8 = sc.mid_q8_cap * 2;
         if (cudaMalloc(&sc.mid_q8, need_mq8 * sizeof(sm70_q8_1_blk)) != cudaSuccess) { sc.mid_q8 = nullptr; sc.mid_q8_cap = 0; return false; }
         sc.mid_q8_cap = need_mq8;
     }
     if (need_grp > sc.groups_cap) {
-        if (sc.groups) cudaFree(sc.groups);
+        if (need_grp < sc.groups_cap * 2) need_grp = sc.groups_cap * 2;
         if (cudaMalloc(&sc.groups, need_grp * sizeof(sm70_moe_grp_unit)) != cudaSuccess) { sc.groups = nullptr; sc.groups_cap = 0; return false; }
         sc.groups_cap = need_grp;
     }
     if (need_mid > sc.mid_f16_cap) {
-        if (sc.mid_f16) cudaFree(sc.mid_f16);
+        if (need_mid < sc.mid_f16_cap * 2) need_mid = sc.mid_f16_cap * 2;
         if (cudaMalloc(&sc.mid_f16, need_mid * sizeof(__half)) != cudaSuccess) { sc.mid_f16 = nullptr; sc.mid_f16_cap = 0; return false; }
         sc.mid_f16_cap = need_mid;
     }
     if (need_yf32 > sc.y_f32_cap) {
-        if (sc.y_f32) cudaFree(sc.y_f32);
+        if (need_yf32 < sc.y_f32_cap * 2) need_yf32 = sc.y_f32_cap * 2;
         if (cudaMalloc(&sc.y_f32, need_yf32 * sizeof(float)) != cudaSuccess) { sc.y_f32 = nullptr; sc.y_f32_cap = 0; return false; }
         sc.y_f32_cap = need_yf32;
     }

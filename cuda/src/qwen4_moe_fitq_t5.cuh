@@ -750,15 +750,13 @@ static sm70_fitq_ws s_fitq_ws[8] = {};
 static bool sm70_ensure_fitq_ws(sm70_fitq_ws& ws, int32_t M, int32_t top_k, int32_t H, int32_t inter) {
     int32_t slots = M * top_k;
     if (ws.x_fitq && ws.cap_m >= M && ws.cap_slots >= slots && ws.cap_h >= H && ws.cap_inter >= inter) return true;
-    if (ws.x_fitq) cudaFree(ws.x_fitq);
-    if (ws.mid_fitq) cudaFree(ws.mid_fitq);
-    if (ws.groups8) cudaFree(ws.groups8);
-    if (ws.d_num_groups8) cudaFree(ws.d_num_groups8);
+    /* Keep previous allocations alive so captured CUDA graphs stay valid. */
 #ifdef LUCY_TARGET_SM60
     int32_t cm = M > 512 ? M : 512;
 #else
-    int32_t cm = M > 256 ? M : 256;
+    int32_t cm = M > 512 ? M : 512;
 #endif
+    if (cm < ws.cap_m * 2) cm = ws.cap_m * 2;
     int32_t cs = cm * top_k;
     int32_t ch = H > 2560 ? H : 2560;
     int32_t ci = inter > 640 ? inter : 640;
@@ -1251,11 +1249,12 @@ static sm70_fitq_wmma_ws s_fitq_wmma_ws[8] = {};
 static bool sm70_ensure_fitq_wmma_ws(sm70_fitq_wmma_ws& ws, int32_t M, int32_t top_k, int32_t H, int32_t inter) {
     int32_t slots = M * top_k;
     if (ws.x_rot_f16 && ws.cap_m >= M && ws.cap_slots >= slots && ws.cap_h >= H && ws.cap_inter >= inter) return true;
-    if (ws.x_rot_f16) { cudaFree(ws.x_rot_f16); cudaFree(ws.mid_f16); cudaFree(ws.y_f32); cudaFree(ws.g_tok); cudaFree(ws.g_slot); cudaFree(ws.g_w); cudaFree(ws.grps); cudaFree(ws.d_num_grps); }
+    /* Keep previous allocations alive so captured CUDA graphs stay valid. */
     int32_t cm = M > 2048 ? M : 2048;
+    if (cm < ws.cap_m * 2) cm = ws.cap_m * 2;
     int32_t cs = cm * top_k;
-    int32_t ch = H > 2048 ? H : 2048;
-    int32_t ci = inter > 512 ? inter : 512;
+    int32_t ch = H > 2560 ? H : 2560;
+    int32_t ci = inter > 640 ? inter : 640;
     if (cudaMalloc(&ws.x_rot_f16, (size_t)cm * ch * sizeof(__half)) != cudaSuccess) return false;
     if (cudaMalloc(&ws.mid_f16, (size_t)cs * ci * sizeof(__half)) != cudaSuccess) return false;
     if (cudaMalloc(&ws.y_f32, (size_t)cm * ch * sizeof(float)) != cudaSuccess) return false;
