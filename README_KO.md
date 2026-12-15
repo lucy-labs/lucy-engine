@@ -11,9 +11,9 @@
 | 영역 | 구현 기능 |
 | --- | --- |
 | **파이썬 0% 단일 바이너리** | 순수 Rust OpenAI 호환 HTTP/SSE 서버(`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`), 내장 BPE 토크나이저, `<think>` 추론 분리, 다회차 고유 `tool_call` ID 생성, `tools`/`tool_choice`, `response_format`(`json_object` / `json_schema`). |
-| **커스텀 양자화 CUDA 커널** | `FITQ 5.1bpw`(Hadamard-Trellis 5.125 bpw 다중 토큰 가중치 재사용 MoE + 이중 FWHT128 퓨전), `sm_70` BK64 `32x64`/`64x64` W8A16 WMMA, `W4A8-g128`(`dp4a`), 최대 `M=128` `Paged-Q8` Split-K GQA, CUDA Graph 배치 디코딩. |
+| **커스텀 양자화 CUDA 커널** | Zero-spill `FITQ 5.1bpw` MoE(`g8pf` `M=4..64`, 이중 FWHT128 퓨전), 레지스터 파이프라인 `sm_70` W8A16 WMMA(`BK64` `32x64`/`64x64`, `M=5..64` 융합 HC `down+silu+inj`·GDN 듀얼·GQA 트리플·Router TopK-256·공유 전문가), `W4A8-g128`(`dp4a`), 최대 `M=128` `Paged-Q8` Split-K GQA, CUDA Graph 배치 디코딩. |
 | **Pascal `sm_60` 네이티브 `__hfma2`** | P100의 소프트웨어 `dp4a` 에뮬레이션을 IEEE-754 반정밀도 비트 조립(`0x5000 = 32.0`, 편향 `-39.15625`) 기반 네이티브 `__hfma2` FITQ/W8A16 커널과 `M>=2` cuBLAS GEMM으로 교체해 실측 처리량 +50.9% 향상. |
-| **적응형 배치 투기 디코딩** | **35B TP2** 및 **125B TP4** 모두 배치 DFlash2(`C=2..32`) 지원. 동적 블록 크기(`B=8/16`), 125B 4-랭크 분산 W8A16 드래프터, 실시간 EMA `auto_k` 손익분기 선택기, 하이브리드 MTP 및 무비용 `Suffix` 드래프트 통합. |
+| **적응형 배치 투기 디코딩** | **35B TP2** 및 **125B TP4** 모두 배치 DFlash2(`C=1..32`, `B=8/16`) 지원. `C=1` 읽기 전용 GDN 검증 + 3-커널 커밋, 4-버킷 생존 컷오프(`LUCY_DF_SURV_THRESH`, `LUCY_DF_BUCKET`, `LUCY_DF_TRUNC_BLK`), 125B 4-랭크 분산 W8A16 드래프터, 실시간 EMA `auto_k`, 하이브리드 MTP 및 무비용 `Suffix` 드래프트 통합. |
 | **사고 길이 예산 · 추론 강도 제어** | 요청별 `thinking_token_budget`, `reasoning_effort`(`off`..`xhigh`), HTTP 헤더를 35B·125B·스마트 라우터 전 구간에서 일관 강제. 투기 경계 안전 `</think>` 종료와 본문 전용 `max_tokens` 분리 지원. |
 | **메모리 · 프리픽스 캐시 계층** | 활성 페이지만 동적 할당하는 `Paged-Q8` `KvPagePool`(`1.04M–2.60M` 토큰), GQA+GDN+PLE 전체 상태 RAM 프리픽스 캐시 및 NVMe 영구 창고(`LUCY_PREFIX_DISK_DIR`), VRAM 0 호스트 RAM PLE 스트리밍. |
 | **다중 섬 스마트 라우터** | Prefix 고정(HRW) 라우팅, 버스트 균등 분산, 우선순위 큐(`-100..100`), 헬스체크 장애 우회, 장기 에이전틱 작업을 위한 무제한 읽기(`LUCY_ROUTER_READ_SECS=0`) 지원. |
@@ -23,9 +23,9 @@
 
 전 항목을 OpenAI HTTP/SSE 실기 엔드포인트에서 측정했으며(`FITQ 5.1bpw`, `0 NaN`, 비정상 출력 `0건`, CUDA `Xid 0건`), 공정 비교를 위해 **4-GPU 단위 기준**으로 정리했습니다(8장 V100 호스트는 `TP2x4` 또는 `TP4x2`로 선형 확장됩니다).
 
-| 구성 (4-GPU 실측 기준) | 양자화 · 커널 경로 | `C=1` 산문 / JSON / 코드 | `C=16` 정형 JSON | `C=32` 산문 / 정형 JSON | 최대 합산 처리량 |
+| 구성 (4-GPU 실측 기준) | 양자화 · 커널 경로 | `C=1` 산문 / 정형 JSON / 코드 피크 | `C=16` 정형 JSON | `C=32` 산문 / 정형 JSON | 최대 합산 처리량 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **V100 4x32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_70` BK64 WMMA + 배치 DFlash2 | `181.2 / 250.8 / 283.6` | `1,912.0` | `1,187.8 / 2,353.0` | **2,573.7 tok/s** (`C=64` 정형) |
+| **V100 4x32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + 파이프라인 `sm_70` WMMA + `B=16` DFlash2 | `169.6 / 474.3 / 625.1` | `2,036.8` | `1,670.3 / 2,472.3` | **2,737.0 tok/s** (`C=64` 정형) |
 | **V100 4x32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-랭크 분산 배치 DFlash2 | `106.2 / 108.0 / 155.3` | **623.7** | `433.5 / 594.6` | **623.7 tok/s** (`C=16` 정형) |
 | **P100 4x16GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_60` 네이티브 `__hfma2` + cuBLAS | `69.1 / 99.7 / 107.7` | `316.3` | `409.4 / 408.6` | **453.8 tok/s** (`C=64` 정형) |
 
@@ -51,7 +51,7 @@
 | 하드웨어 구성 | 빌드 프로필 | 모델 | 병렬 · 섬 구성 | 권장 옵션 |
 | --- | --- | --- | --- | --- |
 | **V100 SXM2 4x/8x32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4` / `TP4 x 2` | `--serve-fn`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
-| **V100 SXM2 4x/8x32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2 x 2` / `TP2 x 4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
+| **V100 SXM2 4x/8x32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2 x 2` / `TP2 x 4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1` |
 | **V100 PCIe 2x/4x32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2 x 2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
 | **P100 PCIe 2x/4x16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2 x 2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
 
@@ -71,13 +71,15 @@ LUCY_KV_POOL_GB=5.0 LUCY_SERVE_MTP_K=7 \
   ./rust/target/release/lucy-engine --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
 ```
 
-### V100 35B TP2 서빙 (FITQ 5.1bpw + 배치 DFlash2)
+### V100 35B TP2 서빙 (FITQ 5.1bpw + 배치 `B=16` DFlash2)
 ```bash
 # 섬 A (GPU 0,1)
 CUDA_MODULE_LOADING=EAGER \
 LUCY_FITQ_GGUF_DIR=./models/qwen4-35b-fitq-5.1bpw \
-LUCY_DFLASH2_DIR=./models/qwen4-35b-dflash2-drafter \
-LUCY_BATCH_DFLASH2=1 LUCY_KV_POOL_GB=5.0 LUCY_SERVE_MTP_K=7 \
+LUCY_DFLASH2_DIR=./models/qwen4-35b-dflash2-b16 \
+LUCY_BATCH_DFLASH2=1 LUCY_KV_POOL_GB=5.0 \
+LUCY_SERVE_MTP_K=15 LUCY_SUFFIX_MAX_K=15 \
+LUCY_DF_CONF_THRESH=0.0 LUCY_DF_SURV_THRESH=0.20 LUCY_DF_BUCKET=1 LUCY_DF_TRUNC_BLK=1 \
   ./rust/target/release/lucy-engine --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18090 32 131072 lucy-qwen4-35b-a3b-tp2
 ```
 

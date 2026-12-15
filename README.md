@@ -13,9 +13,9 @@ Pure-Rust + custom CUDA LLM inference engine built from scratch for legacy datac
 | Area | Native Capability |
 | --- | --- |
 | **Zero-Python Single Binary** | Pure-Rust OpenAI-compatible HTTP/SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`) with built-in BPE tokenizer, `<think>` reasoning split, unique multi-turn `tool_call` IDs, `tools`/`tool_choice`, and `response_format` (`json_object` / `json_schema`). |
-| **Custom Quantized CUDA Kernels** | `FITQ 5.1bpw` (Hadamard-Trellis 5.125 bpw MoE with multi-token weight reuse + fused dual FWHT128), `sm_70` BK64 `32x64`/`64x64` W8A16 WMMA, `W4A8-g128` (`dp4a`), `Paged-Q8` Split-K GQA (up to `M=128`), and CUDA Graph batched decode. |
+| **Custom Quantized CUDA Kernels** | Zero-spill `FITQ 5.1bpw` MoE (`g8pf` `M=4..64`, fused dual FWHT128), register-pipelined `sm_70` W8A16 WMMA (`BK64` `32x64`/`64x64`, `M=5..64` fused HC `down+silu+inj`, GDN dual, GQA triple, Router TopK-256, Shared Expert), `W4A8-g128` (`dp4a`), `Paged-Q8` Split-K GQA (up to `M=128`), and CUDA Graph batched decode. |
 | **Pascal `sm_60` Native `__hfma2`** | Replaces emulated `dp4a` on Tesla P100 with bit-exact IEEE-754 half bit construction (`0x5000 = 32.0`, `-39.15625` bias) for FITQ 5.1bpw MoE and W8A16 projections, plus `M>=2` cuBLAS GEMM (+50.9% live throughput gain). |
-| **Adaptive Batched Speculative Decoding** | **35B TP2** & **125B TP4**: Batched DFlash2 (`C=2..32`) with dynamic block sizes (`B=8/16`), 4-rank sharded W8A16 drafter (125B), real-time EMA `auto_k` breakeven scheduling, hybrid MTP fallback, and zero-cost `Suffix` drafting. |
+| **Adaptive Batched Speculative Decoding** | **35B TP2** & **125B TP4**: Batched DFlash2 (`C=1..32`, `B=8/16`) with read-only GDN `C=1` verification + 3-kernel commit, 4-bucket survival-cutoff verification (`LUCY_DF_SURV_THRESH`, `LUCY_DF_BUCKET`, `LUCY_DF_TRUNC_BLK`), 4-rank sharded W8A16 drafter (125B), real-time EMA `auto_k`, hybrid MTP, and zero-cost `Suffix` drafting. |
 | **Thinking Budget & Reasoning Effort** | Per-request `thinking_token_budget`, `reasoning_effort` (`off`..`xhigh`), and HTTP headers enforced consistently across 35B, 125B, and Smart Router with speculative-safe `</think>` boundary clamping and answer-scoped `max_tokens`. |
 | **Memory & Prefix Cache Hierarchy** | Dynamic on-demand `Paged-Q8` `KvPagePool` (`1.04M–2.60M` tokens), full-state host RAM prefix cache (GQA KV + GDN recurrent + PLE states) with optional NVMe persistence (`LUCY_PREFIX_DISK_DIR`), and zero-VRAM `HostPleTable` streaming. |
 | **Multi-Island Smart Router** | Prefix-affinity (HRW) load balancing across multiple GPU islands, burst balancing, priority queue (`-100..100`), health-checked failover, and configurable unlimited upstream read timeout (`LUCY_ROUTER_READ_SECS=0`) for long agentic workflows. |
@@ -25,9 +25,9 @@ Pure-Rust + custom CUDA LLM inference engine built from scratch for legacy datac
 
 All results measured end-to-end on live OpenAI HTTP/SSE endpoints (`FITQ 5.1bpw`, `0 NaN`, `0` corrupt outputs, `0` CUDA Xid). Reported on a uniform **4-GPU basis** (8x V100 hosts scale linearly via `TP2x4` or `TP4x2`).
 
-| Configuration (4-GPU Basis) | Quantization / Kernel Path | `C=1` Prose / JSON / Code | `C=16` sJSON | `C=32` Prose / sJSON | Peak Aggregate |
+| Configuration (4-GPU Basis) | Quantization / Kernel Path | `C=1` Prose / sJSON / Code Peak | `C=16` sJSON | `C=32` Prose / sJSON | Peak Aggregate |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **V100 4x32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_70` BK64 WMMA + Batched DFlash2 | `181.2 / 250.8 / 283.6` | `1,912.0` | `1,187.8 / 2,353.0` | **2,573.7 tok/s** (`C=64` sJSON) |
+| **V100 4x32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + Pipelined `sm_70` WMMA + `B=16` DFlash2 | `169.6 / 474.3 / 625.1` | `2,036.8` | `1,670.3 / 2,472.3` | **2,737.0 tok/s** (`C=64` sJSON) |
 | **V100 4x32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-Rank Sharded Batched DFlash2 | `106.2 / 108.0 / 155.3` | **623.7** | `433.5 / 594.6` | **623.7 tok/s** (`C=16` sJSON) |
 | **P100 4x16GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_60` Native `__hfma2` + cuBLAS | `69.1 / 99.7 / 107.7` | `316.3` | `409.4 / 408.6` | **453.8 tok/s** (`C=64` sJSON) |
 
@@ -53,7 +53,7 @@ Use the unified build script to compile both the CUDA kernel library and the Rus
 | Hardware Setup | Build Profile | Model | Mode / Islands | Recommended Flags |
 | --- | --- | --- | --- | --- |
 | **V100 SXM2 4x/8x32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4` / `TP4 x 2` | `--serve-fn`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
-| **V100 SXM2 4x/8x32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2 x 2` / `TP2 x 4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
+| **V100 SXM2 4x/8x32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2 x 2` / `TP2 x 4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1` |
 | **V100 PCIe 2x/4x32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2 x 2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
 | **P100 PCIe 2x/4x16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2 x 2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
 
@@ -73,13 +73,15 @@ LUCY_KV_POOL_GB=5.0 LUCY_SERVE_MTP_K=7 \
   ./rust/target/release/lucy-engine --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
 ```
 
-### V100 35B TP2 Serving (FITQ 5.1bpw + Batched DFlash2)
+### V100 35B TP2 Serving (FITQ 5.1bpw + Batched `B=16` DFlash2)
 ```bash
 # Island A (GPUs 0,1)
 CUDA_MODULE_LOADING=EAGER \
 LUCY_FITQ_GGUF_DIR=./models/qwen4-35b-fitq-5.1bpw \
-LUCY_DFLASH2_DIR=./models/qwen4-35b-dflash2-drafter \
-LUCY_BATCH_DFLASH2=1 LUCY_KV_POOL_GB=5.0 LUCY_SERVE_MTP_K=7 \
+LUCY_DFLASH2_DIR=./models/qwen4-35b-dflash2-b16 \
+LUCY_BATCH_DFLASH2=1 LUCY_KV_POOL_GB=5.0 \
+LUCY_SERVE_MTP_K=15 LUCY_SUFFIX_MAX_K=15 \
+LUCY_DF_CONF_THRESH=0.0 LUCY_DF_SURV_THRESH=0.20 LUCY_DF_BUCKET=1 LUCY_DF_TRUNC_BLK=1 \
   ./rust/target/release/lucy-engine --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18090 32 131072 lucy-qwen4-35b-a3b-tp2
 ```
 
