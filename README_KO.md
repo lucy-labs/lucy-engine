@@ -11,13 +11,13 @@
 </p>
 
 <p align="center">
-  <a href="#빠른-시작">빠른 시작</a> &middot;
-  <a href="#실측-벤치마크">벤치마크</a> &middot;
-  <a href="#장문-프리필-및-무손실-t07-샘플링">장문·무손실 T&gt;0</a> &middot;
-  <a href="#지원-모델-및-내장-gpu-양자화기">모델·양자화</a> &middot;
-  <a href="#하드웨어별-서빙-및-스마트-라우터">서빙</a> &middot;
-  <a href="#아키텍처">아키텍처</a> &middot;
-  <a href="#최근-업데이트">업데이트</a> &middot;
+  <a href="#최근-업데이트">업데이트</a> ·
+  <a href="#빠른-시작">빠른 시작</a> ·
+  <a href="#실측-벤치마크">벤치마크</a> ·
+  <a href="#장문-프리필-및-무손실-t07-샘플링">장문·무손실 T&gt;0</a> ·
+  <a href="#지원-모델-및-내장-gpu-양자화기">모델·양자화</a> ·
+  <a href="#하드웨어별-서빙-및-스마트-라우터">서빙</a> ·
+  <a href="#아키텍처">아키텍처</a> ·
   <a href="README.md"><b>English</b></a>
 </p>
 
@@ -25,15 +25,15 @@
 
 **Lucy Engine**은 파이썬 런타임이나 무거운 프레임워크 오버헤드 없이, 순수 **Rust + 커스텀 CUDA 커널**을 **3 MB 단일 바이너리**로 컴파일한 데이터센터 레거시 GPU(**NVIDIA Tesla V100 `sm_70`**, **Tesla P100 `sm_60`**) 전용 고성능 LLM 추론 엔진입니다.
 
-- **4&times; V100 32GB · Qwen4-35B-A3B (`TP2x2`)**: 단일 사용자 최대 **`625.1 tok/s`** (`C=1`), 배치 최대 **`2,737.0 tok/s`** (`C=64` 정형 JSON)
-- **4&times; V100 32GB · Qwen3.8-Flash-Next 125B (`TP4`)**: 4-랭크 분산 배치 투기 디코딩 **`623.7 tok/s`** (`C=16`)
-- **4&times; P100 16GB · Qwen4-35B-A3B (`TP2x2`)**: Pascal `sm_60` 네이티브 `__hfma2` 커널 **`453.8 tok/s`** (`C=64`)
-- **장문 프리필 & 무손실 `T=0.7`**: 32K 콜드 프리필 **`6.90초`** (**2.09&times;** 가속), 32K 웜 프리픽스 캐시 **`62.4 ms`** (**115&times;**, 비트 일치), 무손실 `T=0.7` 투기 샘플링 **평균 `386.7` / 피크 `587.3 tok/s`** (비투기 대비 **2.88&times;**)
+- **4× V100 32GB · Qwen4-35B-A3B (`TP2x2`)**: 단일 사용자 최대 **`625.1 tok/s`** (`C=1`), 배치 최대 **`2,737.0 tok/s`** (`C=64` 정형 JSON)
+- **4× V100 32GB · Qwen3.8-Flash-Next 125B (`TP4`)**: 4-랭크 분산 배치 투기 디코딩 **`623.7 tok/s`** (`C=16`)
+- **4× P100 16GB · Qwen4-35B-A3B (`TP2x2`)**: Pascal `sm_60` 네이티브 `__hfma2` 커널 **`453.8 tok/s`** (`C=64`)
+- **장문 프리필 & 무손실 `T=0.7`**: 32K 콜드 프리필 **`6.90초`** (**2.09×** 가속), 32K 웜 프리픽스 캐시 **`62.4 ms`** (**115×**, 비트 일치), 무손실 `T=0.7` 투기 샘플링 **평균 `386.7` / 피크 `587.3 tok/s`** (비투기 대비 **2.88×**)
 
 ## 최근 업데이트
 
-- **2026-12-15** — **무손실 `T > 0` 기각 투기 샘플링**(`C=1` 및 `C=2..32` 배치·혼합 온도)과 **GPU 연속 패킹 KV 스냅샷 gather/scatter**(`32K` 웜 `62.4 ms` 복원)를 **35B TP2** 및 **125B TP4** 양쪽 모두에 적용하고, **32K 콜드 프리필 2.09&times; 가속** 커널(`GQA V4b/Split-K`, `FITQ V3`, `GDN WY V2`)을 반영했습니다.
-- **2026-12-15** — 레지스터 파이프라인 `sm_70` W8A16 WMMA, Zero-spill `FITQ 5.1bpw` MoE, 읽기 전용 GDN 검증, 4-버킷 `B=16` DFlash2 생존 컷오프를 추가했습니다(4&times; V100 **`C=1` 625.1 / `C=64` 2,737.0 tok/s**).
+- **2026-12-15** — **무손실 `T > 0` 기각 투기 샘플링**(`C=1` 및 `C=2..32` 배치·혼합 온도)과 **GPU 연속 패킹 KV 스냅샷 gather/scatter**(`32K` 웜 `62.4 ms` 복원)를 **35B TP2** 및 **125B TP4** 양쪽 모두에 적용하고, **32K 콜드 프리필 2.09× 가속** 커널(`GQA V4b/Split-K`, `FITQ V3`, `GDN WY V2`)을 반영했습니다.
+- **2026-12-15** — 레지스터 파이프라인 `sm_70` W8A16 WMMA, Zero-spill `FITQ 5.1bpw` MoE, 읽기 전용 GDN 검증, 4-버킷 `B=16` DFlash2 생존 컷오프를 추가했습니다(4× V100 **`C=1` 625.1 / `C=64` 2,737.0 tok/s**).
 - **2026-12-14** — Tesla P100 전용 `sm_60` 네이티브 `__hfma2` 커널(+50.9% 처리량), 전 백엔드·라우터 통합 `thinking_token_budget`·`reasoning_effort` 제어, 125B 4-랭크 분산 배치 DFlash2를 추가했습니다.
 
 ## 빠른 시작
@@ -56,7 +56,7 @@ CUDA 공유 라이브러리(`cuda/build/libv100_sm70.so`)와 `rpath`가 자동 �
 
 ### 2. OpenAI 호환 서버 실행
 
-표준 AWQ safetensors 모델 디렉터리만 있으면 별도 환경변수 없이 바로 실행할 수 있습니다.
+표준 Hugging Face AWQ safetensors 디렉터리(`config.json`, `tokenizer.json`, `model*.safetensors`)만 지정하면 별도 환경변수 없이 바로 실행됩니다.
 
 ```bash
 CUDA_MODULE_LOADING=EAGER ./rust/target/release/lucy-engine \
@@ -89,8 +89,8 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 | 영역 | V100 · P100 실사용 효과 |
 | --- | --- |
 | **파이썬 0% · 3 MB 단일 바이너리** | Python·Conda·대용량 런타임 없이 즉시 기동. OpenAI HTTP/SSE 서버, 내장 BPE 토크나이저, `<think>` 분리, Tool-call, JSON 스키마 출력 기본 지원. |
-| **무손실 `T > 0` 투기 샘플링** | `T=0.7, top_p=0.9`에서도 타깃 분포를 수학적으로 보존하면서 단일 **`2.88&times;`**(`386.7` 평균 / `587.3` 피크) 및 배치 `T=0.0` 대비 **`93.9%–96.9%`** 속도 유지(`T=0.0`/`0.7` 혼합 배치 지원). |
-| **장문 프리필 2배 & 62 ms 웜 복원** | 32K 콜드 프리필을 `14.45초 → 6.90초`(**2.09&times;**)로 단축. GPU 연속 패킹 KV gather/scatter 기반 전체 상태 RAM 프리픽스 캐시로 32K 문맥을 **`62.4 ms`** 만에 복원. |
+| **무손실 `T > 0` 투기 샘플링** | `T=0.7, top_p=0.9`에서도 타깃 분포를 수학적으로 보존하면서 단일 **`2.88×`**(`386.7` 평균 / `587.3` 피크) 및 배치 `T=0.0` 대비 **`93.9%–96.9%`** 속도 유지(`T=0.0`/`0.7` 혼합 배치 지원). |
+| **장문 프리필 2배 & 62 ms 웜 복원** | 32K 콜드 프리필을 `14.45초 → 6.90초`(**2.09×**)로 단축. GPU 연속 패킹 KV gather/scatter 기반 전체 상태 RAM 프리픽스 캐시로 32K 문맥을 **`62.4 ms`** 만에 복원. |
 | **Pascal `sm_60` 네이티브 `__hfma2`** | 하드웨어 `dp4a`가 없는 P100에서 느린 에뮬레이션 대신 IEEE-754 반정밀도 비트 조립 + 네이티브 `__hfma2`와 cuBLAS GEMM으로 **+50.9%** 처리량 달성. |
 | **요청별 사고 길이 예산 제어** | `thinking_token_budget` · `reasoning_effort`(`off`..`xhigh`)를 투기 경계 손상 없이 강제하며, `<think>` 토큰은 본문 `max_tokens`에서 분리. |
 | **다중 섬 스마트 라우터** | 단일 `--serve-router`로 Prefix 고정(HRW) 라우팅, 버스트 균등 분산, 우선순위 큐, 헬스체크 장애 우회, 무제한 에이전틱 읽기(`LUCY_ROUTER_READ_SECS=0`) 통합 제공. |
@@ -112,11 +112,11 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 
 전 항목을 OpenAI HTTP/SSE 실기 엔드포인트에서 측정했으며(`0 NaN`, 비정상 출력 `0건`, CUDA `Xid 0건`), 공정 비교를 위해 **4-GPU 단위 기준**으로 정리했습니다(8장 V100 호스트는 `TP2x4` 또는 `TP4x2`로 선형 확장됩니다).
 
-| 구성 (4-GPU 실측 기준) | 양자화 · 커널 경로 | `C=1` 산문 / 정형 JSON / 코드 피크 | `C=16` 정형 JSON | `C=32` 산문 / 정형 JSON | 최대 합산 처리량 |
+| 구성 (4-GPU 기준) | 양자화 · 커널 | `C=1` 산문/정형/피크 | `C=16` 정형 | `C=32` 산문/정형 | 최대 합산 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **V100 4&times;32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + 파이프라인 `sm_70` WMMA + `B=16` DFlash2 | `169.6 / 474.3 / 625.1` | `2,036.8` | `1,780.4 / 2,472.3` | **2,737.0 tok/s** (`C=64` 정형) |
-| **V100 4&times;32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-랭크 분산 배치 DFlash2 | `106.2 / 108.0 / 155.3` | **623.7** | `433.5 / 594.6` | **623.7 tok/s** (`C=16` 정형) |
-| **P100 4&times;16GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_60` 네이티브 `__hfma2` + cuBLAS | `69.1 / 99.7 / 107.7` | `316.3` | `409.4 / 408.6` | **453.8 tok/s** (`C=64` 정형) |
+| **V100 4×32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + 파이프라인 `sm_70` WMMA + `B=16` DFlash2 | 169.6 / 474.3 / **625.1** | 2,036.8 | 1,780.4 / 2,472.3 | **2,737.0 tok/s** (`C=64` 정형) |
+| **V100 4×32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-랭크 분산 배치 DFlash2 | 106.2 / 108.0 / **155.3** | **623.7** | 433.5 / 594.6 | **623.7 tok/s** (`C=16` 정형) |
+| **P100 4×16GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_60` 네이티브 `__hfma2` + cuBLAS | 69.1 / 99.7 / **107.7** | 316.3 | 409.4 / 408.6 | **453.8 tok/s** (`C=64` 정형) |
 
 ### 장문 프리필 및 무손실 `T=0.7` 샘플링
 
@@ -124,11 +124,11 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 
 | 항목 | 측정 범위 | 실측 수치 | 비고 |
 | --- | --- | ---: | --- |
-| **콜드 프리필 `4K` / `16K` / `32K`** | `2&times; V100` (`TP2`) | **`4,698` / `5,296` / `4,698` tok/s** | `0.865s` (4K) &middot; `3.144s` (16K) &middot; `6.900s` (32K, `14.45s` 대비 **2.09&times;**) |
-| **웜 `32K` 프리픽스 캐시 히트** | `2&times; V100` (`TP2`) | **`62.4 ms` TTFT** | GPU 연속 패킹 KV gather/scatter (콜드 대비 **115&times;**, 비트 일치) |
-| **멀티턴 `32K` 부분 히트** | `2&times; V100` (`TP2`) | **`846 ms` TTFT** | 캐시된 32K 프리픽스 뒤 턴2 접미 처리 |
-| **무손실 `T=0.7` (`top_p=0.9`) `C=1`** | `2&times; V100` (`TP2`) | **평균 `386.7` / 피크 `587.3` tok/s** | 8종 벤치마크 (비투기 `134.4 tok/s` 대비 **2.88&times;**, 시드 다양성 `3/3`) |
-| **무손실 `T=0.7` 배치 `C=32` / `C=64`** | `4&times; V100` (`TP2x2`) | **`1,671.6` (산문) / `2,031.8` (정형) tok/s** | `T=0.0` 대비 `93.9%–96.9%` 유지 &middot; `T=0.0`/`0.7` 혼합 `C=32`: **`1,600.7 tok/s`** |
+| **콜드 프리필 `4K` / `16K` / `32K`** | `2× V100` (`TP2`) | **`4,698` / `5,296` / `4,698` tok/s** | 4,064t `0.865s` · 16,650t `3.144s` · 32,418t `6.900s` (`14.45s` 대비 **2.09×**) |
+| **웜 `32K` 프리픽스 캐시 히트** | `2× V100` (`TP2`) | **`62.4 ms` TTFT** | GPU 연속 패킹 KV gather/scatter (콜드 대비 **115×**, 비트 일치) |
+| **멀티턴 `32K` 부분 히트** | `2× V100` (`TP2`) | **`846 ms` TTFT** | 캐시된 32K 프리픽스 뒤 턴2 접미 처리 |
+| **무손실 `T=0.7` (`top_p=0.9`) `C=1`** | `2× V100` (`TP2`) | **평균 `386.7` / 피크 `587.3` tok/s** | 8종 벤치마크 (비투기 `134.4 tok/s` 대비 **2.88×**, 시드 다양성 `3/3`) |
+| **무손실 `T=0.7` 배치 `C=32` / `C=64`** | `4× V100` (`TP2x2`) | **`1,671.6` (산문) / `2,031.8` (정형) tok/s** | 동일 조건 `T=0.0`(`1,780.4`/`2,097.2`) 대비 `93.9%–96.9%` · 혼합 `C=32`: **`1,600.7 tok/s`** |
 
 > **측정 조건 공개**: V100 실측은 **Tesla V100 SXM2 32GB (300W 전력 제한, 1012 MHz HBM2 OC)** 환경이며(기본 HBM2 클럭 877 MHz), P100 실측은 **Tesla P100 PCIe 16GB (1328 MHz)** 환경입니다. 모든 수치는 클라이언트 기준 OpenAI HTTP/SSE 전체 시간으로 측정했으며, 내장 CLI 벤치마크(`--gen-q35-tp2`, `--bench-fn-tp4`, `--bench-fn-long`)도 함께 제공합니다.
 
@@ -164,12 +164,12 @@ python3 cuda/tools/lucy_quant.py \
 
 전체 CLI 옵션과 환경변수는 `./rust/target/release/lucy-engine --help`로 확인할 수 있습니다.
 
-| 하드웨어 구성 | 빌드 프로필 | 모델 | 병렬 · 섬 구성 | 권장 옵션 |
+| 하드웨어 | 프로필 | 모델 | 병렬 구성 | 권장 옵션 |
 | --- | --- | --- | --- | --- |
-| **V100 SXM2 4&times;/8&times;32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4` / `TP4x2` | `--serve-fn`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
-| **V100 SXM2 4&times;/8&times;32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2x2` / `TP2x4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1` |
-| **V100 PCIe 2&times;/4&times;32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
-| **P100 PCIe 2&times;/4&times;16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
+| **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4` / `TP4x2` | `--serve-fn`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
+| **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2x2` / `TP2x4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1` |
+| **V100 PCIe 2×/4×32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
+| **P100 PCIe 2×/4×16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
 
 > DDIO AllReduce 지연을 최소화하려면 TP2 2장씩 같은 CPU 소켓(같은 PCIe 루트)에 배치하는 것을 권장합니다.
 

@@ -11,13 +11,13 @@
 </p>
 
 <p align="center">
-  <a href="#quickstart">Quickstart</a> &middot;
-  <a href="#live-benchmarks">Benchmarks</a> &middot;
-  <a href="#long-context-prefill--lossless-t07-sampling">Long Context &amp; T&gt;0</a> &middot;
-  <a href="#models--built-in-gpu-quantizer">Models &amp; Quantization</a> &middot;
-  <a href="#serving-profiles--smart-router">Serving</a> &middot;
-  <a href="#architecture">Architecture</a> &middot;
-  <a href="#latest-updates">Updates</a> &middot;
+  <a href="#latest-updates">Updates</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#live-benchmarks">Benchmarks</a> ·
+  <a href="#long-context-prefill--lossless-t07-sampling">Long Context &amp; T&gt;0</a> ·
+  <a href="#models--built-in-gpu-quantizer">Models &amp; Quantization</a> ·
+  <a href="#serving-profiles--smart-router">Serving</a> ·
+  <a href="#architecture">Architecture</a> ·
   <a href="README_KO.md"><b>한국어</b></a>
 </p>
 
@@ -25,15 +25,15 @@
 
 **Lucy Engine** is a pure-Rust + custom CUDA LLM inference engine built from scratch for legacy datacenter GPUs (**NVIDIA Tesla V100 `sm_70`** and **Tesla P100 `sm_60`**) — compiled into a single **3 MB native binary** with **zero Python or framework runtime overhead**.
 
-- **4&times; V100 32GB · Qwen4-35B-A3B (`TP2x2`)**: up to **`625.1 tok/s`** single-user (`C=1`), **`2,737.0 tok/s`** batched (`C=64` sJSON)
-- **4&times; V100 32GB · Qwen3.8-Flash-Next 125B (`TP4`)**: **`623.7 tok/s`** (`C=16`) with 4-rank sharded batched speculation
-- **4&times; P100 16GB · Qwen4-35B-A3B (`TP2x2`)**: **`453.8 tok/s`** (`C=64`) using native Pascal `sm_60` `__hfma2` kernels
-- **Long Context & Lossless `T=0.7`**: **`6.90 s`** cold 32K prefill (**2.09&times;** speedup), **`62.4 ms`** warm 32K prefix cache hit (**115&times;**, bit-exact), and **`386.7 tok/s` avg / `587.3 tok/s` peak** lossless `T=0.7` speculation (**2.88&times;** over non-speculative decoding)
+- **4× V100 32GB · Qwen4-35B-A3B (`TP2x2`)**: up to **`625.1 tok/s`** single-user (`C=1`), **`2,737.0 tok/s`** batched (`C=64` sJSON)
+- **4× V100 32GB · Qwen3.8-Flash-Next 125B (`TP4`)**: **`623.7 tok/s`** (`C=16`) with 4-rank sharded batched speculation
+- **4× P100 16GB · Qwen4-35B-A3B (`TP2x2`)**: **`453.8 tok/s`** (`C=64`) using native Pascal `sm_60` `__hfma2` kernels
+- **Long Context & Lossless `T=0.7`**: **`6.90 s`** cold 32K prefill (**2.09×** speedup), **`62.4 ms`** warm 32K prefix cache hit (**115×**, bit-exact), and **`386.7 tok/s` avg / `587.3 tok/s` peak** lossless `T=0.7` speculation (**2.88×** over non-speculative decoding)
 
 ## Latest Updates
 
-- **2026-12-15** — Ported **lossless `T > 0` speculative rejection sampling** (`C=1` & `C=2..32` batched/mixed-temperature) and **GPU-packed contiguous KV snapshot gather/scatter** (`62.4 ms` warm 32K restore) to both **35B TP2** and **125B TP4**, alongside **2.09&times; faster 32K cold prefill** kernels (`GQA V4b/Split-K`, `FITQ V3`, `GDN WY V2`).
-- **2026-12-15** — Landed register-pipelined `sm_70` W8A16 WMMA, zero-spill `FITQ 5.1bpw` MoE, read-only GDN verification, and 4-bucket `B=16` DFlash2 survival cutoff (**`625.1 tok/s` `C=1`**, **`2,737.0 tok/s` `C=64`** on 4&times; V100).
+- **2026-12-15** — Ported **lossless `T > 0` speculative rejection sampling** (`C=1` & `C=2..32` batched/mixed-temperature) and **GPU-packed contiguous KV snapshot gather/scatter** (`62.4 ms` warm 32K restore) to both **35B TP2** and **125B TP4**, alongside **2.09× faster 32K cold prefill** kernels (`GQA V4b/Split-K`, `FITQ V3`, `GDN WY V2`).
+- **2026-12-15** — Landed register-pipelined `sm_70` W8A16 WMMA, zero-spill `FITQ 5.1bpw` MoE, read-only GDN verification, and 4-bucket `B=16` DFlash2 survival cutoff (**`625.1 tok/s` `C=1`**, **`2,737.0 tok/s` `C=64`** on 4× V100).
 - **2026-12-14** — Added native Pascal `sm_60` `__hfma2` kernels for Tesla P100 (+50.9% throughput), per-request `thinking_token_budget` / `reasoning_effort` clamping across all backends & router, and 4-rank sharded batched DFlash2 for 125B.
 
 ## Quickstart
@@ -56,7 +56,7 @@ This compiles `cuda/build/libv100_sm70.so` and the standalone `rust/target/relea
 
 ### 2. Start the OpenAI-Compatible Server
 
-Standard AWQ safetensors work directly with no extra environment variables:
+Point `<model_dir>` to a standard Hugging Face AWQ safetensors directory (`config.json`, `tokenizer.json`, `model*.safetensors`) — no extra environment variables required:
 
 ```bash
 CUDA_MODULE_LOADING=EAGER ./rust/target/release/lucy-engine \
@@ -89,8 +89,8 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 | Capability | What It Gives You on V100 / P100 |
 | --- | --- |
 | **Zero-Python 3 MB Binary** | Starts cleanly without Python, Conda, or heavyweight containers. Native OpenAI HTTP/SSE server, built-in BPE tokenizer, `<think>` separation, tool calling, and JSON schema output. |
-| **Lossless `T > 0` Speculation** | Keeps **`2.88&times;`** single-user speed (`386.7` avg / `587.3` peak) and **`93.9%–96.9%`** of greedy batch speed at `T=0.7, top_p=0.9` with mathematically exact target distribution preservation — even in mixed `T=0.0`/`T=0.7` batches. |
-| **2&times; Faster Long-Context Prefill & 62 ms Warm Hit** | Cold 32K prefill cut from `14.45 s` to `6.90 s` (**2.09&times;**). Full-state RAM prefix cache (GQA KV + GDN recurrent + PLE) with GPU-packed contiguous gather/scatter restores 32K context in **`62.4 ms`**. |
+| **Lossless `T > 0` Speculation** | Keeps **`2.88×`** single-user speed (`386.7` avg / `587.3` peak) and **`93.9%–96.9%`** of greedy batch speed at `T=0.7, top_p=0.9` with mathematically exact target distribution preservation — even in mixed `T=0.0`/`T=0.7` batches. |
+| **2× Faster Long-Context Prefill & 62 ms Warm Hit** | Cold 32K prefill cut from `14.45 s` to `6.90 s` (**2.09×**). Full-state RAM prefix cache (GQA KV + GDN recurrent + PLE) with GPU-packed contiguous gather/scatter restores 32K context in **`62.4 ms`**. |
 | **Native Pascal `sm_60` `__hfma2`** | Tesla P100 lacks hardware `dp4a`. Lucy replaces emulated INT8 dot products with IEEE-754 half bit construction + native `__hfma2` and cuBLAS GEMM for **+50.9%** live throughput. |
 | **Per-Request Thinking Budget** | Enforce `thinking_token_budget` or `reasoning_effort` (`off`..`xhigh`) per request without breaking speculative boundaries, with `<think>` tokens excluded from answer `max_tokens`. |
 | **Multi-Island Smart Router** | Single `--serve-router` binary balances across 2-GPU / 4-GPU islands with prefix-affinity (HRW) routing, burst balancing, priority queuing, failover, and unlimited agentic read timeouts (`LUCY_ROUTER_READ_SECS=0`). |
@@ -110,13 +110,13 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 
 ![Lucy Engine v1.5 Live 4-GPU Benchmark Report](docs/lucy_v15_3way_report.png)
 
-All results below were measured end-to-end against live OpenAI HTTP/SSE endpoints (`0 NaN`, `0` corrupt outputs, `0` CUDA Xid) and normalized to a uniform **4-GPU basis** (8&times; V100 hosts scale linearly via `TP2x4` or `TP4x2`).
+All results below were measured end-to-end against live OpenAI HTTP/SSE endpoints (`0 NaN`, `0` corrupt outputs, `0` CUDA Xid) and normalized to a uniform **4-GPU basis** (8× V100 hosts scale linearly via `TP2x4` or `TP4x2`).
 
 | Configuration (4-GPU Basis) | Quantization / Kernel Path | `C=1` Prose / sJSON / Code Peak | `C=16` sJSON | `C=32` Prose / sJSON | Peak Aggregate |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **V100 4&times;32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + Pipelined `sm_70` WMMA + `B=16` DFlash2 | `169.6 / 474.3 / 625.1` | `2,036.8` | `1,780.4 / 2,472.3` | **2,737.0 tok/s** (`C=64` sJSON) |
-| **V100 4&times;32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-Rank Sharded Batched DFlash2 | `106.2 / 108.0 / 155.3` | **623.7** | `433.5 / 594.6` | **623.7 tok/s** (`C=16` sJSON) |
-| **P100 4&times;16GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_60` Native `__hfma2` + cuBLAS | `69.1 / 99.7 / 107.7` | `316.3` | `409.4 / 408.6` | **453.8 tok/s** (`C=64` sJSON) |
+| **V100 4×32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + Pipelined `sm_70` WMMA + `B=16` DFlash2 | 169.6 / 474.3 / **625.1** | 2,036.8 | 1,780.4 / 2,472.3 | **2,737.0 tok/s** (`C=64` sJSON) |
+| **V100 4×32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-Rank Sharded Batched DFlash2 | 106.2 / 108.0 / **155.3** | **623.7** | 433.5 / 594.6 | **623.7 tok/s** (`C=16` sJSON) |
+| **P100 4×16GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_60` Native `__hfma2` + cuBLAS | 69.1 / 99.7 / **107.7** | 316.3 | 409.4 / 408.6 | **453.8 tok/s** (`C=64` sJSON) |
 
 ### Long-Context Prefill & Lossless `T=0.7` Sampling
 
@@ -124,11 +124,11 @@ Measured on **V100 · Qwen4-35B-A3B (`FITQ 5.1bpw`)**:
 
 | Workload | Hardware Scope | Live Measurement | Notes |
 | --- | --- | ---: | --- |
-| **Cold Prefill `4K` / `16K` / `32K`** | `2&times; V100` (`TP2`) | **`4,698` / `5,296` / `4,698` tok/s** | `0.865s` (4K) &middot; `3.144s` (16K) &middot; `6.900s` (32K, **2.09&times;** vs `14.45s`) |
-| **Warm `32K` Prefix Cache Hit** | `2&times; V100` (`TP2`) | **`62.4 ms` TTFT** | GPU-packed contiguous KV gather/scatter (**115&times;** vs cold, bit-exact) |
-| **Multi-Turn `32K` Partial Hit** | `2&times; V100` (`TP2`) | **`846 ms` TTFT** | Turn-2 suffix append on cached 32K prefix |
-| **Lossless `T=0.7` (`top_p=0.9`) `C=1`** | `2&times; V100` (`TP2`) | **`386.7` avg / `587.3` peak tok/s** | 8-prompt suite (**2.88&times;** vs `134.4 tok/s` non-speculative; `3/3` seed diversity) |
-| **Lossless `T=0.7` Batched `C=32` / `C=64`** | `4&times; V100` (`TP2x2`) | **`1,671.6` (Prose) / `2,031.8` (sJSON) tok/s** | `93.9%–96.9%` of greedy `T=0.0`; mixed `T=0.0`/`0.7` `C=32`: **`1,600.7 tok/s`** |
+| **Cold Prefill `4K` / `16K` / `32K`** | `2× V100` (`TP2`) | **`4,698` / `5,296` / `4,698` tok/s** | 4,064t in `0.865s` · 16,650t in `3.144s` · 32,418t in `6.900s` (**2.09×** vs `14.45s`) |
+| **Warm `32K` Prefix Cache Hit** | `2× V100` (`TP2`) | **`62.4 ms` TTFT** | GPU-packed contiguous KV gather/scatter (**115×** vs cold, bit-exact) |
+| **Multi-Turn `32K` Partial Hit** | `2× V100` (`TP2`) | **`846 ms` TTFT** | Turn-2 suffix append on cached 32K prefix |
+| **Lossless `T=0.7` (`top_p=0.9`) `C=1`** | `2× V100` (`TP2`) | **`386.7` avg / `587.3` peak tok/s** | 8-prompt suite (**2.88×** vs `134.4 tok/s` non-speculative; `3/3` seed diversity) |
+| **Lossless `T=0.7` Batched `C=32` / `C=64`** | `4× V100` (`TP2x2`) | **`1,671.6` (Prose) / `2,031.8` (sJSON) tok/s** | `93.9%–96.9%` of paired `T=0.0` (`1,780.4` / `2,097.2`); mixed `T=0.0`/`0.7` `C=32`: **`1,600.7 tok/s`** |
 
 > **Test Conditions & Transparency**: V100 measurements were taken on **Tesla V100 SXM2 32GB** at **300W power limit** with **1012 MHz HBM2 OC** (vs 877 MHz default HBM2); P100 measurements were taken on **Tesla P100 PCIe 16GB** at **1328 MHz**. All serving numbers measure full client wall-clock throughput over OpenAI HTTP/SSE. Built-in CLI micro-benchmarks are included (`--gen-q35-tp2`, `--bench-fn-tp4`, `--bench-fn-long`).
 
@@ -166,10 +166,10 @@ Run `./rust/target/release/lucy-engine --help` to inspect all CLI modes and envi
 
 | Hardware Setup | Build Profile | Model | Parallelism | Key Environment Variables |
 | --- | --- | --- | --- | --- |
-| **V100 SXM2 4&times;/8&times;32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4` / `TP4x2` | `--serve-fn`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
-| **V100 SXM2 4&times;/8&times;32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2x2` / `TP2x4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1` |
-| **V100 PCIe 2&times;/4&times;32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
-| **P100 PCIe 2&times;/4&times;16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
+| **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4` / `TP4x2` | `--serve-fn`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
+| **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2x2` / `TP2x4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1` |
+| **V100 PCIe 2×/4×32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
+| **P100 PCIe 2×/4×16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
 
 > Place each 2-GPU TP2 pair on the same CPU socket / PCIe root for lowest DDIO AllReduce latency.
 
