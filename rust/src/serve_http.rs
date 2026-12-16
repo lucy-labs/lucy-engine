@@ -911,8 +911,11 @@ pub fn handle_openai_conn(
         return Ok(());
     }
     if method == "GET" && (path == "/health" || path == "/") {
+        let cfg_suffix = crate::config::active_runtime_config_json()
+            .map(|c| format!(",\"config\":{}", c))
+            .unwrap_or_default();
         let body = format!(
-            "{{\"status\":\"ok\",\"engine\":\"lucy-v1.5\",\"model\":\"{}\",\"features\":[\"tools\",\"reasoning_content\",\"thinking_token_budget\",\"reasoning_effort\",\"sampling_topk_topp\",\"grouped_dp4a_moe\"],\"active_slots\":{},\"queued_requests\":{},\"total_requests\":{},\"max_slots\":{},\"max_seq\":{},\"prefix_cache\":{{\"entries\":{},\"hits\":{},\"misses\":{},\"saved_tokens\":{},\"evictions\":{},\"used_bytes\":{},\"capacity_bytes\":{}}},\"kv_pool\":{{\"pages_used\":{},\"pages_total\":{},\"tokens_capacity\":{}}}}}",
+            "{{\"status\":\"ok\",\"engine\":\"lucy-v1.5\",\"model\":\"{}\",\"features\":[\"tools\",\"reasoning_content\",\"thinking_token_budget\",\"reasoning_effort\",\"sampling_topk_topp\",\"grouped_dp4a_moe\"],\"active_slots\":{},\"queued_requests\":{},\"total_requests\":{},\"max_slots\":{},\"max_seq\":{},\"prefix_cache\":{{\"entries\":{},\"hits\":{},\"misses\":{},\"saved_tokens\":{},\"evictions\":{},\"used_bytes\":{},\"capacity_bytes\":{}}},\"kv_pool\":{{\"pages_used\":{},\"pages_total\":{},\"tokens_capacity\":{}}}{}}}",
             json_escape(model_name),
             active_count.load(Ordering::Relaxed),
             queued_count.load(Ordering::Relaxed),
@@ -928,7 +931,8 @@ pub fn handle_openai_conn(
             prefix_metrics.capacity_bytes,
             kv_metrics.pages_used.load(Ordering::Relaxed),
             kv_metrics.pages_total,
-            kv_metrics.tokens_capacity
+            kv_metrics.tokens_capacity,
+            cfg_suffix
         );
         write_http_resp(&mut stream, "200 OK", "application/json", &body);
         return Ok(());

@@ -954,7 +954,7 @@ __global__ void sm70_p2p_reduce_hc_inject_uint4_kernel(
     const size_t flat_u4 = (size_t)m * H8 + v_idx;
     float bo[8] = {0,0,0,0,0,0,0,0};
     for (int r = 0; r < world_size; ++r) {
-        uint4 pv = __ldg(reinterpret_cast<const uint4*>(srcs[r]) + flat_u4);
+        uint4 pv = sm60_ld_cv_u4(reinterpret_cast<const uint4*>(srcs[r]) + flat_u4);
         const __half2* ph = reinterpret_cast<const __half2*>(&pv);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1022,12 +1022,42 @@ v100_status_t v100_sm70_nvlink_allreduce_hc_inject_vec_f16(
 ) {
     cudaStream_t cst = static_cast<cudaStream_t>(st);
     int bank = step_seq & 1;
-    sm70_p2p_barrier_kernel<<<1, 32, 0, cst>>>(local_flags, peer_flags, step_seq, rank, world_size);
     const __half* const* srcs = reinterpret_cast<const __half* const*>(bank == 0 ? peer_srcs_bank0 : peer_srcs_bank1);
     dim3 g(((H >> 3) + 255) / 256, M);
-    sm70_p2p_reduce_hc_inject_uint4_kernel<<<g, 256, 0, cst>>>(
-        srcs, (__half*)hyper_io, (const __half*)inject_raw, M, H, world_size);
-    sm70_p2p_barrier_kernel<<<1, 32, 0, cst>>>(local_flags + 2, peer_done_flags, step_seq, rank, world_size);
+    if (world_size <= 1) {
+        sm70_p2p_reduce_hc_inject_uint4_kernel<<<g, 256, 0, cst>>>(
+            srcs, (__half*)hyper_io, (const __half*)inject_raw, M, H, 1);
+    } else if (g_lucy_ddio_mode) {
+        const bool use_memops = lucy_can_use_stream_memops();
+        CUdeviceptr pf[4] = {0}, pdf[4] = {0};
+        if (use_memops) {
+            sm60_lookup_peer_ptrs(peer_flags, world_size, pf);
+            sm60_lookup_peer_ptrs(peer_done_flags, world_size, pdf);
+            cuStreamWriteValue32((CUstream)cst, (CUdeviceptr)(local_flags + bank), step_seq, CU_STREAM_WRITE_VALUE_DEFAULT);
+            for (int p = 0; p < world_size; ++p) {
+                if (p == rank) continue;
+                cuStreamWaitValue32((CUstream)cst, pf[p] + (size_t)bank * sizeof(uint32_t), step_seq, CU_STREAM_WAIT_VALUE_GEQ);
+            }
+        } else {
+            sm60_ddio_barrier_wtcv_kernel<<<1, 32, 0, cst>>>(local_flags, peer_flags, step_seq, bank, rank, world_size);
+        }
+        sm70_p2p_reduce_hc_inject_uint4_kernel<<<g, 256, 0, cst>>>(
+            srcs, (__half*)hyper_io, (const __half*)inject_raw, M, H, world_size);
+        if (use_memops) {
+            cuStreamWriteValue32((CUstream)cst, (CUdeviceptr)(local_flags + 2 + bank), step_seq, CU_STREAM_WRITE_VALUE_DEFAULT);
+            for (int p = 0; p < world_size; ++p) {
+                if (p == rank) continue;
+                cuStreamWaitValue32((CUstream)cst, pdf[p] + (size_t)bank * sizeof(uint32_t), step_seq, CU_STREAM_WAIT_VALUE_GEQ);
+            }
+        } else {
+            sm60_ddio_barrier_wtcv_kernel<<<1, 32, 0, cst>>>(local_flags + 2, peer_done_flags, step_seq, bank, rank, world_size);
+        }
+    } else {
+        sm70_p2p_barrier_kernel<<<1, 32, 0, cst>>>(local_flags, peer_flags, step_seq, rank, world_size);
+        sm70_p2p_reduce_hc_inject_uint4_kernel<<<g, 256, 0, cst>>>(
+            srcs, (__half*)hyper_io, (const __half*)inject_raw, M, H, world_size);
+        sm70_p2p_barrier_kernel<<<1, 32, 0, cst>>>(local_flags + 2, peer_done_flags, step_seq, rank, world_size);
+    }
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
 }
@@ -1618,7 +1648,7 @@ static __half* get_w8_deq_scratch(size_t bytes) {
 }
 
 
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
 static float* s_w8_wmma_sk_buf[8] = {nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr};
 static float* get_w8_wmma_sk_buf(cudaStream_t cst) {
     int dev = 0; cudaGetDevice(&dev);
@@ -2308,7 +2338,7 @@ v100_status_t v100_sm70_w8a16_linear_f16(
     int32_t M, int32_t N, int32_t K, void* st
 ) {
     cudaStream_t cst = static_cast<cudaStream_t>(st);
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
     if (M == 8 && N >= 2048 && (K & 63) == 0) {
         sm70_w8a16_wmma_m16_kernel<false><<<dim3((N + 31) >> 5, 1), 128, 0, cst>>>(
             (const __half*)x_f16, (const int8_t*)w_i8, (const __half*)w_sc, (__half*)y_f16, M, N, K, 1);
@@ -2316,7 +2346,7 @@ v100_status_t v100_sm70_w8a16_linear_f16(
     }
 #endif
     if (M > 8) {
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
         if (M <= 512 && N <= 8 && (K & 7) == 0) {
             int32_t off = 0;
             while (off < M) {
@@ -2454,7 +2484,7 @@ v100_status_t v100_sm70_w8a16_shared_gate_up_swiglu_multim_f16(
     const void* x, const void* wg_i8, const void* wg_sc, const void* wu_i8, const void* wu_sc, void* out, int32_t M, int32_t N, int32_t K, void* st
 ) {
     cudaStream_t cst = static_cast<cudaStream_t>(st);
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
     if (M >= 9 && M <= 64 && (K & 63) == 0) {
         dim3 gw((N + 15) >> 4, (M + 15) >> 4);
         sm70_w8a16_shared_gu_swiglu_wmma16_kernel<<<gw, 128, 0, cst>>>(
@@ -2483,7 +2513,7 @@ v100_status_t v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(
     const void* gs_w, void* out, void* gs_out, int32_t M, int32_t N, int32_t K, void* st
 ) {
     cudaStream_t cst = static_cast<cudaStream_t>(st);
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
     if (M >= 8 && M <= 64 && N <= 512 && (K & 63) == 0 && K >= 1024) {
         float* part = get_sh_gu_sk_buf(cst);
         if (part) {

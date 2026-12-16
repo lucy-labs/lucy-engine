@@ -62,6 +62,7 @@ All recordings below are strict **1× real-time** playback from unedited SSE tim
 
 ## Latest Updates
 
+- **2026-12-17** — Added unified **`lucy-engine serve`** CLI with automatic GPU/VRAM/RAM/NVLink hardware planning (`--plan`, `--dry-run`, `--profile auto|speed|low-vram|pcie`), locked TOML round-trip (`--emit-config` / `--config`), 64-variable **`--check-env`** typo audit, and `/health` `"config"` snapshot; **multi-arch builds** (`./build.sh auto`, `sm_70..sm_90` 33 MB `fatbin`, `sm_60+sm_61` 8.4 MB `pascal` fatbin); **single-GPU `--serve-q35-tp1`** with hybrid GPU / Pinned Host-RAM MoE offloading (`5.2 GiB` VRAM at `0/40` GPU MoE, up to **`184.0 tok/s`** single-V100 with `DFlash2`); and runtime **PCIe DDIO Zero-Copy AllReduce** fallback (`sm_70+` system-scope `release/acquire`, **`113.1 tok/s`** on 2× V100 TP2).
 - **2026-12-16** — Added configurable **`LUCY_DF_SNAP_MAX`** (`1..=2048`, default `512`) so warm prefix-cache hits restore up to the full `2,048`-token `DFlash2` drafter context (**+7.7% to +11.5%** `C=1` and **+19.9%** `C=8` throughput on `1K–2.4K` warm prompts, `0 MiB` extra GPU VRAM), and added three strict **1× real-time live demos** (`636.1 tok/s` structured JSON extraction, `280.5 tok/s` animated SVG+JS, `286.0 tok/s` Canvas physics).
 
 - **2026-12-15** — Ported **lossless `T > 0` speculative rejection sampling** (`C=1` & `C=2..32` batched/mixed-temperature) and **GPU-packed contiguous KV snapshot gather/scatter** (`62.4 ms` warm 32K restore) to both **35B TP2** and **125B TP4**, alongside **2.09× faster 32K cold prefill** kernels (`GQA V4b/Split-K`, `FITQ V3`, `GDN WY V2`).
@@ -78,24 +79,41 @@ All recordings below are strict **1× real-time** playback from unedited SSE tim
 git clone https://github.com/lucy-labs/lucy-engine.git
 cd lucy-engine
 
-# Pick the profile matching your GPUs & interconnect:
-./build.sh v100-nvlink   # Tesla V100 SXM2 / NVLink (sm_70)
-# ./build.sh v100-pcie   # Tesla V100 PCIe without NVLink (sm_70 + PCIe DDIO)
-# ./build.sh p100        # Tesla P100 PCIe (sm_60 native __hfma2 + PCIe DDIO)
+# Auto-detect local GPU architecture & NVLink/PCIe topology (sm_60..sm_90):
+./build.sh auto
+
+# Or build portable multi-arch fatbins / explicit hardware profiles:
+# ./build.sh fatbin        # Portable Volta..Hopper (sm_70..sm_90 + PTX, runtime NVLink/DDIO)
+# ./build.sh pascal        # Portable Pascal (sm_60 P100 __hfma2 + sm_61 P40/1080Ti dp4a)
+# ./build.sh v100-nvlink   # Tesla V100 SXM2 / NVLink (sm_70)
+# ./build.sh v100-pcie     # Tesla V100 PCIe without NVLink (sm_70 + PCIe DDIO)
+# ./build.sh p100          # Tesla P100 PCIe (sm_60 native __hfma2 + PCIe DDIO)
 ```
 
 This compiles `cuda/build/libv100_sm70.so` and the standalone `rust/target/release/lucy-engine` binary (~3 MB) with `rpath` linked automatically.
 
 ### 2. Start the OpenAI-Compatible Server
 
-Point `<model_dir>` to a standard Hugging Face AWQ safetensors directory (`config.json`, `tokenizer.json`, `model*.safetensors`) — no extra environment variables required:
+Point `<model_dir>` to a standard Hugging Face AWQ safetensors directory (`config.json`, `tokenizer.json`, `model*.safetensors`) — `serve` automatically probes GPUs, VRAM, host RAM, and NVLink/PCIe pairs:
 
 ```bash
+# Inspect the auto-selected TP, MoE GPU/Host-RAM split, KV budget, and interconnect:
+./rust/target/release/lucy-engine serve ./models/qwen4-35b-a3b-awq --plan
+
+# Launch with zero extra environment variables (auto TP1/TP2/TP4 + NVLink/PCIe DDIO):
 CUDA_MODULE_LOADING=EAGER ./rust/target/release/lucy-engine \
-  --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18090 32 131072 lucy-qwen4-35b-a3b-tp2
+  serve ./models/qwen4-35b-a3b-awq --bind 0.0.0.0:18090
+
+# Lock a reproducible TOML deployment config (CLI > TOML > Env > Auto):
+./rust/target/release/lucy-engine serve ./models/qwen4-35b-a3b-awq \
+  --gpus 0,1 --profile pcie --emit-config lucy.toml
+CUDA_MODULE_LOADING=EAGER ./rust/target/release/lucy-engine serve --config lucy.toml
+
+# Audit LUCY_* environment variables for typos before deployment:
+./rust/target/release/lucy-engine --check-env
 ```
 
-> For maximum benchmark throughput, add optional `FITQ 5.1bpw` / `Lucy-VQ` quantized MoE weights and a `DFlash2` drafter (see [Models & Built-in GPU Quantizer](#models--built-in-gpu-quantizer) and [Serving Profiles](#serving-profiles--smart-router)).
+> All legacy flags (`--serve-q35-tp2`, `--serve-q35-tp1`, `--serve-fn`, `--serve-router`) remain 100% supported. For maximum throughput, pass `--fitq-dir` / `--drafter` (or `LUCY_FITQ_GGUF_DIR` / `LUCY_DFLASH2_DIR`; see [Models & Built-in GPU Quantizer](#models--built-in-gpu-quantizer) and [Serving Profiles](#serving-profiles--smart-router)).
 
 ### 3. Verify with `curl`
 
@@ -162,6 +180,20 @@ Measured on **V100 · Qwen4-35B-A3B (`FITQ 5.1bpw`)**:
 | **Lossless `T=0.7` (`top_p=0.9`) `C=1`** | `2× V100` (`TP2`) | **`386.7` avg / `587.3` peak tok/s** | 8-prompt suite (**2.88×** vs `134.4 tok/s` non-speculative; `3/3` seed diversity) |
 | **Lossless `T=0.7` Batched `C=32` / `C=64`** | `4× V100` (`TP2x2`) | **`1,671.6` (Prose) / `2,031.8` (sJSON) tok/s** | `93.9%–96.9%` of paired `T=0.0` (`1,780.4` / `2,097.2`); mixed `T=0.0`/`0.7` `C=32`: **`1,600.7 tok/s`** |
 
+### Single-GPU (`TP1`), Hybrid Host-RAM Offload & PCIe DDIO
+
+Measured live on **Tesla V100 32GB** with the portable `sm70plus` multi-arch fatbin (`0` bad outputs, `0` CUDA Xid; active config exposed via `/health` `"config"`):
+
+| Mode (`Qwen4-35B-A3B`) | MoE Split (GPU / Host RAM) | Measured VRAM | `C=1` Gen Speed | Notes |
+| --- | --- | ---: | ---: | --- |
+| **`2× V100`** (`serve` Auto NVLink + `DFlash2 B=16`) | `40/40` GPU · `0` RAM | `20.4 GiB/GPU` | **`206.6 tok/s`** | `TTFT 66.7 ms`, auto `KV=7.5 GiB` |
+| **`1× V100`** (`TP1` FITQ + `DFlash2 B=16`) | `40/40` GPU · `0` RAM | `28.7 GiB` | **`184.0 tok/s`** | `TTFT 80.3 ms`, auto `KV=4.6 GiB` |
+| **`1× V100`** (`TP1` FITQ + MTP-3) | `40/40` GPU · `0` RAM | `29.2 GiB` | **`140.0–164.4 tok/s`** | `512`-tok warm hit `TTFT 37.6 ms` (`KV=5.6 GiB`) |
+| **`2× V100`** (`serve --config` `--profile pcie` DDIO) | `40/40` GPU · `0` RAM | `16.3 GiB/GPU` | **`113.1 tok/s`** | Runtime zero-copy pinned AllReduce (`KV=4.0 GiB`) |
+| **`1× V100`** (`TP1` Pure AWQ `W4A8-g128` Offload) | `16/40` GPU · `24` RAM | `12.3 GiB` | **`20.4 tok/s`** | Fits on `16 GB` GPU (`KV=2.0 GiB`) |
+| **`1× V100`** (`TP1` FITQ Hybrid Offload) | `16/40` GPU · `24` RAM | `14.1 GiB` | **`15.5–17.2 tok/s`** | Fits on `16 GB` GPU (`KV=2.0 GiB`) |
+| **`1× V100`** (`TP1` Full Host-RAM MoE Offload) | `0/40` GPU · `40` RAM | `5.2 GiB` | **`11.9 tok/s`** | Fits on `8 GB` GPU (`KV=1.0 GiB`) |
+
 > **Test Conditions & Transparency**: V100 measurements were taken on **Tesla V100 SXM2 32GB** at **300W power limit** with **1012 MHz HBM2 OC** (vs 877 MHz default HBM2); P100 measurements were taken on **Tesla P100 PCIe 16GB** at **1328 MHz**. All serving numbers measure full client wall-clock throughput over OpenAI HTTP/SSE. Built-in CLI micro-benchmarks are included (`--gen-q35-tp2`, `--bench-fn-tp4`, `--bench-fn-long`).
 
 ## Models & Built-in GPU Quantizer
@@ -201,9 +233,10 @@ Run `./rust/target/release/lucy-engine --help` to inspect all CLI modes and envi
 | **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4` / `TP4x2` | `--serve-fn`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
 | **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2x2` / `TP2x4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1`, `LUCY_DF_SNAP_MAX=2048` |
 | **V100 PCIe 2×/4×32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
-| **P100 PCIe 2×/4×16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
+| **P100 PCIe 2×/4×16GB** | `p100` / `pascal` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `serve --profile pcie` (or `--serve-q35-tp2`), `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
+| **Single GPU 1×8–32GB** | `auto` / `fatbin` / `pascal` | Qwen4-35B-A3B | `TP1` + Offload | `serve --gpus 0` (or `--serve-q35-tp1`), `LUCY_GPU_MOE_LAYERS=auto\|0..40`, optional `--profile low-vram` |
 
-> Place each 2-GPU TP2 pair on the same CPU socket / PCIe root for lowest DDIO AllReduce latency.
+> Place each 2-GPU TP2 pair on the same CPU socket / PCIe root for lowest DDIO AllReduce latency. For PCIe-only 4-GPU 125B hosts (`--serve-fn`), `serve --profile pcie` or `LUCY_FORCE_DDIO=1` enables the runtime 4-rank zero-copy DDIO fallback automatically.
 
 <details>
 <summary><b>Full Production Launch Commands (V100 125B, V100 35B, P100 35B, Smart Router)</b></summary>
@@ -254,7 +287,7 @@ LUCY_ROUTER_READ_SECS=0 ./rust/target/release/lucy-engine --serve-router 0.0.0.0
 
 ## Thinking Budget & Reasoning Effort Control
 
-All serving backends (`--serve-fn`, `--serve-q35`, `--serve-q35-tp2`) and `--serve-router` enforce per-request thinking limits with speculative-safe `</think>` clamping:
+All serving backends (`serve`, `--serve-fn`, `--serve-q35`, `--serve-q35-tp1`, `--serve-q35-tp2`) and `--serve-router` enforce per-request thinking limits with speculative-safe `</think>` clamping:
 
 - **JSON fields**: `thinking_token_budget` (`>= 0` or `-1` unlimited), `reasoning_effort` (`off`/`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), `enable_thinking`, `thinking: { type, budget_tokens }`, `reasoning: { effort }`, `output_config: { effort }`, and `chat_template_kwargs`.
 - **HTTP headers**: `X-Lucy-Thinking-Budget` and `X-Lucy-Reasoning-Effort` (responses emit `X-Lucy-Think-Budget`, `X-Lucy-Reasoning-Effort`, `X-Lucy-Think-Tokens`, `X-Lucy-Think-Forced`, plus `usage.completion_tokens_details.reasoning_tokens`).

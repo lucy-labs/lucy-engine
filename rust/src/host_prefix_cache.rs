@@ -47,12 +47,71 @@ pub struct HostPrefixConfig {
     pub stride_tokens: usize,
 }
 
+/// Reads Linux `/proc/meminfo` and returns `(mem_total_bytes, mem_available_bytes)`.
+pub fn detect_host_ram_bytes() -> Option<(u64, u64)> {
+    let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total_kb: Option<u64> = None;
+    let mut avail_kb: Option<u64> = None;
+    let mut free_kb: Option<u64> = None;
+    for line in txt.lines() {
+        let mut parts = line.split_whitespace();
+        let key = parts.next().unwrap_or("");
+        let val = parts.next().and_then(|s| s.parse::<u64>().ok());
+        match (key, val) {
+            ("MemTotal:", Some(v)) => total_kb = Some(v),
+            ("MemAvailable:", Some(v)) => avail_kb = Some(v),
+            ("MemFree:", Some(v)) => free_kb = Some(v),
+            _ => {}
+        }
+    }
+    let t = total_kb? * 1024;
+    let a = avail_kb.or(free_kb).unwrap_or(total_kb.unwrap_or(0)) * 1024;
+    Some((t, a))
+}
+
+/// Computes a safe default KV pool size (GiB) from GPU VRAM when `LUCY_KV_POOL_GB` is unset.
+pub fn resolve_kv_pool_gb(total_vram_gb: Option<f64>, model_vram_est_gb: f64, default_cap_gb: f64) -> (f64, bool) {
+    if let Ok(v) = std::env::var("LUCY_KV_POOL_GB") {
+        if let Ok(parsed) = v.trim().parse::<f64>() {
+            return (parsed.max(0.1), false);
+        }
+    }
+    if let Some(vram) = total_vram_gb {
+        let headroom = if vram <= 17.0 { 1.4 } else { 2.0 };
+        let raw = (vram - model_vram_est_gb - headroom).clamp(0.5, default_cap_gb);
+        let rounded = (raw * 10.0).floor() / 10.0;
+        (rounded.max(0.5), true)
+    } else {
+        (default_cap_gb, true)
+    }
+}
+
 impl HostPrefixConfig {
     pub fn from_env() -> Self {
-        let gb: u64 = std::env::var("LUCY_RAM_PREFIX_GB")
+        let gb: u64 = match std::env::var("LUCY_RAM_PREFIX_GB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(128);
+        {
+            Some(explicit) => explicit,
+            None => {
+                if let Some((total_b, avail_b)) = detect_host_ram_bytes() {
+                    let total_gb = total_b / (1024 * 1024 * 1024);
+                    let avail_gb = avail_b / (1024 * 1024 * 1024);
+                    let auto_gb = if avail_gb < 16 {
+                        0
+                    } else {
+                        (avail_gb / 4).clamp(4, 128)
+                    };
+                    eprintln!(
+                        "[Lucy HostPrefix] auto LUCY_RAM_PREFIX_GB={} GiB (host total={} GiB, avail={} GiB)",
+                        auto_gb, total_gb, avail_gb
+                    );
+                    auto_gb
+                } else {
+                    16
+                }
+            }
+        };
         let min_tokens: usize = std::env::var("LUCY_RAM_PREFIX_MIN_TOKENS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())

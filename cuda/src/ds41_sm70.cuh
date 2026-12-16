@@ -1,9 +1,68 @@
 /* === 23. LUCY DEEPSEEK-V4.1-FLASH (DS41, 748B-A16B) SM70 KERNELS ===
-   - Fused mHC Sinkhorn-Knopp (4x4 doubly-stochastic, 20 iters in registers!)
-   - 384-Expert Top-6 Router (norm + 1.5x scale)
-   - Clamped SwiGLU (per-layer clamp)
-   - Custom 3-bit g32 Packed Expert GEMV (10 weights per u32, for partial 3.2bpw quant)
-*/
+/*
+ * DeepSeek-V4.1-Flash-1214 (DS41) sm_70 Kernels + PTX Inline Assembly Helpers
+ *   - PTX bfe.u32 / lop3.b32 / prmt.b32 hardware bitfield & FP8/FP4/L2D3 unpackers
+ *   - Fused mHC Sinkhorn-Knopp (4x4 doubly-stochastic, 20 iters in registers!)
+ *   - 384-Expert Top-6 Router (norm + 1.5x scale)
+ *   - Clamped SwiGLU (per-layer clamp)
+ *   - Custom 3-bit g32 Packed Expert GEMV (10 weights per u32, PTX bfe.u32 accelerated)
+ */
+
+__device__ __forceinline__ uint32_t ptx_bfe_u32(uint32_t x, uint32_t bit_pos, uint32_t width) {
+    uint32_t out;
+    asm("bfe.u32 %0, %1, %2, %3;" : "=r"(out) : "r"(x), "r"(bit_pos), "r"(width));
+    return out;
+}
+
+template <int IMM>
+__device__ __forceinline__ uint32_t ptx_lop3_b32(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t out;
+    asm("lop3.b32 %0, %1, %2, %3, %4;" : "=r"(out) : "r"(a), "r"(b), "r"(c), "n"(IMM));
+    return out;
+}
+
+__device__ __forceinline__ uint32_t ptx_prmt_b32(uint32_t lo, uint32_t hi, uint32_t sel) {
+    uint32_t out;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(lo), "r"(hi), "r"(sel));
+    return out;
+}
+
+/* PTX L2D3 6-bit x 4 hardware bitfield unpack (24 bits -> 4 codebook indices 0..63) */
+__device__ __forceinline__ void ptx_l2d3_unpack4_6bit(
+    uint32_t pack24, uint32_t& i0, uint32_t& i1, uint32_t& i2, uint32_t& i3
+) {
+    i0 = ptx_bfe_u32(pack24, 0,  6);
+    i1 = ptx_bfe_u32(pack24, 6,  6);
+    i2 = ptx_bfe_u32(pack24, 12, 6);
+    i3 = ptx_bfe_u32(pack24, 18, 6);
+}
+
+/* PTX FP8 E4M3 (bias=7) x2 -> __half2 (bias=15) via prmt.b32 + lop3.b32 */
+__device__ __forceinline__ __half2 ptx_fp8_e4m3_to_f16x2(uint16_t two_fp8) {
+    /* Spread 2 bytes [b1, b0] into upper byte of each 16-bit lane: [b1, 0, b0, 0] */
+    uint32_t raw  = ptx_prmt_b32((uint32_t)two_fp8, 0u, 0x1404u);
+    uint32_t sign = ptx_lop3_b32<0xC0>(raw, 0x80008000u, 0u);
+    uint32_t body = ptx_lop3_b32<0xC0>(raw, 0x7F007F00u, 0u);
+    /* Shift exponent+mantissa right by 1 into FP16 positions and add bias diff (8 << 10 = 0x2000) */
+    uint32_t f16  = ptx_lop3_b32<0xFC>(sign, (body >> 1), 0u);
+    /* Zero-safe bias adjustment per lane */
+    uint32_t lo = (body & 0x7F00u) ? ((f16 & 0xFFFFu) + 0x2000u) : (sign & 0x8000u);
+    uint32_t hi = (body & 0x7F000000u) ? (((f16 >> 16) & 0xFFFFu) + 0x2000u) : ((sign >> 16) & 0x8000u);
+    uint32_t packed = ptx_prmt_b32(lo, hi, 0x5410u);
+    return *reinterpret_cast<const __half2*>(&packed);
+}
+
+/* PTX FP4 E2M1 x2 -> __half2 via bfe.u32 + register LUT */
+__device__ __forceinline__ __half2 ptx_fp4_e2m1_to_f16x2(uint8_t two_fp4) {
+    static constexpr uint16_t kFp4Lut[16] = {
+        0x0000, 0x3800, 0x3C00, 0x3E00, 0x4000, 0x4200, 0x4400, 0x4600,
+        0x8000, 0xB800, 0xBC00, 0xBE00, 0xC000, 0xC200, 0xC400, 0xC600
+    };
+    uint32_t lo = kFp4Lut[ptx_bfe_u32((uint32_t)two_fp4, 0, 4)];
+    uint32_t hi = kFp4Lut[ptx_bfe_u32((uint32_t)two_fp4, 4, 4)];
+    uint32_t packed = ptx_prmt_b32(lo, hi, 0x5410u);
+    return *reinterpret_cast<const __half2*>(&packed);
+}
 
 __global__ void sm70_ds41_mhc_sinkhorn_mix_kernel(
     const __half* __restrict__ hyper_in,  /* [M, 4, H] */
@@ -139,7 +198,7 @@ __global__ void sm70_ds41_q3_g32_gemv_kernel(
             int32_t k = k0 + j;
             if (k < K) {
                 int32_t g = k >> 5;
-                float q = (float)((pack >> (j * 3)) & 0x7u);
+                float q = (float)ptx_bfe_u32(pack, (uint32_t)(j * 3), 3u);
                 float sc = __half2float(__ldg(&srow[g]));
                 float zp = __half2float(__ldg(&zrow[g]));
                 acc = fmaf(__half2float(__ldg(&x[k])), (q - zp) * sc, acc);

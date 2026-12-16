@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #pragma once
 #include <cuda_fp16.h>
 #include <stdint.h>
@@ -70,14 +71,20 @@ __device__ __forceinline__ __half atomicAdd(__half* address, __half val) {
 #endif
 
 __device__ __forceinline__ void sm60_st_wt_u32(volatile uint32_t* p, uint32_t v) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#elif defined(__CUDA_ARCH__)
     asm volatile("st.global.wt.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
 #else
     *p = v;
 #endif
 }
 __device__ __forceinline__ uint32_t sm60_ld_cv_u32(const volatile uint32_t* p) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint32_t v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#elif defined(__CUDA_ARCH__)
     uint32_t v;
     asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
@@ -106,14 +113,22 @@ __global__ void sm60_ddio_allreduce_fused_small_kernel(
 ) {
     const int tid = threadIdx.x;
     if (tid == 0) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
         __threadfence_system();
-        sm60_st_wt_u32(local_flags + bank, seq); __threadfence_system();
+#endif
+        sm60_st_wt_u32(local_flags + bank, seq);
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
+        __threadfence_system();
+#endif
         for (int p = 0; p < world_size; ++p) {
             if (p == rank) continue;
             const uint32_t* pf = peer_flags[p] + bank;
-            while (sm60_ld_cv_u32(pf) < seq) {}
+            uint32_t v;
+            do { v = sm60_ld_cv_u32(pf); } while (v < seq);
         }
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
         __threadfence_system();
+#endif
     }
     __syncthreads();
     const uint4* s0 = reinterpret_cast<const uint4*>(peer_srcs[0]);
@@ -139,14 +154,22 @@ __global__ void sm60_ddio_allreduce_fused_small_kernel(
     }
     __syncthreads();
     if (tid == 0) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
         __threadfence_system();
-        sm60_st_wt_u32(local_flags + 2 + bank, seq); __threadfence_system();
+#endif
+        sm60_st_wt_u32(local_flags + 2 + bank, seq);
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
+        __threadfence_system();
+#endif
         for (int p = 0; p < world_size; ++p) {
             if (p == rank) continue;
             const uint32_t* pdf = peer_done_flags[p] + bank;
-            while (sm60_ld_cv_u32(pdf) < seq) {}
+            uint32_t v;
+            do { v = sm60_ld_cv_u32(pdf); } while (v < seq);
         }
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
         __threadfence_system();
+#endif
     }
 }
 
@@ -156,14 +179,77 @@ __global__ void sm60_ddio_barrier_wtcv_kernel(
     uint32_t seq, int32_t bank, int32_t rank, int32_t world_size
 ) {
     if (threadIdx.x == 0) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
         __threadfence_system();
-        sm60_st_wt_u32(local_flags + bank, seq); __threadfence_system();
+#endif
+        sm60_st_wt_u32(local_flags + bank, seq);
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
+        __threadfence_system();
+#endif
         for (int p = 0; p < world_size; ++p) {
             if (p == rank) continue;
             const uint32_t* pf = peer_flags[p] + bank;
-            while (sm60_ld_cv_u32(pf) < seq) {}
+            uint32_t v;
+            do { v = sm60_ld_cv_u32(pf); } while (v < seq);
         }
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
         __threadfence_system();
+#endif
+    }
+}
+
+__global__ void sm60_ddio_graph_arrive_wtcv_kernel(
+    uint32_t* __restrict__ local_flags,
+    uint32_t* const* __restrict__ peer_flags,
+    const uint32_t* __restrict__ d_ar_seq,
+    int32_t bank, int32_t rank, int32_t world_size
+) {
+    if (threadIdx.x == 0) {
+        uint32_t seq = *d_ar_seq;
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
+        __threadfence_system();
+#endif
+        sm60_st_wt_u32(local_flags + bank, seq);
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
+        __threadfence_system();
+#endif
+        for (int p = 0; p < world_size; ++p) {
+            if (p == rank) continue;
+            const uint32_t* pf = peer_flags[p] + bank;
+            uint32_t v;
+            do { v = sm60_ld_cv_u32(pf); } while (v < seq);
+        }
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
+        __threadfence_system();
+#endif
+    }
+}
+
+__global__ void sm60_ddio_graph_done_wtcv_kernel(
+    uint32_t* __restrict__ local_flags,
+    uint32_t* const* __restrict__ peer_done_flags,
+    uint32_t* __restrict__ d_ar_seq,
+    int32_t bank, int32_t rank, int32_t world_size
+) {
+    if (threadIdx.x == 0) {
+        uint32_t seq = *d_ar_seq;
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
+        __threadfence_system();
+#endif
+        sm60_st_wt_u32(local_flags + 2 + bank, seq);
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
+        __threadfence_system();
+#endif
+        for (int p = 0; p < world_size; ++p) {
+            if (p == rank) continue;
+            const uint32_t* pdf = peer_done_flags[p] + bank;
+            uint32_t v;
+            do { v = sm60_ld_cv_u32(pdf); } while (v < seq);
+        }
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 700)
+        __threadfence_system();
+#endif
+        *d_ar_seq = seq + 1;
     }
 }
 
@@ -241,10 +327,76 @@ static inline int lucy_dbg_chk_err(const char* fn) {
     return (e == cudaSuccess) ? 0 : -1;
 }
 
+static std::mutex g_lucy_peer_ptr_mu;
+#if defined(LUCY_TARGET_SM60) || defined(LUCY_PCIE_DDIO)
+static int g_lucy_ddio_mode = 1;
+#else
+static int g_lucy_ddio_mode = 0;
+#endif
+
+static inline bool lucy_can_use_stream_memops() {
+    static int s_cached[16] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    static int s_force_off = -1;
+    if (s_force_off < 0) {
+        const char* env = getenv("LUCY_DDIO_NO_MEMOPS");
+        s_force_off = (env && env[0] == '1') ? 1 : 0;
+    }
+    if (s_force_off) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    if (s_cached[dev] >= 0) return s_cached[dev] != 0;
+    std::lock_guard<std::mutex> lk(g_lucy_peer_ptr_mu);
+    if (s_cached[dev] >= 0) return s_cached[dev] != 0;
+    cuInit(0);
+    int attr = 0;
+    CUdevice cu_dev = 0;
+    bool ok = false;
+    if (cuDeviceGet(&cu_dev, dev) == CUDA_SUCCESS) {
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 11070)
+        if (cuDeviceGetAttribute(&attr, CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1, cu_dev) == CUDA_SUCCESS && attr != 0) {
+            ok = true;
+        }
+#else
+        if (cuDeviceGetAttribute(&attr, CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS, cu_dev) == CUDA_SUCCESS && attr != 0) {
+            ok = true;
+        }
+#endif
+    }
+    if (ok) {
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+        cudaThreadExchangeStreamCaptureMode(&mode);
+        void* h = nullptr;
+        void* d = nullptr;
+        cudaStream_t probe_st = nullptr;
+        if (cudaHostAlloc(&h, 64, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess
+            && cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess
+            && cudaStreamCreateWithFlags(&probe_st, cudaStreamNonBlocking) == cudaSuccess) {
+            CUresult r1 = cuStreamWriteValue32((CUstream)probe_st, (CUdeviceptr)d, 0x5A5Au, CU_STREAM_WRITE_VALUE_DEFAULT);
+            CUresult r2 = (r1 == CUDA_SUCCESS)
+                ? cuStreamWaitValue32((CUstream)probe_st, (CUdeviceptr)d, 0x5A5Au, CU_STREAM_WAIT_VALUE_GEQ)
+                : r1;
+            if (r2 == CUDA_SUCCESS) {
+                cudaStreamSynchronize(probe_st);
+                ok = (*(volatile uint32_t*)h == 0x5A5Au);
+            } else {
+                ok = false;
+            }
+        } else {
+            ok = false;
+        }
+        if (probe_st) cudaStreamDestroy(probe_st);
+        if (h) cudaFreeHost(h);
+        cudaThreadExchangeStreamCaptureMode(&mode);
+    }
+    s_cached[dev] = ok ? 1 : 0;
+    return ok;
+}
+
 static inline void sm60_lookup_peer_ptrs(uint32_t* const* d_arr, int world_size, CUdeviceptr out[4]) {
     struct Entry { const void* key; CUdeviceptr vals[4]; };
-    static Entry s_cache[32];
+    static Entry s_cache[64];
     static int s_count = 0;
+    std::lock_guard<std::mutex> lk(g_lucy_peer_ptr_mu);
     for (int i = 0; i < s_count; ++i) {
         if (s_cache[i].key == (const void*)d_arr) {
             for (int p = 0; p < world_size && p < 4; ++p) out[p] = s_cache[i].vals[p];
@@ -257,7 +409,7 @@ static inline void sm60_lookup_peer_ptrs(uint32_t* const* d_arr, int world_size,
     cudaMemcpy(h_tmp, d_arr, (size_t)world_size * sizeof(uint32_t*), cudaMemcpyDeviceToHost);
     cudaThreadExchangeStreamCaptureMode(&mode);
     for (int p = 0; p < world_size && p < 4; ++p) out[p] = (CUdeviceptr)h_tmp[p];
-    if (s_count < 32) {
+    if (s_count < 64) {
         s_cache[s_count].key = (const void*)d_arr;
         for (int p = 0; p < 4; ++p) s_cache[s_count].vals[p] = (p < world_size) ? out[p] : 0;
         ++s_count;
@@ -265,21 +417,89 @@ static inline void sm60_lookup_peer_ptrs(uint32_t* const* d_arr, int world_size,
 }
 
 static inline void sm60_hw_sysmem_flush(cudaStream_t st) {
+    if (!lucy_can_use_stream_memops()) return;
     static CUdeviceptr s_dummy[8] = {0};
     int dev = 0; cudaGetDevice(&dev);
     if (dev < 0 || dev >= 8) dev = 0;
     if (!s_dummy[dev]) {
-        void* h = nullptr;
-        if (cudaHostAlloc(&h, 64, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
-            void* d = nullptr;
-            if (cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess) s_dummy[dev] = (CUdeviceptr)d;
+        std::lock_guard<std::mutex> lk(g_lucy_peer_ptr_mu);
+        if (!s_dummy[dev]) {
+            void* h = nullptr;
+            if (cudaHostAlloc(&h, 64, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+                void* d = nullptr;
+                if (cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess) s_dummy[dev] = (CUdeviceptr)d;
+            }
         }
     }
     if (s_dummy[dev]) {
         cuStreamWriteValue32((CUstream)st, s_dummy[dev], 1u, CU_STREAM_WRITE_VALUE_DEFAULT);
     }
 }
+
+__global__ void lucy_add_f16_inplace_kernel(
+    __half* __restrict__ dst,
+    const __half* __restrict__ src,
+    int32_t num_elems
+) {
+    int32_t idx2 = blockIdx.x * blockDim.x + threadIdx.x;
+    int32_t n2 = num_elems >> 1;
+    if (idx2 < n2) {
+        __half2* d2 = reinterpret_cast<__half2*>(dst);
+        const __half2* s2 = reinterpret_cast<const __half2*>(src);
+        float2 df = __half22float2(d2[idx2]);
+        float2 sf = __half22float2(s2[idx2]);
+        d2[idx2] = __floats2half2_rn(df.x + sf.x, df.y + sf.y);
+    } else if ((num_elems & 1) && idx2 == n2) {
+        int32_t last = num_elems - 1;
+        dst[last] = __float2half(__half2float(dst[last]) + __half2float(src[last]));
+    }
+}
+
 extern "C" {
+void v100_sm70_set_ddio_mode(int enabled) {
+    g_lucy_ddio_mode = enabled ? 1 : 0;
+}
+int v100_sm70_get_ddio_mode() {
+    return g_lucy_ddio_mode;
+}
+int v100_sm70_can_use_stream_memops() {
+    return lucy_can_use_stream_memops() ? 1 : 0;
+}
+int v100_sm70_device_info(int dev, int* cc_major, int* cc_minor, uint64_t* total_bytes, uint64_t* free_bytes) {
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return -1;
+    if (cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return -1;
+    if (cc_major) *cc_major = major;
+    if (cc_minor) *cc_minor = minor;
+    int prev_dev = -1;
+    cudaGetDevice(&prev_dev);
+    if (cudaSetDevice(dev) != cudaSuccess) return -1;
+    size_t f = 0, t = 0;
+    cudaError_t err = cudaMemGetInfo(&f, &t);
+    if (prev_dev >= 0 && prev_dev != dev) cudaSetDevice(prev_dev);
+    if (err != cudaSuccess) return -1;
+    if (total_bytes) *total_bytes = (uint64_t)t;
+    if (free_bytes) *free_bytes = (uint64_t)f;
+    return 0;
+}
+void* v100_sm70_alloc_pinned_host(size_t bytes) {
+    if (bytes == 0) bytes = 64;
+    void* h_ptr = nullptr;
+    if (cudaHostAlloc(&h_ptr, bytes, cudaHostAllocPortable) != cudaSuccess) return nullptr;
+    return h_ptr;
+}
+int v100_sm70_free_pinned_host(void* h_ptr) {
+    if (!h_ptr) return 0;
+    return (cudaFreeHost(h_ptr) == cudaSuccess) ? 0 : -1;
+}
+int v100_sm70_add_f16_inplace(void* dst_f16, const void* src_f16, int32_t num_elems, void* st) {
+    if (num_elems <= 0) return 0;
+    int32_t n2 = (num_elems + 1) >> 1;
+    int blocks = (n2 + 255) / 256;
+    lucy_add_f16_inplace_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(st)>>>(
+        (__half*)dst_f16, (const __half*)src_f16, num_elems);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
 int v100_sm70_can_access_peer(int dev_a, int dev_b) {
     int can = 0;
     if (cudaDeviceCanAccessPeer(&can, dev_a, dev_b) != cudaSuccess) return 0;

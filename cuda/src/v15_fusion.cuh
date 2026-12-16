@@ -352,7 +352,7 @@ static float* get_hc_sk_scratch(cudaStream_t cst) {
 }
 
 
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
 template <int SK>
 __global__ void __launch_bounds__(128, 6)
 sm70_v15_w8a16_hc_down_silu_inj_wmma16_sk_kernel(
@@ -683,7 +683,7 @@ v100_status_t v100_sm70_w8a16_hc_down_silu_inj_f16(
     const void* inj_i8, const void* inj_sc, void* inj_out,
     int32_t M, int32_t hc_lr, int32_t hc, int32_t K, void* st
 ) {
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
     if (M >= 5 && M <= 64 && (K & 63) == 0 && K >= 4096 && hc <= 16) {
         cudaStream_t cst = static_cast<cudaStream_t>(st);
         const int32_t stride_n = hc_lr + (inj_i8 ? hc : 0);
@@ -749,7 +749,7 @@ v100_status_t v100_sm70_w8a16_dual_linear_f16(
     const void* x, const void* w0, const void* sc0, void* y0, int32_t N0,
     const void* w1, const void* sc1, void* y1, int32_t N1, int32_t M, int32_t K, void* st
 ) {
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
     if (M >= 8 && M <= 16 && (K & 63) == 0 && (N0 + N1) >= 1024) {
         cudaStream_t cst = static_cast<cudaStream_t>(st);
         int32_t gn = ((N0 + 31) >> 5) + ((N1 + 31) >> 5);
@@ -783,7 +783,7 @@ v100_status_t v100_sm70_w8a16_triple_linear_f16(
     const void* w1, const void* sc1, void* y1, int32_t N1,
     const void* w2, const void* sc2, void* y2, int32_t N2, int32_t M, int32_t K, void* st
 ) {
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
     if (M >= 8 && M <= 16 && (K & 63) == 0 && (N0 + N1 + N2) >= 1024) {
         cudaStream_t cst = static_cast<cudaStream_t>(st);
         int32_t gn = ((N0 + 31) >> 5) + ((N1 + 31) >> 5) + ((N2 + 31) >> 5);
@@ -820,7 +820,7 @@ v100_status_t v100_sm70_w8a16_sh_down_gate_add_f16(
 ) {
     if (M <= 0 || (K & 15) != 0) return V100_ERR_CUDA;
     cudaStream_t cst = static_cast<cudaStream_t>(st);
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
     if (M >= 6 && M <= 64 && (K & 63) == 0) {
         dim3 gw((N + 31) >> 5, (M + 15) >> 4);
         sm70_v15_w8a16_sh_down_gate_add_wmma16_kernel<<<gw, 128, 0, cst>>>(

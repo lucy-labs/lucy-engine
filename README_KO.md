@@ -62,6 +62,7 @@
 
 ## 최근 업데이트
 
+- **2026-12-17** — GPU·VRAM·호스트 RAM·NVLink/PCIe 토폴로지를 자동 감지하는 통합 **`lucy-engine serve`** CLI(`--plan`, `--dry-run`, `--profile auto|speed|low-vram|pcie`), 잠금 TOML 입출력(`--emit-config` / `--config`), 64종 **`--check-env`** 오타 감사, `/health` `"config"` 스냅샷을 추가했습니다. 아울러 **멀티아키텍처 빌드**(`./build.sh auto`, `sm_70..sm_90` 33 MB `fatbin`, `sm_60+sm_61` 8.4 MB `pascal` fatbin), **단일 GPU `--serve-q35-tp1`** 및 하이브리드 GPU/Pinned Host-RAM MoE 오프로딩(`0/40` GPU MoE 시 VRAM `5.2 GiB`, 단일 V100 `DFlash2` 최대 **`184.0 tok/s`**), 런타임 **PCIe DDIO Zero-Copy AllReduce** 폴백(`sm_70+` 시스템 스코프 `release/acquire`, 2× V100 TP2 **`113.1 tok/s`**)을 반영했습니다.
 - **2026-12-16** — 웜 프리픽스 캐시 히트 시 `DFlash2` 드래프터 컨텍스트를 최대 `2,048`토큰 전체까지 복원할 수 있는 **`LUCY_DF_SNAP_MAX`**(`1..=2048`, 기본 `512`) 옵션을 추가하고(`1K–2.4K` 웜 프롬프트 기준 단일 **+7.7%~+11.5%** · `C=8` **+19.9%** 향상, 추가 GPU VRAM `0 MiB`), 엄격 **1× 실시간 라이브 데모 3종**(`636.1 tok/s` 정형 JSON 추출, `280.5 tok/s` 애니메이션 SVG+JS, `286.0 tok/s` Canvas 물리)을 공개했습니다.
 
 - **2026-12-15** — **무손실 `T > 0` 기각 투기 샘플링**(`C=1` 및 `C=2..32` 배치·혼합 온도)과 **GPU 연속 패킹 KV 스냅샷 gather/scatter**(`32K` 웜 `62.4 ms` 복원)를 **35B TP2** 및 **125B TP4** 양쪽 모두에 적용하고, **32K 콜드 프리필 2.09× 가속** 커널(`GQA V4b/Split-K`, `FITQ V3`, `GDN WY V2`)을 반영했습니다.
@@ -78,24 +79,41 @@
 git clone https://github.com/lucy-labs/lucy-engine.git
 cd lucy-engine
 
-# GPU 및 인터커넥트 환경에 맞는 프로필을 선택하세요:
-./build.sh v100-nvlink   # Tesla V100 SXM2 / NVLink (sm_70)
-# ./build.sh v100-pcie   # Tesla V100 PCIe (NVLink 없음, sm_70 + PCIe DDIO)
-# ./build.sh p100        # Tesla P100 PCIe (sm_60 네이티브 __hfma2 + PCIe DDIO)
+# 로컬 GPU 아키텍처와 NVLink/PCIe 토폴로지를 자동 감지해 빌드 (sm_60..sm_90):
+./build.sh auto
+
+# 또는 휴대용 멀티아키텍처 fatbin / 하드웨어 명시 프로필:
+# ./build.sh fatbin        # Volta..Hopper 공용 (sm_70..sm_90 + PTX, 런타임 NVLink/DDIO)
+# ./build.sh pascal        # Pascal 공용 (sm_60 P100 __hfma2 + sm_61 P40/1080Ti dp4a)
+# ./build.sh v100-nvlink   # Tesla V100 SXM2 / NVLink (sm_70)
+# ./build.sh v100-pcie     # Tesla V100 PCIe (NVLink 없음, sm_70 + PCIe DDIO)
+# ./build.sh p100          # Tesla P100 PCIe (sm_60 네이티브 __hfma2 + PCIe DDIO)
 ```
 
 CUDA 공유 라이브러리(`cuda/build/libv100_sm70.so`)와 `rpath`가 자동 연결된 단일 바이너리(`rust/target/release/lucy-engine`, 약 3 MB)가 한 번에 빌드됩니다.
 
 ### 2. OpenAI 호환 서버 실행
 
-표준 Hugging Face AWQ safetensors 디렉터리(`config.json`, `tokenizer.json`, `model*.safetensors`)만 지정하면 별도 환경변수 없이 바로 실행됩니다.
+표준 Hugging Face AWQ safetensors 디렉터리(`config.json`, `tokenizer.json`, `model*.safetensors`)만 지정하면 `serve`가 GPU·VRAM·호스트 RAM·NVLink 쌍을 자동 감지해 실행합니다.
 
 ```bash
+# 자동 산출된 TP·MoE GPU/호스트 RAM 분배·KV 풀·인터커넥트 실행 계획 확인:
+./rust/target/release/lucy-engine serve ./models/qwen4-35b-a3b-awq --plan
+
+# 추가 환경변수 없이 바로 실행 (TP1/TP2/TP4 및 NVLink/PCIe DDIO 자동 선택):
 CUDA_MODULE_LOADING=EAGER ./rust/target/release/lucy-engine \
-  --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18090 32 131072 lucy-qwen4-35b-a3b-tp2
+  serve ./models/qwen4-35b-a3b-awq --bind 0.0.0.0:18090
+
+# 재현 가능한 TOML 설정 잠금 및 기동 (우선순위: CLI > TOML > Env > Auto):
+./rust/target/release/lucy-engine serve ./models/qwen4-35b-a3b-awq \
+  --gpus 0,1 --profile pcie --emit-config lucy.toml
+CUDA_MODULE_LOADING=EAGER ./rust/target/release/lucy-engine serve --config lucy.toml
+
+# 배포 전 LUCY_* 환경변수 오타 감사:
+./rust/target/release/lucy-engine --check-env
 ```
 
-> 아래 실측 벤치마크의 최대 성능을 내려면 선택형 `FITQ 5.1bpw` / `Lucy-VQ` 양자화 가중치와 `DFlash2` 드래프터를 함께 지정하세요([지원 모델 및 내장 GPU 양자화기](#지원-모델-및-내장-gpu-양자화기), [하드웨어별 서빙](#하드웨어별-서빙-및-스마트-라우터) 참고).
+> 기존 플래그(`--serve-q35-tp2`, `--serve-q35-tp1`, `--serve-fn`, `--serve-router`)도 100% 하위 호환됩니다. 최대 성능을 내려면 `--fitq-dir` / `--drafter`(또는 `LUCY_FITQ_GGUF_DIR` / `LUCY_DFLASH2_DIR`)를 함께 지정하세요([지원 모델 및 내장 GPU 양자화기](#지원-모델-및-내장-gpu-양자화기), [하드웨어별 서빙](#하드웨어별-서빙-및-스마트-라우터) 참고).
 
 ### 3. `curl` 동작 확인
 
@@ -162,6 +180,20 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 | **무손실 `T=0.7` (`top_p=0.9`) `C=1`** | `2× V100` (`TP2`) | **평균 `386.7` / 피크 `587.3` tok/s** | 8종 벤치마크 (비투기 `134.4 tok/s` 대비 **2.88×**, 시드 다양성 `3/3`) |
 | **무손실 `T=0.7` 배치 `C=32` / `C=64`** | `4× V100` (`TP2x2`) | **`1,671.6` (산문) / `2,031.8` (정형) tok/s** | 동일 조건 `T=0.0`(`1,780.4`/`2,097.2`) 대비 `93.9%–96.9%` · 혼합 `C=32`: **`1,600.7 tok/s`** |
 
+### 단일 GPU (`TP1`), 하이브리드 호스트 RAM 오프로딩 및 PCIe DDIO
+
+휴대용 `sm70plus` 멀티아키텍처 fatbin으로 **Tesla V100 32GB**에서 실측한 결과입니다(비정상 출력 `0건`, CUDA `Xid 0건`, 활성 설정은 `/health`의 `"config"`에 실시간 노출):
+
+| 모드 (`Qwen4-35B-A3B`) | MoE 배치 (GPU / 호스트 RAM) | 실측 VRAM | `C=1` 생성 속도 | 비고 |
+| --- | --- | ---: | ---: | --- |
+| **`2× V100`** (`serve` 자동 NVLink + `DFlash2 B=16`) | `40/40` GPU · `0` RAM | `20.4 GiB/GPU` | **`206.6 tok/s`** | `TTFT 66.7 ms`, 자동 `KV=7.5 GiB` |
+| **`1× V100`** (`TP1` FITQ + `DFlash2 B=16`) | `40/40` GPU · `0` RAM | `28.7 GiB` | **`184.0 tok/s`** | `TTFT 80.3 ms`, 자동 `KV=4.6 GiB` |
+| **`1× V100`** (`TP1` FITQ + MTP-3) | `40/40` GPU · `0` RAM | `29.2 GiB` | **`140.0–164.4 tok/s`** | `512`토큰 웜 캐시 `TTFT 37.6 ms` (`KV=5.6 GiB`) |
+| **`2× V100`** (`serve --config` `--profile pcie` DDIO) | `40/40` GPU · `0` RAM | `16.3 GiB/GPU` | **`113.1 tok/s`** | 런타임 Zero-Copy 핀드 AllReduce (`KV=4.0 GiB`) |
+| **`1× V100`** (`TP1` 순수 AWQ `W4A8-g128` 오프로드) | `16/40` GPU · `24` RAM | `12.3 GiB` | **`20.4 tok/s`** | `16 GB` GPU 적재 가능 (`KV=2.0 GiB`) |
+| **`1× V100`** (`TP1` FITQ 하이브리드 오프로드) | `16/40` GPU · `24` RAM | `14.1 GiB` | **`15.5–17.2 tok/s`** | `16 GB` GPU 적재 가능 (`KV=2.0 GiB`) |
+| **`1× V100`** (`TP1` 전체 호스트 RAM 오프로드) | `0/40` GPU · `40` RAM | `5.2 GiB` | **`11.9 tok/s`** | `8 GB` GPU 적재 가능 (`KV=1.0 GiB`) |
+
 > **측정 조건 공개**: V100 실측은 **Tesla V100 SXM2 32GB (300W 전력 제한, 1012 MHz HBM2 OC)** 환경이며(기본 HBM2 클럭 877 MHz), P100 실측은 **Tesla P100 PCIe 16GB (1328 MHz)** 환경입니다. 모든 수치는 클라이언트 기준 OpenAI HTTP/SSE 전체 시간으로 측정했으며, 내장 CLI 벤치마크(`--gen-q35-tp2`, `--bench-fn-tp4`, `--bench-fn-long`)도 함께 제공합니다.
 
 ## 지원 모델 및 내장 GPU 양자화기
@@ -201,9 +233,10 @@ python3 cuda/tools/lucy_quant.py \
 | **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4` / `TP4x2` | `--serve-fn`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
 | **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2x2` / `TP2x4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1`, `LUCY_DF_SNAP_MAX=2048` |
 | **V100 PCIe 2×/4×32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
-| **P100 PCIe 2×/4×16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
+| **P100 PCIe 2×/4×16GB** | `p100` / `pascal` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `serve --profile pcie` (또는 `--serve-q35-tp2`), `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
+| **단일 GPU 1×8–32GB** | `auto` / `fatbin` / `pascal` | Qwen4-35B-A3B | `TP1` + 오프로드 | `serve --gpus 0` (또는 `--serve-q35-tp1`), `LUCY_GPU_MOE_LAYERS=auto\|0..40`, 선택형 `--profile low-vram` |
 
-> DDIO AllReduce 지연을 최소화하려면 TP2 2장씩 같은 CPU 소켓(같은 PCIe 루트)에 배치하는 것을 권장합니다.
+> DDIO AllReduce 지연을 최소화하려면 TP2 2장씩 같은 CPU 소켓(같은 PCIe 루트)에 배치하는 것을 권장합니다. PCIe 전용 4장 125B 호스트(`--serve-fn`)에서도 `serve --profile pcie` 또는 `LUCY_FORCE_DDIO=1`로 런타임 4-랭크 Zero-Copy DDIO 폴백이 자동 활성화됩니다.
 
 <details>
 <summary><b>운영 서빙 전체 실행 명령 (V100 125B · V100 35B · P100 35B · 스마트 라우터)</b></summary>
@@ -254,7 +287,7 @@ LUCY_ROUTER_READ_SECS=0 ./rust/target/release/lucy-engine --serve-router 0.0.0.0
 
 ## 사고 길이 예산 및 추론 강도 제어
 
-모든 서빙 백엔드(`--serve-fn`, `--serve-q35`, `--serve-q35-tp2`)와 `--serve-router`에서 투기 디코딩 경계를 깨지 않는 요청별 사고 길이 제어를 지원합니다.
+모든 서빙 백엔드(`serve`, `--serve-fn`, `--serve-q35`, `--serve-q35-tp1`, `--serve-q35-tp2`)와 `--serve-router`에서 투기 디코딩 경계를 깨지 않는 요청별 사고 길이 제어를 지원합니다.
 
 - **JSON 요청 필드**: `thinking_token_budget`(`>= 0` 또는 `-1` 무제한), `reasoning_effort`(`off`/`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), `enable_thinking`, `thinking: { type, budget_tokens }`, `reasoning: { effort }`, `output_config: { effort }`, `chat_template_kwargs`.
 - **HTTP 헤더**: 요청 `X-Lucy-Thinking-Budget` · `X-Lucy-Reasoning-Effort`, 응답 `X-Lucy-Think-Budget` · `X-Lucy-Reasoning-Effort` · `X-Lucy-Think-Tokens` · `X-Lucy-Think-Forced`, 그리고 `usage.completion_tokens_details.reasoning_tokens`.

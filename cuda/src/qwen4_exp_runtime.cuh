@@ -3,11 +3,13 @@ static thread_local cublasHandle_t g_q4_f16_cublas[8] = {nullptr,nullptr,nullptr
 static inline cublasHandle_t get_q4_cublas(int dev, cudaStream_t st) {
     if (dev < 0 || dev >= 8) dev = 0;
     if (!g_q4_f16_cublas[dev]) {
-        cublasCreate(&g_q4_f16_cublas[dev]);
-        #ifdef LUCY_TARGET_SM60
-    cublasSetMathMode(g_q4_f16_cublas[dev], CUBLAS_DEFAULT_MATH);
+        cublasHandle_t h = nullptr;
+        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS || !h) return nullptr;
+        g_q4_f16_cublas[dev] = h;
+#ifdef LUCY_NO_WMMA
+        cublasSetMathMode(g_q4_f16_cublas[dev], CUBLAS_DEFAULT_MATH);
 #else
-    cublasSetMathMode(g_q4_f16_cublas[dev], CUBLAS_TENSOR_OP_MATH);
+        cublasSetMathMode(g_q4_f16_cublas[dev], CUBLAS_TENSOR_OP_MATH);
 #endif
     }
     cublasSetStream(g_q4_f16_cublas[dev], st);
@@ -587,7 +589,7 @@ __global__ void sm70_f16_gemv_skinny_batch_kernel(
     }
 }
 
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
 __global__ void __launch_bounds__(128, 4)
 sm70_f16_wmma_m16_kernel(
     const __half* __restrict__ X,
@@ -828,13 +830,27 @@ v100_status_t v100_sm70_f16_linear_f16(
         }
         return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
     }
-    if (M <= 128) {
-        if (N <= 8 && (K & 7) == 0) {
-            sm70_f16_gemv_skinny_batch_kernel<<<dim3(N, M), 256, 0, cst>>>(
-                (const __half*)x_f16, (const __half*)w_f16, (__half*)y_f16, M, N, K);
-            return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    if (N <= 8) {
+        int32_t off = 0;
+        while (off < M) {
+            int32_t sub = (M - off) > 65535 ? 65535 : (M - off);
+            const __half* xp = (const __half*)x_f16 + (size_t)off * K;
+            __half* yp = (__half*)y_f16 + (size_t)off * N;
+            if ((K & 7) == 0) {
+                sm70_f16_gemv_skinny_batch_kernel<<<dim3(N, sub), 256, 0, cst>>>(
+                    xp, (const __half*)w_f16, yp, sub, N, K);
+            } else {
+                dim3 b(32, 4);
+                dim3 g((N + 3) / 4, sub);
+                sm70_f16_gemv_smallm_kernel<<<g, b, 0, cst>>>(
+                    xp, (const __half*)w_f16, yp, sub, N, K);
+            }
+            off += sub;
         }
-#ifndef LUCY_TARGET_SM60
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
+    if (M <= 128) {
+#ifndef LUCY_NO_WMMA
         if (M >= 48 && N >= 64 && (K & 31) == 0) {
             sm70_f16_wmma_64x64_kernel<<<dim3((N + 63) >> 6, (M + 63) >> 6), 256, 0, cst>>>(
                 (const __half*)x_f16, (const __half*)w_f16, (__half*)y_f16, M, N, K);
@@ -859,7 +875,7 @@ v100_status_t v100_sm70_f16_linear_f16(
             return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
         }
 #endif
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
         dim3 b(32, 4);
         dim3 g((N + 3) / 4, M);
         sm70_f16_gemv_smallm_kernel<<<g, b, 0, cst>>>(
@@ -879,23 +895,62 @@ v100_status_t v100_sm70_f16_linear_f16(
     int dev = 0; cudaGetDevice(&dev);
     cublasHandle_t h = get_q4_cublas(dev, cst);
     const float alpha = 1.0f, beta = 0.0f;
-    cublasStatus_t cs = cublasGemmEx(
-        h, CUBLAS_OP_T, CUBLAS_OP_N,
-        N, M, K,
-        &alpha,
-        w_f16, CUDA_R_16F, K,
-        x_f16, CUDA_R_16F, K,
-        &beta,
-        y_f16, CUDA_R_16F, N,
-        CUDA_R_32F, 
-#ifdef LUCY_TARGET_SM60
-        CUBLAS_GEMM_DEFAULT
+    cublasStatus_t cs = CUBLAS_STATUS_NOT_INITIALIZED;
+    if (h) {
+#ifdef LUCY_NO_WMMA
+        cs = cublasGemmEx(
+            h, CUBLAS_OP_T, CUBLAS_OP_N,
+            N, M, K, &alpha,
+            w_f16, CUDA_R_16F, K,
+            x_f16, CUDA_R_16F, K,
+            &beta,
+            y_f16, CUDA_R_16F, N,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
+        );
 #else
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        cs = cublasGemmEx(
+            h, CUBLAS_OP_T, CUBLAS_OP_N,
+            N, M, K, &alpha,
+            w_f16, CUDA_R_16F, K,
+            x_f16, CUDA_R_16F, K,
+            &beta,
+            y_f16, CUDA_R_16F, N,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+        if (cs != CUBLAS_STATUS_SUCCESS) {
+            cs = cublasGemmEx(
+                h, CUBLAS_OP_T, CUBLAS_OP_N,
+                N, M, K, &alpha,
+                w_f16, CUDA_R_16F, K,
+                x_f16, CUDA_R_16F, K,
+                &beta,
+                y_f16, CUDA_R_16F, N,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
+            );
+        }
 #endif
-
-    );
-    return (cs == CUBLAS_STATUS_SUCCESS) ? V100_OK : V100_ERR_CUDA;
+    }
+    if (cs == CUBLAS_STATUS_SUCCESS) return V100_OK;
+#ifndef LUCY_NO_WMMA
+    if (N >= 64 && (K & 31) == 0) {
+        sm70_f16_wmma_64x64_kernel<<<dim3((N + 63) >> 6, (M + 63) >> 6), 256, 0, cst>>>(
+            (const __half*)x_f16, (const __half*)w_f16, (__half*)y_f16, M, N, K);
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
+#endif
+    {
+        int32_t off = 0;
+        while (off < M) {
+            int32_t sub = (M - off) > 65535 ? 65535 : (M - off);
+            dim3 b(32, 4);
+            dim3 g((N + 3) / 4, sub);
+            sm70_f16_gemv_smallm_kernel<<<g, b, 0, cst>>>(
+                (const __half*)x_f16 + (size_t)off * K, (const __half*)w_f16,
+                (__half*)y_f16 + (size_t)off * N, sub, N, K);
+            off += sub;
+        }
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
 }
 
 v100_status_t v100_sm70_f16_linear_f32_out(
@@ -905,8 +960,9 @@ v100_status_t v100_sm70_f16_linear_f32_out(
     cudaStream_t cst = static_cast<cudaStream_t>(st);
     int dev = 0; cudaGetDevice(&dev);
     cublasHandle_t h = get_q4_cublas(dev, cst);
+    if (!h) return V100_ERR_CUDA;
     const float alpha = 1.0f, beta = 0.0f;
-#ifdef LUCY_TARGET_SM60
+#ifdef LUCY_NO_WMMA
     const cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT;
 #else
     const cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
@@ -921,6 +977,19 @@ v100_status_t v100_sm70_f16_linear_f32_out(
         y_f32, CUDA_R_32F, N,
         CUBLAS_COMPUTE_32F, algo
     );
+#ifndef LUCY_NO_WMMA
+    if (cs != CUBLAS_STATUS_SUCCESS) {
+        cs = cublasGemmEx(
+            h, CUBLAS_OP_T, CUBLAS_OP_N,
+            N, M, K, &alpha,
+            w_f16, CUDA_R_16F, K,
+            x_f16, CUDA_R_16F, K,
+            &beta,
+            y_f32, CUDA_R_32F, N,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
+        );
+    }
+#endif
     return (cs == CUBLAS_STATUS_SUCCESS) ? V100_OK : V100_ERR_CUDA;
 }
 
@@ -931,8 +1000,9 @@ v100_status_t v100_sm70_f16_linear_tc_f16(
     cudaStream_t cst = static_cast<cudaStream_t>(st);
     int dev = 0; cudaGetDevice(&dev);
     cublasHandle_t h = get_q4_cublas(dev, cst);
+    if (!h) return V100_ERR_CUDA;
     const float alpha = 1.0f, beta = 0.0f;
-#ifdef LUCY_TARGET_SM60
+#ifdef LUCY_NO_WMMA
     const cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT;
 #else
     const cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
@@ -947,6 +1017,19 @@ v100_status_t v100_sm70_f16_linear_tc_f16(
         y_f16, CUDA_R_16F, N,
         CUBLAS_COMPUTE_32F, algo
     );
+#ifndef LUCY_NO_WMMA
+    if (cs != CUBLAS_STATUS_SUCCESS) {
+        cs = cublasGemmEx(
+            h, CUBLAS_OP_T, CUBLAS_OP_N,
+            N, M, K, &alpha,
+            w_f16, CUDA_R_16F, K,
+            x_f16, CUDA_R_16F, K,
+            &beta,
+            y_f16, CUDA_R_16F, N,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
+        );
+    }
+#endif
     return (cs == CUBLAS_STATUS_SUCCESS) ? V100_OK : V100_ERR_CUDA;
 }
 
@@ -1255,16 +1338,24 @@ __global__ void sm70_qwen35_gqa_decode_gated_m1_indirect_kernel(
 __global__ void sm70_inc_i32_kernel(int32_t* p) { if (threadIdx.x == 0) (*p) += 1; }
 
 extern "C" {
+v100_status_t v100_sm70_p2p128_hc_inject_smallm_graph(
+    void* hyper_io, const void* inject_raw,
+    void* const* peer_srcs_bank0, void* const* peer_srcs_bank1,
+    uint32_t* local_flags, uint32_t* const* peer_flags, uint32_t* const* peer_done_flags,
+    uint32_t* d_ar_seq, int32_t M, int32_t bank, int32_t rank, int32_t world_size, void* st
+);
 v100_status_t v100_sm70_p2p128_hc_inject_m1_graph(
     void* hyper_io, const void* inject_raw,
     void* const* peer_srcs_bank0, void* const* peer_srcs_bank1,
     uint32_t* local_flags, uint32_t* const* peer_flags, uint32_t* const* peer_done_flags,
     uint32_t* d_ar_seq, int32_t bank, int32_t rank, int32_t world_size, void* st
 ) {
+    if (g_lucy_ddio_mode || world_size <= 1) {
+        return v100_sm70_p2p128_hc_inject_smallm_graph(
+            hyper_io, inject_raw, peer_srcs_bank0, peer_srcs_bank1,
+            local_flags, peer_flags, peer_done_flags, d_ar_seq, 1, bank, rank, world_size, st);
+    }
     const __half* const* srcs = reinterpret_cast<const __half* const*>(bank == 0 ? peer_srcs_bank0 : peer_srcs_bank1);
-    #ifdef LUCY_TARGET_SM60
-    sm60_hw_sysmem_flush(static_cast<cudaStream_t>(st));
-#endif
     sm70_p2p128_hc_inject_m1_graph_kernel<<<1, 320, 0, static_cast<cudaStream_t>(st)>>>(
         (__half*)hyper_io, (const __half*)inject_raw, srcs, local_flags, peer_flags, peer_done_flags,
         d_ar_seq, bank, rank, world_size);
@@ -1811,20 +1902,10 @@ __global__ void sm70_p2p128_hc_inject_2560_multiblk_kernel(
         iw[s] = 2.0f / (1.0f + __expf(-rw));
     }
     const int32_t idx = m * 320 + col;
-#ifdef LUCY_TARGET_SM60
     uint4 acc_u = sm60_ld_cv_u4(reinterpret_cast<const uint4*>(peer_srcs[0]) + idx);
-#else
-    uint4 acc_u;
-    asm volatile("ld.global.cv.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(acc_u.x), "=r"(acc_u.y), "=r"(acc_u.z), "=r"(acc_u.w) : "l"(reinterpret_cast<const uint4*>(peer_srcs[0]) + idx));
-#endif
     __half2* acc = reinterpret_cast<__half2*>(&acc_u);
     for (int p = 1; p < world_size; ++p) {
-#ifdef LUCY_TARGET_SM60
         uint4 pv = sm60_ld_cv_u4(reinterpret_cast<const uint4*>(peer_srcs[p]) + idx);
-#else
-        uint4 pv;
-        asm volatile("ld.global.cv.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(pv.x), "=r"(pv.y), "=r"(pv.z), "=r"(pv.w) : "l"(reinterpret_cast<const uint4*>(peer_srcs[p]) + idx));
-#endif
         const __half2* ph = reinterpret_cast<const __half2*>(&pv);
         #pragma unroll
         for (int i = 0; i < 4; ++i) acc[i] = __hadd2(acc[i], ph[i]);
@@ -1882,7 +1963,35 @@ v100_status_t v100_sm70_p2p128_hc_inject_smallm_graph(
     if (M <= 0) return V100_OK;
     cudaStream_t cst = static_cast<cudaStream_t>(st);
     const __half* const* srcs = reinterpret_cast<const __half* const*>(bank == 0 ? peer_srcs_bank0 : peer_srcs_bank1);
-    if (M >= 16) {
+    if (world_size <= 1) {
+        sm70_p2p128_hc_inject_2560_multiblk_kernel<<<M, 320, 0, cst>>>((__half*)hyper_io, (const __half*)inject_raw, srcs, M, 1);
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
+    if (g_lucy_ddio_mode) {
+        if (lucy_can_use_stream_memops()) {
+            (void)peer_done_flags; (void)d_ar_seq;
+            CUdeviceptr pf[4] = {0};
+            sm60_lookup_peer_ptrs(peer_flags, world_size, pf);
+            int ob = bank ^ 1;
+            cuStreamWriteValue32((CUstream)cst, (CUdeviceptr)(local_flags + 16 + bank), 1u, CU_STREAM_WRITE_VALUE_DEFAULT);
+            for (int p = 0; p < world_size; ++p) {
+                if (p == rank) continue;
+                cuStreamWaitValue32((CUstream)cst, pf[p] + (size_t)(16 + bank) * sizeof(uint32_t), 1u, CU_STREAM_WAIT_VALUE_EQ);
+            }
+            cuStreamWriteValue32((CUstream)cst, (CUdeviceptr)(local_flags + 16 + ob), 0u, CU_STREAM_WRITE_VALUE_DEFAULT);
+            cuStreamWriteValue32((CUstream)cst, (CUdeviceptr)(local_flags + 20 + ob), 0u, CU_STREAM_WRITE_VALUE_DEFAULT);
+            sm70_p2p128_hc_inject_2560_multiblk_kernel<<<M, 320, 0, cst>>>((__half*)hyper_io, (const __half*)inject_raw, srcs, M, world_size);
+            cuStreamWriteValue32((CUstream)cst, (CUdeviceptr)(local_flags + 20 + bank), 1u, CU_STREAM_WRITE_VALUE_DEFAULT);
+            for (int p = 0; p < world_size; ++p) {
+                if (p == rank) continue;
+                cuStreamWaitValue32((CUstream)cst, pf[p] + (size_t)(20 + bank) * sizeof(uint32_t), 1u, CU_STREAM_WAIT_VALUE_EQ);
+            }
+        } else {
+            sm60_ddio_graph_arrive_wtcv_kernel<<<1, 32, 0, cst>>>(local_flags, peer_flags, d_ar_seq, bank, rank, world_size);
+            sm70_p2p128_hc_inject_2560_multiblk_kernel<<<M, 320, 0, cst>>>((__half*)hyper_io, (const __half*)inject_raw, srcs, M, world_size);
+            sm60_ddio_graph_done_wtcv_kernel<<<1, 32, 0, cst>>>(local_flags, peer_done_flags, d_ar_seq, bank, rank, world_size);
+        }
+    } else if (M >= 16) {
         sm70_p2p128_2560_arrive_graph_kernel<<<1, 32, 0, cst>>>(local_flags, peer_flags, d_ar_seq, bank, rank, world_size);
         sm70_p2p128_hc_inject_2560_multiblk_kernel<<<M, 320, 0, cst>>>((__half*)hyper_io, (const __half*)inject_raw, srcs, M, world_size);
         sm70_p2p128_2560_done_graph_kernel<<<1, 32, 0, cst>>>(local_flags, peer_done_flags, d_ar_seq, bank, rank, world_size);

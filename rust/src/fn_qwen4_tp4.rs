@@ -169,13 +169,60 @@ fn read_i64_vec(map: &HashMap<String, TensorLoc>, key: &str) -> Result<Vec<i64>,
     Ok(out)
 }
 
+#[cfg(unix)]
+struct PleMmap {
+    ptr: *const u8,
+    len: usize,
+}
+#[cfg(unix)]
+unsafe impl Send for PleMmap {}
+#[cfg(unix)]
+unsafe impl Sync for PleMmap {}
+#[cfg(unix)]
+impl PleMmap {
+    fn map_file(f: &File) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
+        }
+        let len = f.metadata().ok()?.len() as usize;
+        if len == 0 { return None; }
+        let p = unsafe { mmap(std::ptr::null_mut(), len, 1, 2, f.as_raw_fd(), 0) };
+        if p.is_null() || (p as isize) == -1 { return None; }
+        Some(Self { ptr: p as *const u8, len })
+    }
+    #[inline(always)]
+    fn slice(&self, off: usize, n: usize) -> Option<&[u8]> {
+        if off.checked_add(n)? <= self.len {
+            Some(unsafe { std::slice::from_raw_parts(self.ptr.add(off), n) })
+        } else {
+            None
+        }
+    }
+}
+#[cfg(unix)]
+impl Drop for PleMmap {
+    fn drop(&mut self) {
+        extern "C" {
+            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+        }
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe { munmap(self.ptr as *mut std::ffi::c_void, self.len); }
+        }
+    }
+}
+
 pub struct HostPleTable {
     multipliers: [i64; 3],
     vocab_sizes: [i64; PLE_NGRAM_HEADS],
     offsets: [i64; PLE_NGRAM_HEADS],
-    weight_scale: f32,
+    fp8_lut: [u16; 256],
     shard_locs: Vec<TensorLoc>,
     shard_files: Vec<File>,
+    #[cfg(unix)]
+    mmaps: Vec<PleMmap>,
+    #[cfg(unix)]
+    shard_mmap_idx: Vec<Option<usize>>,
 }
 
 impl HostPleTable {
@@ -194,6 +241,11 @@ impl HostPleTable {
         vocab_sizes.copy_from_slice(&vs_v);
         let mut offsets = [0i64; PLE_NGRAM_HEADS];
         offsets.copy_from_slice(&off_v);
+        let weight_scale = ws_v[0];
+        let mut fp8_lut = [0u16; 256];
+        for b in 0..256usize {
+            fp8_lut[b] = f32_to_f16_u16(fp8_e4m3_to_f32(b as u8) * weight_scale);
+        }
         let mut shard_locs = Vec::with_capacity(PLE_SHARDS);
         for s in 0..PLE_SHARDS {
             let k = format!("{}.ngram_embedding.shard_{}.weight", pref, s);
@@ -204,13 +256,32 @@ impl HostPleTable {
         for loc in &shard_locs {
             shard_files.push(File::open(&loc.file).map_err(|e| e.to_string())?);
         }
+        #[cfg(unix)]
+        let (mmaps, shard_mmap_idx) = {
+            let mut mmaps: Vec<PleMmap> = Vec::new();
+            let mut path_to_idx: HashMap<PathBuf, Option<usize>> = HashMap::new();
+            let mut shard_mmap_idx: Vec<Option<usize>> = Vec::with_capacity(shard_locs.len());
+            for (si, loc) in shard_locs.iter().enumerate() {
+                let midx = *path_to_idx.entry(loc.file.clone()).or_insert_with(|| {
+                    PleMmap::map_file(&shard_files[si]).map(|mm| {
+                        let idx = mmaps.len();
+                        mmaps.push(mm);
+                        idx
+                    })
+                });
+                shard_mmap_idx.push(midx);
+            }
+            (mmaps, shard_mmap_idx)
+        };
         Ok(Self {
             multipliers,
             vocab_sizes,
             offsets,
-            weight_scale: ws_v[0],
+            fp8_lut,
             shard_locs,
             shard_files,
+            #[cfg(unix)] mmaps,
+            #[cfg(unix)] shard_mmap_idx,
         })
     }
 
@@ -247,6 +318,7 @@ impl HostPleTable {
         };
         let mut out = vec![0u16; input_ids.len() * H];
         let mut row_buf = [0u8; PLE_HEAD_DIM];
+        let lut = &self.fp8_lut;
         for (ti, pos) in (2..total).enumerate() {
             let t0 = shift_at(pos, 0);
             let t1 = shift_at(pos, 1);
@@ -262,11 +334,19 @@ impl HostPleTable {
                 let local_row = gid % PLE_SHARD_ROWS;
                 let loc = &self.shard_locs[shard_id];
                 let byte_off = loc.data_start + (local_row * PLE_HEAD_DIM) as u64;
-                self.shard_files[shard_id].read_exact_at(&mut row_buf, byte_off).map_err(|e| e.to_string())?;
                 let dst_base = ti * H + h_idx * PLE_HEAD_DIM;
+                #[cfg(unix)]
+                if let Some(midx) = self.shard_mmap_idx[shard_id] {
+                    if let Some(src_bytes) = self.mmaps[midx].slice(byte_off as usize, PLE_HEAD_DIM) {
+                        for d in 0..PLE_HEAD_DIM {
+                            out[dst_base + d] = lut[src_bytes[d] as usize];
+                        }
+                        continue;
+                    }
+                }
+                self.shard_files[shard_id].read_exact_at(&mut row_buf, byte_off).map_err(|e| e.to_string())?;
                 for d in 0..PLE_HEAD_DIM {
-                    let val = fp8_e4m3_to_f32(row_buf[d]) * self.weight_scale;
-                    out[dst_base + d] = f32_to_f16_u16(val);
+                    out[dst_base + d] = lut[row_buf[d] as usize];
                 }
             }
         }
@@ -380,8 +460,8 @@ pub fn audit_fn_full_cpu_only(model_dir: &str) -> Result<(), String> {
     }
     println!("  4장 EP4/TP4 장당 VRAM  : 익스퍼트 {:.2} GiB + 비익스퍼트 {:.2} GiB = 총 {:.2} GiB / 32 GiB (여유 {:.2} GiB)",
         exp_gib, non_gib, exp_gib + non_gib, 32.0 - (exp_gib + non_gib));
-    println!("  PLE 호스트 FP8 조회    : 128샤드 OK, scale={:.6}, 프롬프트 {}토큰 -> {}개 FP16 값 (0아님 {}개)",
-        ple.weight_scale, ids_i64.len(), ple_emb.len(), nonzero);
+    println!("  PLE 호스트 FP8 조회    : 128샤드 OK (mmap), scale={:.6}, 프롬프트 {}토큰 -> {}개 FP16 값 (0아님 {}개)",
+        ple.fp8_lut[0x38], ids_i64.len(), ple_emb.len(), nonzero);
     println!("  실측 준비 상태         : 100% READY (--gen-fn-tp4 / --bench-fn-tp4 / --bench-fn-dp2-tp4)");
     Ok(())
 }
@@ -404,6 +484,10 @@ mod cuda_rt {
     use std::time::Instant;
 
     extern "C" {
+        fn v100_sm70_alloc_zero_copy(bytes: usize) -> *mut c_void;
+        fn v100_sm70_set_ddio_mode(enabled: i32);
+        fn v100_sm70_get_ddio_mode() -> i32;
+        fn v100_sm70_device_info(dev: i32, cc_major: *mut i32, cc_minor: *mut i32, total_bytes: *mut u64, free_bytes: *mut u64) -> i32;
         fn v100_sm70_set_device(device_id: i32) -> i32;
         fn v100_sm70_enable_peer_access(dev_a: i32, dev_b: i32) -> i32;
         fn v100_sm70_malloc(dev_ptr: *mut *mut c_void, bytes: usize) -> i32;
@@ -777,24 +861,39 @@ mod cuda_rt {
         let embed_host = Arc::new(read_f16_u16_vec(&map, "model.language_model.embed_tokens.weight")?);
         let tok = Arc::new(BpeTokenizer::from_tokenizer_json_file(dir.join("tokenizer.json").to_str().unwrap())?);
 
-        for a in 0..4 {
-            for b in 0..4 {
-                if a != b {
-                    unsafe { v100_sm70_enable_peer_access(devs[a], devs[b]); }
+        let max_m: usize = if run_bench { 4096 } else { 128 };
+        let force_ddio = std::env::var("LUCY_FORCE_DDIO").map(|v| v == "1").unwrap_or(false);
+        let compiled_ddio = unsafe { v100_sm70_get_ddio_mode() != 0 };
+        let mut all_p2p = !force_ddio && !compiled_ddio;
+        if all_p2p {
+            for a in 0..4 {
+                for b in 0..4 {
+                    if a != b && unsafe { v100_sm70_enable_peer_access(devs[a], devs[b]) } != 0 {
+                        all_p2p = false;
+                    }
                 }
             }
         }
-        let max_m: usize = if run_bench { 4096 } else { 128 };
+        let use_p2p = all_p2p;
+        unsafe { v100_sm70_set_ddio_mode(if use_p2p { 0 } else { 1 }); }
         let mut s0 = [0usize; 4];
         let mut s1 = [0usize; 4];
         let mut fl = [0usize; 4];
         let mut df = [0usize; 4];
         for r in 0..4 {
             unsafe { v100_sm70_set_device(devs[r]); }
-            s0[r] = dev_alloc(max_m * H * 2)? as usize;
-            s1[r] = dev_alloc(max_m * H * 2)? as usize;
-            fl[r] = dev_alloc(64 * 4)? as usize;
-            df[r] = dev_alloc(64 * 4)? as usize;
+            if use_p2p {
+                s0[r] = dev_alloc(max_m * H * 2)? as usize;
+                s1[r] = dev_alloc(max_m * H * 2)? as usize;
+                fl[r] = dev_alloc(64 * 4)? as usize;
+                df[r] = dev_alloc(64 * 4)? as usize;
+            } else {
+                s0[r] = unsafe { v100_sm70_alloc_zero_copy(max_m * H * 2) } as usize;
+                s1[r] = unsafe { v100_sm70_alloc_zero_copy(max_m * H * 2) } as usize;
+                fl[r] = unsafe { v100_sm70_alloc_zero_copy(64 * 4) } as usize;
+                df[r] = unsafe { v100_sm70_alloc_zero_copy(64 * 4) } as usize;
+                if s0[r] == 0 || s1[r] == 0 || fl[r] == 0 || df[r] == 0 { return Err("alloc_zero_copy failed".into()); }
+            }
             unsafe {
                 v100_sm70_memset_zero(fl[r] as *mut c_void, 64 * 4, std::ptr::null_mut());
                 v100_sm70_memset_zero(df[r] as *mut c_void, 64 * 4, std::ptr::null_mut());
@@ -1681,20 +1780,35 @@ mod cuda_rt {
         let embed_host = Arc::new(read_f16_u16_vec(&map, "model.language_model.embed_tokens.weight")?);
         let tok = Arc::new(BpeTokenizer::from_tokenizer_json_file(dir.join("tokenizer.json").to_str().unwrap())?);
 
-        for a in 0..4 {
-            for b in 0..4 {
-                if a != b { unsafe { v100_sm70_enable_peer_access(devs[a], devs[b]); } }
+        let max_m: usize = (1 + k_draft).max(16);
+        let force_ddio = std::env::var("LUCY_FORCE_DDIO").map(|v| v == "1").unwrap_or(false);
+        let compiled_ddio = unsafe { v100_sm70_get_ddio_mode() != 0 };
+        let mut all_p2p = !force_ddio && !compiled_ddio;
+        if all_p2p {
+            for a in 0..4 {
+                for b in 0..4 {
+                    if a != b && unsafe { v100_sm70_enable_peer_access(devs[a], devs[b]) } != 0 { all_p2p = false; }
+                }
             }
         }
-        let max_m: usize = (1 + k_draft).max(16);
+        let use_p2p = all_p2p;
+        unsafe { v100_sm70_set_ddio_mode(if use_p2p { 0 } else { 1 }); }
         let mut s0 = [0usize; 4]; let mut s1 = [0usize; 4];
         let mut fl = [0usize; 4]; let mut df = [0usize; 4];
         for r in 0..4 {
             unsafe { v100_sm70_set_device(devs[r]); }
-            s0[r] = dev_alloc(max_m * H * 2)? as usize;
-            s1[r] = dev_alloc(max_m * H * 2)? as usize;
-            fl[r] = dev_alloc(64 * 4)? as usize;
-            df[r] = dev_alloc(64 * 4)? as usize;
+            if use_p2p {
+                s0[r] = dev_alloc(max_m * H * 2)? as usize;
+                s1[r] = dev_alloc(max_m * H * 2)? as usize;
+                fl[r] = dev_alloc(64 * 4)? as usize;
+                df[r] = dev_alloc(64 * 4)? as usize;
+            } else {
+                s0[r] = unsafe { v100_sm70_alloc_zero_copy(max_m * H * 2) } as usize;
+                s1[r] = unsafe { v100_sm70_alloc_zero_copy(max_m * H * 2) } as usize;
+                fl[r] = unsafe { v100_sm70_alloc_zero_copy(64 * 4) } as usize;
+                df[r] = unsafe { v100_sm70_alloc_zero_copy(64 * 4) } as usize;
+                if s0[r] == 0 || s1[r] == 0 || fl[r] == 0 || df[r] == 0 { return Err("alloc_zero_copy failed".into()); }
+            }
             unsafe {
                 v100_sm70_memset_zero(fl[r] as *mut c_void, 64 * 4, std::ptr::null_mut());
                 v100_sm70_memset_zero(df[r] as *mut c_void, 64 * 4, std::ptr::null_mut());
@@ -2764,7 +2878,14 @@ mod cuda_rt {
         let ple_host = Arc::new(HostPleTable::load(&map)?);
         let embed_host = Arc::new(read_f16_u16_vec(&map, "model.language_model.embed_tokens.weight")?);
         let tok = Arc::new(BpeTokenizer::from_tokenizer_json_file(dir.join("tokenizer.json").to_str().unwrap())?);
-        for a in 0..4 { for b in 0..4 { if a != b { unsafe { v100_sm70_enable_peer_access(devs[a], devs[b]); } } } }
+        let force_ddio = std::env::var("LUCY_FORCE_DDIO").map(|v| v == "1").unwrap_or(false);
+        let compiled_ddio = unsafe { v100_sm70_get_ddio_mode() != 0 };
+        let mut all_p2p = !force_ddio && !compiled_ddio;
+        if all_p2p {
+            for a in 0..4 { for b in 0..4 { if a != b && unsafe { v100_sm70_enable_peer_access(devs[a], devs[b]) } != 0 { all_p2p = false; } } }
+        }
+        let use_p2p = all_p2p;
+        unsafe { v100_sm70_set_ddio_mode(if use_p2p { 0 } else { 1 }); }
         let chunk_s: usize = if max_k <= 256 { 16384 } else { 8192 };
         let total_tokens: usize = max_k * 1024;
         let max_seq: usize = total_tokens + 256;
@@ -2778,10 +2899,18 @@ mod cuda_rt {
         let mut fl = [0usize; 4]; let mut df = [0usize; 4];
         for r in 0..4 {
             unsafe { v100_sm70_set_device(devs[r]); }
-            s0[r] = dev_alloc(chunk_s * H * 2)? as usize;
-            s1[r] = dev_alloc(chunk_s * H * 2)? as usize;
-            fl[r] = dev_alloc(64 * 4)? as usize;
-            df[r] = dev_alloc(64 * 4)? as usize;
+            if use_p2p {
+                s0[r] = dev_alloc(chunk_s * H * 2)? as usize;
+                s1[r] = dev_alloc(chunk_s * H * 2)? as usize;
+                fl[r] = dev_alloc(64 * 4)? as usize;
+                df[r] = dev_alloc(64 * 4)? as usize;
+            } else {
+                s0[r] = unsafe { v100_sm70_alloc_zero_copy(chunk_s * H * 2) } as usize;
+                s1[r] = unsafe { v100_sm70_alloc_zero_copy(chunk_s * H * 2) } as usize;
+                fl[r] = unsafe { v100_sm70_alloc_zero_copy(64 * 4) } as usize;
+                df[r] = unsafe { v100_sm70_alloc_zero_copy(64 * 4) } as usize;
+                if s0[r] == 0 || s1[r] == 0 || fl[r] == 0 || df[r] == 0 { return Err("alloc_zero_copy failed".into()); }
+            }
             unsafe {
                 v100_sm70_memset_zero(fl[r] as *mut c_void, 64 * 4, std::ptr::null_mut());
                 v100_sm70_memset_zero(df[r] as *mut c_void, 64 * 4, std::ptr::null_mut());
@@ -3468,16 +3597,43 @@ mod cuda_rt {
         let embed_host = Arc::new(read_f16_u16_vec(&map, "model.language_model.embed_tokens.weight")?);
 
         let chunk_cap: usize = 2048usize.max(max_slots);
+        let force_ddio = std::env::var("LUCY_FORCE_DDIO").map(|v| v == "1").unwrap_or(false);
+        let compiled_ddio = unsafe { v100_sm70_get_ddio_mode() != 0 };
+        let mut all_p2p = !force_ddio && !compiled_ddio;
+        if all_p2p {
+            for r in 0..4 {
+                unsafe {
+                    v100_sm70_set_device(devs[r]);
+                    for o in 0..4 {
+                        if o != r && v100_sm70_enable_peer_access(devs[r], devs[o]) != 0 {
+                            all_p2p = false;
+                        }
+                    }
+                }
+            }
+        }
+        let use_p2p = all_p2p;
+        unsafe { v100_sm70_set_ddio_mode(if use_p2p { 0 } else { 1 }); }
+        if use_p2p {
+            eprintln!("[Lucy Qwen4-125B TP4 Serve] GPU {:?} NVLink/P2P VRAM AllReduce enabled", devs);
+        } else {
+            eprintln!("[Lucy Qwen4-125B TP4 Serve] GPU {:?} PCIe DDIO Zero-Copy Pinned AllReduce enabled", devs);
+        }
         let mut s0 = [0usize; 4]; let mut s1 = [0usize; 4]; let mut fl = [0usize; 4]; let mut df = [0usize; 4];
         for r in 0..4 {
-            unsafe {
-                v100_sm70_set_device(devs[r]);
-                for o in 0..4 { if o != r { v100_sm70_enable_peer_access(devs[r], devs[o]); } }
+            unsafe { v100_sm70_set_device(devs[r]); }
+            if use_p2p {
+                s0[r] = dev_alloc(chunk_cap * H * 2)? as usize;
+                s1[r] = dev_alloc(chunk_cap * H * 2)? as usize;
+                fl[r] = dev_alloc(64 * 4)? as usize;
+                df[r] = dev_alloc(64 * 4)? as usize;
+            } else {
+                s0[r] = unsafe { v100_sm70_alloc_zero_copy(chunk_cap * H * 2) } as usize;
+                s1[r] = unsafe { v100_sm70_alloc_zero_copy(chunk_cap * H * 2) } as usize;
+                fl[r] = unsafe { v100_sm70_alloc_zero_copy(64 * 4) } as usize;
+                df[r] = unsafe { v100_sm70_alloc_zero_copy(64 * 4) } as usize;
+                if s0[r] == 0 || s1[r] == 0 || fl[r] == 0 || df[r] == 0 { return Err("alloc_zero_copy failed".into()); }
             }
-            s0[r] = dev_alloc(chunk_cap * H * 2)? as usize;
-            s1[r] = dev_alloc(chunk_cap * H * 2)? as usize;
-            fl[r] = dev_alloc(64 * 4)? as usize;
-            df[r] = dev_alloc(64 * 4)? as usize;
             unsafe {
                 v100_sm70_memset_zero(fl[r] as *mut c_void, 64 * 4, std::ptr::null_mut());
                 v100_sm70_memset_zero(df[r] as *mut c_void, 64 * 4, std::ptr::null_mut());
@@ -3514,11 +3670,50 @@ mod cuda_rt {
         assert_eq!(GQA_KV_BYTES_PER_TOKEN_PER_LAYER, GQA_NKVH_RANK * GQA_HD); assert_eq!(GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER, GQA_NKVH_RANK * 2);
         let prefix_cfg = HostPrefixConfig::from_env();
         let prefix_metrics = HostPrefixMetrics::new(prefix_cfg.capacity_bytes);
-        let kv_pool_gb: f64 = std::env::var("LUCY_KV_POOL_GB")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(7.5)
-            .max(0.5);
+        let mut cc_maj = 0i32; let mut cc_min = 0i32; let mut vram_tot = 0u64; let mut vram_free = 0u64;
+        let vram_gb = if unsafe { v100_sm70_device_info(devs[0], &mut cc_maj, &mut cc_min, &mut vram_tot, &mut vram_free) } == 0 && vram_tot > 0 {
+            Some(vram_tot as f64 / (1024.0 * 1024.0 * 1024.0))
+        } else { None };
+        let (kv_pool_gb, kv_auto) = crate::host_prefix_cache::resolve_kv_pool_gb(vram_gb, 23.0, 7.5);
+        if kv_auto {
+            eprintln!("[Lucy Qwen4-125B TP4 Serve] GPU cc={}.{} VRAM={:.1} GiB -> auto LUCY_KV_POOL_GB={:.1} GiB", cc_maj, cc_min, vram_gb.unwrap_or(0.0), kv_pool_gb);
+        }
+        {
+            let quant_tag = if std::env::var("LUCY_VQ_FILE").ok().filter(|v| !v.is_empty()).is_some() {
+                "lucy_vq"
+            } else if std::env::var("LUCY_FITQ_GGUF_DIR").ok().filter(|v| !v.is_empty()).is_some() {
+                "fitq_gguf"
+            } else {
+                "awq"
+            };
+            let drafter_tag = if std::env::var("LUCY_DFLASH2_DIR").ok().filter(|v| !v.is_empty()).is_some() {
+                "dflash2"
+            } else if std::env::var("LUCY_DMTP_DIR").ok().filter(|v| !v.is_empty()).is_some() {
+                "dmtp"
+            } else {
+                "off"
+            };
+            let mtp_k = std::env::var("LUCY_SERVE_MTP_K").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(3);
+            let snap = crate::config::RuntimeHealthSnapshot {
+                model_family: "qwen3.8-flash-next-125b",
+                tp_size: 4,
+                devices: &devs,
+                cc_major: cc_maj,
+                cc_minor: cc_min,
+                vram_gb: vram_gb.unwrap_or(0.0),
+                interconnect: if use_p2p { "nvlink" } else { "pcie_ddio" },
+                quant: quant_tag,
+                gpu_moe_layers: 48,
+                host_moe_layers: 0,
+                kv_pool_gb,
+                ram_prefix_gb: prefix_cfg.capacity_gb(),
+                drafter: drafter_tag,
+                mtp_k,
+                max_slots,
+                max_seq,
+            };
+            crate::config::publish_runtime_health_config(&snap);
+        }
         let bytes_per_page_all_layers = GQA_NUM_LAYERS
             * KV_PAGE_SIZE
             * 2

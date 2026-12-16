@@ -665,7 +665,7 @@ __global__ void lvq_down_4row_kernel(
 }
 
 
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
 template <int PROFILE>
 __global__ void __launch_bounds__(256, 2)
 lvq_moe_wmma_gate_up_kernel(
@@ -936,10 +936,11 @@ int v100_sm70_lucy_vq_set_cb256(const void* cb_half2_1024b) {
 void v100_sm70_lucy_vq_set_oea_thresh(float thresh) {
     s_lvq_oea_thresh = (thresh > 0.0f && thresh < 0.5f) ? thresh : 0.0f;
 }
+}
 
-int v100_sm70_lucy_vq_moe_ep4_f16(
+static int lucy_vq_moe_ep4_impl(
     const void* x_f16, const uint8_t* gate_lvq, const uint8_t* up_lvq, const uint8_t* down_lvq,
-    const int32_t* topk_ids, const float* topk_weights, void* y_f16,
+    const int32_t* topk_ids, const float* topk_weights, void* y_f16, float* y_f32_ext, int32_t zero_y,
     int32_t M, int32_t top_k, int32_t e_start, int32_t e_local,
     int32_t H, int32_t inter, int32_t profile, void* st
 ) {
@@ -947,7 +948,7 @@ int v100_sm70_lucy_vq_moe_ep4_f16(
     cudaStream_t cst = static_cast<cudaStream_t>(st);
     int dev = 0; cudaGetDevice(&dev);
     if (dev < 0 || dev >= 8) return -1;
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
     if (M >= 64 && (H & 127) == 0 && (inter & 127) == 0 && e_local <= 256) {
         sm70_fitq_wmma_ws& wws = s_fitq_wmma_ws[dev];
         if (!sm70_ensure_fitq_wmma_ws(wws, M, top_k, H, inter)) return -1;
@@ -972,24 +973,29 @@ int v100_sm70_lucy_vq_moe_ep4_f16(
         }
         int chunks_m = (M * top_k) * (inter >> 6);
         lucy_vq_fwht64_f16_kernel<<<(chunks_m + 7) / 8, blk8, 0, cst>>>(wws.mid_f16, wws.mid_f16, M * top_k, inter);
-        cudaMemsetAsync(wws.y_f32, 0, (size_t)M * H * sizeof(float), cst);
+        float* out_f32 = y_f32_ext ? y_f32_ext : wws.y_f32;
+        if (!y_f32_ext || zero_y) cudaMemsetAsync(out_f32, 0, (size_t)M * H * sizeof(float), cst);
         if (profile == 1) {
-            lvq_moe_wmma_down_kernel<1><<<dim3((H + 31) >> 5, gy), blk8, 0, cst>>>(wws.mid_f16, down_lvq, wws.g_tok, wws.g_slot, wws.g_w, wws.grps, wws.d_num_grps, wws.y_f32, H, inter);
+            lvq_moe_wmma_down_kernel<1><<<dim3((H + 31) >> 5, gy), blk8, 0, cst>>>(wws.mid_f16, down_lvq, wws.g_tok, wws.g_slot, wws.g_w, wws.grps, wws.d_num_grps, out_f32, H, inter);
         } else {
-            lvq_moe_wmma_down_kernel<2><<<dim3((H + 31) >> 5, gy), blk8, 0, cst>>>(wws.mid_f16, down_lvq, wws.g_tok, wws.g_slot, wws.g_w, wws.grps, wws.d_num_grps, wws.y_f32, H, inter);
+            lvq_moe_wmma_down_kernel<2><<<dim3((H + 31) >> 5, gy), blk8, 0, cst>>>(wws.mid_f16, down_lvq, wws.g_tok, wws.g_slot, wws.g_w, wws.grps, wws.d_num_grps, out_f32, H, inter);
         }
-        int n_tot = M * H;
-        lucy_vq_f32_to_f16_kernel<<<(n_tot + 255) / 256, 256, 0, cst>>>(wws.y_f32, (__half*)y_f16, n_tot);
+        if (!y_f32_ext) {
+            int n_tot = M * H;
+            lucy_vq_f32_to_f16_kernel<<<(n_tot + 255) / 256, 256, 0, cst>>>(out_f32, (__half*)y_f16, n_tot);
+        }
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }
 #endif
     if (M > 512) {
         for (int32_t off = 0; off < M; off += 512) {
             int32_t sub = (M - off) > 512 ? 512 : (M - off);
-            int rs = v100_sm70_lucy_vq_moe_ep4_f16(
+            int rs = lucy_vq_moe_ep4_impl(
                 (const uint8_t*)x_f16 + (size_t)off * H * 2, gate_lvq, up_lvq, down_lvq,
                 topk_ids + (size_t)off * top_k, topk_weights + (size_t)off * top_k,
-                (uint8_t*)y_f16 + (size_t)off * H * 2, sub, top_k, e_start, e_local, H, inter, profile, st);
+                y_f16 ? ((uint8_t*)y_f16 + (size_t)off * H * 2) : nullptr,
+                y_f32_ext ? (y_f32_ext + (size_t)off * H) : nullptr, zero_y,
+                sub, top_k, e_start, e_local, H, inter, profile, st);
             if (rs != 0) return rs;
         }
         return 0;
@@ -1002,7 +1008,7 @@ int v100_sm70_lucy_vq_moe_ep4_f16(
     lucy_vq_fwht64_f16_kernel<<<(chunks_x + 7) / 8, blk8, 0, cst>>>((const __half*)x_f16, ws.x_rot, M, H);
     int chunks_m = (M * top_k) * (inter >> 6);
 
-    if (M == 1) {
+    if (!y_f32_ext && M == 1) {
         dim3 g_gu((inter + 3) / 4, top_k);
         dim3 g_dn((H + 3) / 4, 1);
         if (profile == 1) {
@@ -1031,18 +1037,44 @@ int v100_sm70_lucy_vq_moe_ep4_f16(
     }
     lucy_vq_fwht64_f16_kernel<<<(chunks_m + 7) / 8, blk8, 0, cst>>>(ws.mid_f16, ws.mid_rot, M * top_k, inter);
 
-    cudaMemsetAsync(ws.y_f32, 0, (size_t)M * H * sizeof(float), cst);
+    float* out_f32 = y_f32_ext ? y_f32_ext : ws.y_f32;
+    if (!y_f32_ext || zero_y) cudaMemsetAsync(out_f32, 0, (size_t)M * H * sizeof(float), cst);
     if ((H & 3) == 0) {
         dim3 g_dn((H + 31) / 32, gy);
-        if (profile == 1) lvq_down_4row_kernel<1><<<g_dn, blk8, 0, cst>>>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, ws.y_f32, H, inter);
-        else lvq_down_4row_kernel<2><<<g_dn, blk8, 0, cst>>>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, ws.y_f32, H, inter);
+        if (profile == 1) lvq_down_4row_kernel<1><<<g_dn, blk8, 0, cst>>>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, out_f32, H, inter);
+        else lvq_down_4row_kernel<2><<<g_dn, blk8, 0, cst>>>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, out_f32, H, inter);
     } else {
         dim3 g_dn((H + 7) / 8, gy);
-        if (profile == 1) lucy_vq_moe_down_grouped_kernel<1><<<g_dn, blk8, 0, cst>>>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, ws.y_f32, H, inter);
-        else lucy_vq_moe_down_grouped_kernel<2><<<g_dn, blk8, 0, cst>>>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, ws.y_f32, H, inter);
+        if (profile == 1) lucy_vq_moe_down_grouped_kernel<1><<<g_dn, blk8, 0, cst>>>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, out_f32, H, inter);
+        else lucy_vq_moe_down_grouped_kernel<2><<<g_dn, blk8, 0, cst>>>(ws.mid_rot, down_lvq, ws.groups, ws.d_num_groups, out_f32, H, inter);
     }
-    int n_tot = M * H;
-    lucy_vq_f32_to_f16_kernel<<<(n_tot + 255) / 256, 256, 0, cst>>>(ws.y_f32, (__half*)y_f16, n_tot);
+    if (!y_f32_ext) {
+        int n_tot = M * H;
+        lucy_vq_f32_to_f16_kernel<<<(n_tot + 255) / 256, 256, 0, cst>>>(out_f32, (__half*)y_f16, n_tot);
+    }
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+extern "C" {
+int v100_sm70_lucy_vq_moe_ep4_f16(
+    const void* x_f16, const uint8_t* gate_lvq, const uint8_t* up_lvq, const uint8_t* down_lvq,
+    const int32_t* topk_ids, const float* topk_weights, void* y_f16,
+    int32_t M, int32_t top_k, int32_t e_start, int32_t e_local,
+    int32_t H, int32_t inter, int32_t profile, void* st
+) {
+    return lucy_vq_moe_ep4_impl(
+        x_f16, gate_lvq, up_lvq, down_lvq, topk_ids, topk_weights,
+        y_f16, nullptr, 1, M, top_k, e_start, e_local, H, inter, profile, st);
+}
+
+int v100_sm70_lucy_vq_moe_ep4_f32acc(
+    const void* x_f16, const uint8_t* gate_lvq, const uint8_t* up_lvq, const uint8_t* down_lvq,
+    const int32_t* topk_ids, const float* topk_weights, float* y_f32, int32_t zero_y,
+    int32_t M, int32_t top_k, int32_t e_start, int32_t e_local,
+    int32_t H, int32_t inter, int32_t profile, void* st
+) {
+    return lucy_vq_moe_ep4_impl(
+        x_f16, gate_lvq, up_lvq, down_lvq, topk_ids, topk_weights,
+        nullptr, y_f32, zero_y, M, top_k, e_start, e_local, H, inter, profile, st);
 }
 }

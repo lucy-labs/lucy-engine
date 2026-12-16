@@ -627,7 +627,7 @@ v100_status_t v100_sm70_qwen35_gqa_prep_kv_prefill_paged_q8(
 }
 
 
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
 #include <mma.h>
 static __device__ __forceinline__ void q8_i8x4_to_h2x2(uint32_t u, __half2& h0, __half2& h1) {
     uint32_t x = u ^ 0x80808080u;
@@ -1422,7 +1422,7 @@ v100_status_t v100_sm70_qwen35_gqa_prefill_causal_gated_paged_q8(
     int32_t nqh, int32_t nkvh, int32_t hd, float scale, void* st
 ) {
     if (S <= 0) return V100_OK;
-#ifndef LUCY_TARGET_SM60
+#ifndef LUCY_NO_WMMA
     if (hd == 256) {
         cudaStream_t cst = static_cast<cudaStream_t>(st);
         int dev = 0; cudaGetDevice(&dev); if (dev < 0 || dev >= 8) dev = 0;
@@ -1434,20 +1434,30 @@ v100_status_t v100_sm70_qwen35_gqa_prefill_causal_gated_paged_q8(
             int32_t max_sp = (max_kv_all + 255) / 256;
             if (nsplits > max_sp) nsplits = max_sp;
             if (nsplits >= 2 && sm70_ensure_gqa_pf_sk_ws(dev, nsplits, S, nqh)) {
-                if (!s_gqa_sk_attr_set[dev]) {
-                    cudaFuncSetAttribute(sm70_qwen35_gqa_prefill_splitk_wmma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 67072);
-                    cudaFuncSetAttribute(sm70_qwen35_gqa_prefill_splitk_wmma_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                    s_gqa_sk_attr_set[dev] = true;
+                static int s_gqa_sk_ok[8] = {};
+                if (s_gqa_sk_ok[dev] == 0) {
+                    int max_optin = 0;
+                    cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+                    if (max_optin >= 67072 &&
+                        cudaFuncSetAttribute(sm70_qwen35_gqa_prefill_splitk_wmma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 67072) == cudaSuccess) {
+                        cudaFuncSetAttribute(sm70_qwen35_gqa_prefill_splitk_wmma_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                        s_gqa_sk_ok[dev] = 1;
+                    } else {
+                        cudaGetLastError();
+                        s_gqa_sk_ok[dev] = -1;
+                    }
                 }
-                sm70_gqa_pf_sk_ws& ws = s_gqa_pf_sk_ws[dev];
-                sm70_qwen35_gqa_prefill_splitk_wmma_kernel<<<dim3(nqh, q_blocks, nsplits), 256, 67072, cst>>>(
-                    (const __half*)q, (const int8_t*)k_pool_i8, (const int8_t*)v_pool_i8,
-                    (const __half*)k_scale_f16, (const __half*)v_scale_f16,
-                    page_table, slot, max_pages_per_slot, ws.part_o, ws.part_ml,
-                    S, pos_offset, nqh, nkvh, scale, nsplits);
-                sm70_qwen35_gqa_prefill_splitk_reduce_kernel<<<S * nqh, 256, 0, cst>>>(
-                    ws.part_o, ws.part_ml, (const __half*)g, (__half*)out, S, nqh, nsplits);
-                return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+                if (s_gqa_sk_ok[dev] == 1) {
+                    sm70_gqa_pf_sk_ws& ws = s_gqa_pf_sk_ws[dev];
+                    sm70_qwen35_gqa_prefill_splitk_wmma_kernel<<<dim3(nqh, q_blocks, nsplits), 256, 67072, cst>>>(
+                        (const __half*)q, (const int8_t*)k_pool_i8, (const int8_t*)v_pool_i8,
+                        (const __half*)k_scale_f16, (const __half*)v_scale_f16,
+                        page_table, slot, max_pages_per_slot, ws.part_o, ws.part_ml,
+                        S, pos_offset, nqh, nkvh, scale, nsplits);
+                    sm70_qwen35_gqa_prefill_splitk_reduce_kernel<<<S * nqh, 256, 0, cst>>>(
+                        ws.part_o, ws.part_ml, (const __half*)g, (__half*)out, S, nqh, nsplits);
+                    return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+                }
             }
         }
         if (S >= 64) {
@@ -1474,18 +1484,28 @@ v100_status_t v100_sm70_qwen35_gqa_prefill_causal_gated_paged_q8(
             }
         }
         if (S >= 32) {
-            if (!s_gqa_wmma_attr_set[dev]) {
-                cudaFuncSetAttribute(sm70_qwen35_gqa_prefill_causal_gated_paged_q8_wmma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 76800);
-                cudaFuncSetAttribute(sm70_qwen35_gqa_prefill_causal_gated_paged_q8_wmma_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                s_gqa_wmma_attr_set[dev] = true;
+            static int s_gqa_wmma_ok[8] = {};
+            if (s_gqa_wmma_ok[dev] == 0) {
+                int max_optin = 0;
+                cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+                if (max_optin >= 76800 &&
+                    cudaFuncSetAttribute(sm70_qwen35_gqa_prefill_causal_gated_paged_q8_wmma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 76800) == cudaSuccess) {
+                    cudaFuncSetAttribute(sm70_qwen35_gqa_prefill_causal_gated_paged_q8_wmma_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                    s_gqa_wmma_ok[dev] = 1;
+                } else {
+                    cudaGetLastError();
+                    s_gqa_wmma_ok[dev] = -1;
+                }
             }
-            sm70_qwen35_gqa_prefill_causal_gated_paged_q8_wmma_kernel<<<dim3(nqh, q_blocks), 256, 76288, cst>>>(
-                (const __half*)q, (const __half*)g,
-                (const int8_t*)k_pool_i8, (const int8_t*)v_pool_i8,
-                (const __half*)k_scale_f16, (const __half*)v_scale_f16,
-                page_table, slot, max_pages_per_slot, (__half*)out,
-                S, pos_offset, nqh, nkvh, scale);
-            return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+            if (s_gqa_wmma_ok[dev] == 1) {
+                sm70_qwen35_gqa_prefill_causal_gated_paged_q8_wmma_kernel<<<dim3(nqh, q_blocks), 256, 76288, cst>>>(
+                    (const __half*)q, (const __half*)g,
+                    (const int8_t*)k_pool_i8, (const int8_t*)v_pool_i8,
+                    (const __half*)k_scale_f16, (const __half*)v_scale_f16,
+                    page_table, slot, max_pages_per_slot, (__half*)out,
+                    S, pos_offset, nqh, nkvh, scale);
+                return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+            }
         }
     }
 #endif

@@ -11,15 +11,35 @@ use lucy_engine::tokenizer::{format_qwen3_chat, BpeTokenizer, ChatMessage};
 fn main() {
     let cli_args: Vec<String> = std::env::args().collect();
     if cli_args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("Lucy Engine — Pure-Rust + CUDA (sm_70 / sm_60) LLM Inference Engine");
+        println!("Lucy Engine — Pure-Rust + CUDA (sm_60 / sm_61 / sm_70 / sm_75+ ) LLM Inference Engine");
         println!();
-        println!("Serving (OpenAI-compatible HTTP API):");
+        println!("Quick Start (Unified Auto-Detecting CLI):");
+        println!("  lucy-engine serve <model_dir> [options]");
+        println!("      Auto-detects model family (35B/125B), GPU count & topology (NVLink/PCIe DDIO),");
+        println!("      VRAM/Host-RAM MoE split, KV pool, and Host RAM Prefix Cache.");
+        println!("  Options for `serve` (precedence: CLI > TOML > Env > Auto):");
+        println!("      --config <file.toml>          Load reproducible TOML config (or LUCY_CONFIG)");
+        println!("      --plan | --dry-run            Print resolved execution plan without touching GPUs");
+        println!("      --emit-config <file.toml>     Write resolved plan as a locked TOML file and exit");
+        println!("      --profile <auto|speed|low-vram|pcie>");
+        println!("      --gpus <auto|0|0,1|0,1,2,3>   Explicit GPU device indices (or --tp <1|2|4>)");
+        println!("      --bind <host:port>            HTTP bind address (OpenAI-compatible API + /health)");
+        println!("      --max-slots <N> --max-seq <N> --model-name <name> --model-family <35b|125b>");
+        println!("      --interconnect <auto|nvlink|ddio>   --gpu-moe-layers <auto|0..40>");
+        println!("      --kv-gb <auto|f64>  --prefix-ram-gb <auto|u64>  --prefix-disk <dir>");
+        println!("      --fitq-dir <dir>    --lvq <file.lvq>  --drafter <auto|off|dir>  --mtp-k <N>");
+        println!("      --simulate-gpu <spec>         Offline planning (e.g. 1x16:6.0:pcie, 2x32:7.0:nvlink)");
+        println!("  lucy-engine --check-env           Audit LUCY_* env vars and flag typos");
+        println!();
+        println!("Direct Serving Modes (100% backward compatible):");
         println!("  --serve-fn <model_dir> <island(0|1)|g0,g1,g2,g3> <bind> <max_slots> <max_seq> <model_name>");
-        println!("      Qwen3.8-Flash-Next 125B (TP4, 4x 32GB GPUs)");
+        println!("      Qwen3.8-Flash-Next 125B (TP4, 4x 32GB GPUs — NVLink or PCIe DDIO Zero-Copy)");
         println!("  --serve-q35 <model_dir> <island(0|1)|g0,g1,g2,g3> <bind> <max_slots> <max_seq> <model_name>");
-        println!("      Qwen4-35B-A3B (TP4, 4 GPUs)");
+        println!("      Qwen4-35B-A3B (TP4, 4 GPUs — NVLink or PCIe DDIO Zero-Copy)");
         println!("  --serve-q35-tp2 <model_dir> <g0,g1> <bind> <max_slots> <max_seq> <model_name>");
-        println!("      Qwen4-35B-A3B (TP2, 2 GPUs — V100 PCIe/SXM2 or P100, run multiple instances for TP2x2 / TP2x4)");
+        println!("      Qwen4-35B-A3B (TP2, 2 GPUs — V100/P100/P40/RTX, NVLink or PCIe DDIO, optional RAM offload)");
+        println!("  --serve-q35-tp1 <model_dir> <gpu_id> <bind> <max_slots> <max_seq> <model_name>");
+        println!("      Qwen4-35B-A3B (TP1, 1 GPU — full GPU on 32GB+, auto Pinned Host-RAM MoE offload on 12/16/24GB)");
         println!("  --serve-router <bind> --backend <model>=<host:port> [--alias <from>=<to>] [--default-model <model>]");
         println!("      Single OpenAI smart router (prefix-affinity, health failover, priority forwarding, SSE)");
         println!();
@@ -30,12 +50,116 @@ fn main() {
         println!("  --gen-q35-tp1 <model_dir> [mtp_k=0] [max_tokens=128]");
         println!();
         println!("Key Environment Variables:");
-        println!("  LUCY_SERVE_MTP_K=<0..5>        MTP draft tokens (default: 4 for TP4, 3 for V100 TP2, 0 for P100 prose)");
-        println!("  LUCY_SM60_NO_FAST_MOE=1        Required on P100 (sm_60); omit on V100 (sm_70)");
-        println!("  CUDA_MODULE_LOADING=EAGER      Recommended for TP2 / multi-island startup");
+        println!("  LUCY_GPU_MOE_LAYERS=auto|<0..40>  GPU-resident MoE layers; overflow streams from Pinned Host RAM");
+        println!("  LUCY_KV_POOL_GB=<f64>             Paged-Q8 KV pool size in GiB (auto-sized from GPU VRAM if unset)");
+        println!("  LUCY_RAM_PREFIX_GB=<u64>          Host RAM Prefix Cache cap in GiB (auto-sized from /proc/meminfo)");
+        println!("  LUCY_FORCE_DDIO=1                 Force PCIe DDIO Zero-Copy AllReduce instead of NVLink P2P");
+        println!("  LUCY_SERVE_MTP_K=<0..5>           MTP draft tokens (default: 4 for TP4, 3 for TP2/TP1)");
+        println!("  CUDA_MODULE_LOADING=EAGER         Recommended for multi-GPU / multi-island startup");
+        return;
+    }
+    if cli_args.iter().any(|a| a == "--check-env") {
+        let (report, unknown_cnt) = lucy_engine::config::format_check_env_report();
+        print!("{}", report);
+        if unknown_cnt > 0 {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(pos) = cli_args.iter().position(|a| a == "serve" || a == "--serve-auto") {
+        lucy_engine::config::warn_unknown_env_vars();
+        let opts = match lucy_engine::config::parse_serve_cli_args(&cli_args[pos + 1..]) {
+            Ok(o) => o,
+            Err(e) => { eprintln!("ERR: {}", e); std::process::exit(1); }
+        };
+        let toml_path = opts.config_path.clone().or_else(|| {
+            std::env::var("LUCY_CONFIG").ok().filter(|v| !v.trim().is_empty())
+        });
+        let toml_layer = if let Some(ref path) = toml_path {
+            let txt = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) => { eprintln!("ERR: failed to read config '{}': {}", path, e); std::process::exit(1); }
+            };
+            match lucy_engine::config::ServeLayer::from_toml_str(&txt) {
+                Ok(l) => Some(l),
+                Err(e) => { eprintln!("ERR: {}", e); std::process::exit(1); }
+            }
+        } else {
+            None
+        };
+        let env_layer = match lucy_engine::config::ServeLayer::from_process_env() {
+            Ok(l) => l,
+            Err(e) => { eprintln!("ERR: {}", e); std::process::exit(1); }
+        };
+        let probe = if let Some(ref sim) = opts.simulate_gpu {
+            match lucy_engine::config::HardwareProbe::from_sim_spec(sim) {
+                Ok(p) => p,
+                Err(e) => { eprintln!("ERR: {}", e); std::process::exit(1); }
+            }
+        } else {
+            lucy_engine::config::HardwareProbe::detect_cpu_only()
+        };
+        let plan = match lucy_engine::config::resolve_plan(&opts.layer, toml_layer.as_ref(), &env_layer, &probe) {
+            Ok(p) => p,
+            Err(e) => { eprintln!("ERR: {}", e); std::process::exit(1); }
+        };
+        print!("{}", plan.format_summary());
+        if let Some(ref out_path) = opts.emit_config_path {
+            let toml_out = plan.emit_toml();
+            if let Err(e) = std::fs::write(out_path, toml_out) {
+                eprintln!("ERR: failed to write config '{}': {}", out_path, e);
+                std::process::exit(1);
+            }
+            println!("Wrote locked TOML config to {}", out_path);
+            return;
+        }
+        if opts.plan_only {
+            return;
+        }
+        if plan.simulated {
+            eprintln!("ERR: --simulate-gpu is only valid with --plan or --emit-config");
+            std::process::exit(1);
+        }
+        plan.apply_to_env();
+        #[cfg(feature = "cuda")]
+        {
+            let res = match (plan.model_family, plan.tp_size) {
+                (lucy_engine::config::ModelFamily::Qwen4_35B, 1) => {
+                    lucy_engine::qwen4_35b_tp2::run_q35_tp1_serve(
+                        &plan.model_dir, plan.devices[0], &plan.bind, &plan.model_name, plan.max_slots, plan.max_seq
+                    )
+                }
+                (lucy_engine::config::ModelFamily::Qwen4_35B, 2) => {
+                    lucy_engine::qwen4_35b_tp2::run_q35_tp2_serve(
+                        &plan.model_dir, [plan.devices[0], plan.devices[1]], &plan.bind, &plan.model_name, plan.max_slots, plan.max_seq
+                    )
+                }
+                (lucy_engine::config::ModelFamily::Qwen4_35B, 4) => {
+                    lucy_engine::qwen4_35b_tp4::run_q35_tp4_serve(
+                        &plan.model_dir, [plan.devices[0], plan.devices[1], plan.devices[2], plan.devices[3]], &plan.bind, &plan.model_name, plan.max_slots, plan.max_seq
+                    )
+                }
+                (lucy_engine::config::ModelFamily::Qwen38FlashNext125B, 4) => {
+                    lucy_engine::fn_qwen4_tp4::run_fn_tp4_serve(
+                        &plan.model_dir, [plan.devices[0], plan.devices[1], plan.devices[2], plan.devices[3]], &plan.bind, &plan.model_name, plan.max_slots, plan.max_seq
+                    )
+                }
+                _ => Err(format!("unsupported dispatch: {:?} TP{}", plan.model_family, plan.tp_size)),
+            };
+            if let Err(e) = res {
+                eprintln!("ERR: {}", e);
+                std::process::exit(1);
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            eprintln!("ERR: binary built without CUDA feature; rebuild with `./build.sh auto` or `--features cuda`");
+            std::process::exit(1);
+        }
         return;
     }
     if let Some(pos) = cli_args.iter().position(|a| a == "--serve-router") {
+        lucy_engine::config::warn_unknown_env_vars();
         let cfg = match lucy_engine::smart_router::RouterConfig::from_cli_args(&cli_args[pos + 1..]) {
             Ok(c) => c,
             Err(e) => { eprintln!("ERR: {}", e); std::process::exit(1); }
@@ -43,7 +167,20 @@ fn main() {
         if let Err(e) = lucy_engine::smart_router::run_smart_router(cfg) { eprintln!("ERR: {}", e); std::process::exit(1); }
         return;
     }
+    if let Some(pos) = cli_args.iter().position(|a| a == "--serve-q35-tp1") {
+        lucy_engine::config::warn_unknown_env_vars();
+        let dir = cli_args.get(pos + 1).map(|s| s.as_str()).unwrap_or("./models/qwen4-35b-a3b-awq");
+        let dev: i32 = cli_args.get(pos + 2).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        let bind = cli_args.get(pos + 3).map(|s| s.as_str()).unwrap_or("0.0.0.0:18092");
+        let max_slots: usize = cli_args.get(pos + 4).and_then(|s| s.parse().ok()).unwrap_or(16);
+        let max_seq: usize = cli_args.get(pos + 5).and_then(|s| s.parse().ok()).unwrap_or(65536);
+        let model_name = cli_args.get(pos + 6).map(|s| s.as_str()).unwrap_or("lucy-qwen4-35b-a3b-tp1");
+        #[cfg(feature = "cuda")]
+        if let Err(e) = lucy_engine::qwen4_35b_tp2::run_q35_tp1_serve(dir, dev, bind, model_name, max_slots, max_seq) { eprintln!("ERR: {}", e); std::process::exit(1); }
+        return;
+    }
     if let Some(pos) = cli_args.iter().position(|a| a == "--serve-q35-tp2") {
+        lucy_engine::config::warn_unknown_env_vars();
         let dir = cli_args.get(pos + 1).map(|s| s.as_str()).unwrap_or("./models/qwen4-35b-a3b-awq");
         let devs_s = cli_args.get(pos + 2).map(|s| s.as_str()).unwrap_or("0,1");
         let ps: Vec<i32> = devs_s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -65,6 +202,7 @@ fn main() {
         return;
     }
     if let Some(pos) = cli_args.iter().position(|a| a == "--serve-q35") {
+        lucy_engine::config::warn_unknown_env_vars();
         let dir = cli_args.get(pos + 1).map(|s| s.as_str()).unwrap_or("./models/qwen4-35b-a3b-awq");
         let island_s = cli_args.get(pos + 2).map(|s| s.as_str()).unwrap_or("1");
         let ps: Vec<i32> = island_s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -83,6 +221,7 @@ fn main() {
         return;
     }
     if let Some(pos) = cli_args.iter().position(|a| a == "--serve-fn") {
+        lucy_engine::config::warn_unknown_env_vars();
         let dir = cli_args.get(pos + 1).map(|s| s.as_str()).unwrap_or("./models/qwen4-moe-awq-g32");
         let island_s = cli_args.get(pos + 2).map(|s| s.as_str()).unwrap_or("0");
         let ps: Vec<i32> = island_s.split(',').filter_map(|x| x.trim().parse().ok()).collect();

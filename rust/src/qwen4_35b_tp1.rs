@@ -216,13 +216,60 @@ fn read_i64_vec(map: &HashMap<String, TensorLoc>, key: &str) -> Result<Vec<i64>,
     Ok(out)
 }
 
+#[cfg(unix)]
+struct PleMmap {
+    ptr: *const u8,
+    len: usize,
+}
+#[cfg(unix)]
+unsafe impl Send for PleMmap {}
+#[cfg(unix)]
+unsafe impl Sync for PleMmap {}
+#[cfg(unix)]
+impl PleMmap {
+    fn map_file(f: &File) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
+        }
+        let len = f.metadata().ok()?.len() as usize;
+        if len == 0 { return None; }
+        let p = unsafe { mmap(std::ptr::null_mut(), len, 1, 2, f.as_raw_fd(), 0) };
+        if p.is_null() || (p as isize) == -1 { return None; }
+        Some(Self { ptr: p as *const u8, len })
+    }
+    #[inline(always)]
+    fn slice(&self, off: usize, n: usize) -> Option<&[u8]> {
+        if off.checked_add(n)? <= self.len {
+            Some(unsafe { std::slice::from_raw_parts(self.ptr.add(off), n) })
+        } else {
+            None
+        }
+    }
+}
+#[cfg(unix)]
+impl Drop for PleMmap {
+    fn drop(&mut self) {
+        extern "C" {
+            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+        }
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe { munmap(self.ptr as *mut std::ffi::c_void, self.len); }
+        }
+    }
+}
+
 struct HostPleTable35 {
     multipliers: [i64; 3],
     vocab_sizes: [i64; PLE_NGRAM_HEADS],
     offsets: [i64; PLE_NGRAM_HEADS],
-    weight_scale: f32,
+    fp8_lut: [u16; 256],
     shard_locs: Vec<TensorLoc>,
     shard_files: Vec<File>,
+    #[cfg(unix)]
+    mmaps: Vec<PleMmap>,
+    #[cfg(unix)]
+    shard_mmap_idx: Vec<Option<usize>>,
 }
 
 impl HostPleTable35 {
@@ -235,6 +282,11 @@ impl HostPleTable35 {
         let mut multipliers = [0i64; 3]; multipliers.copy_from_slice(&m_v);
         let mut vocab_sizes = [0i64; PLE_NGRAM_HEADS]; vocab_sizes.copy_from_slice(&vs_v);
         let mut offsets = [0i64; PLE_NGRAM_HEADS]; offsets.copy_from_slice(&off_v);
+        let weight_scale = ws_v[0];
+        let mut fp8_lut = [0u16; 256];
+        for b in 0..256usize {
+            fp8_lut[b] = f32_to_f16_u16(fp8_e4m3_to_f32(b as u8) * weight_scale);
+        }
         let mut shard_locs = Vec::with_capacity(PLE_SHARDS);
         for s in 0..PLE_SHARDS {
             let k = format!("{}.ngram_embedding.shard_{}.weight", pref, s);
@@ -242,7 +294,28 @@ impl HostPleTable35 {
         }
         let mut shard_files = Vec::with_capacity(shard_locs.len());
         for loc in &shard_locs { shard_files.push(File::open(&loc.file).map_err(|e| e.to_string())?); }
-        Ok(Self { multipliers, vocab_sizes, offsets, weight_scale: ws_v[0], shard_locs, shard_files })
+        #[cfg(unix)]
+        let (mmaps, shard_mmap_idx) = {
+            let mut mmaps: Vec<PleMmap> = Vec::new();
+            let mut path_to_idx: HashMap<PathBuf, Option<usize>> = HashMap::new();
+            let mut shard_mmap_idx: Vec<Option<usize>> = Vec::with_capacity(shard_locs.len());
+            for (si, loc) in shard_locs.iter().enumerate() {
+                let midx = *path_to_idx.entry(loc.file.clone()).or_insert_with(|| {
+                    PleMmap::map_file(&shard_files[si]).map(|mm| {
+                        let idx = mmaps.len();
+                        mmaps.push(mm);
+                        idx
+                    })
+                });
+                shard_mmap_idx.push(midx);
+            }
+            (mmaps, shard_mmap_idx)
+        };
+        Ok(Self {
+            multipliers, vocab_sizes, offsets, fp8_lut, shard_locs, shard_files,
+            #[cfg(unix)] mmaps,
+            #[cfg(unix)] shard_mmap_idx,
+        })
     }
 
     fn lookup_sequence(&self, prev2: &mut [i64; 2], input_ids: &[i64]) -> Result<Vec<u16>, String> {
@@ -263,6 +336,7 @@ impl HostPleTable35 {
         };
         let mut out = vec![0u16; input_ids.len() * H];
         let mut row_buf = [0u8; PLE_HEAD_DIM];
+        let lut = &self.fp8_lut;
         for (ti, pos) in (2..total).enumerate() {
             let t0 = shift_at(pos, 0); let t1 = shift_at(pos, 1); let t2 = shift_at(pos, 2);
             let mix2 = t0.wrapping_mul(self.multipliers[0]) ^ t1.wrapping_mul(self.multipliers[1]);
@@ -273,10 +347,19 @@ impl HostPleTable35 {
                 let shard_id = gid / PLE_SHARD_ROWS;
                 let local_row = gid % PLE_SHARD_ROWS;
                 let byte_off = self.shard_locs[shard_id].data_start + (local_row * PLE_HEAD_DIM) as u64;
-                self.shard_files[shard_id].read_exact_at(&mut row_buf, byte_off).map_err(|e| e.to_string())?;
                 let dst = &mut out[ti * H + h_idx * PLE_HEAD_DIM..ti * H + (h_idx + 1) * PLE_HEAD_DIM];
+                #[cfg(unix)]
+                if let Some(midx) = self.shard_mmap_idx[shard_id] {
+                    if let Some(src_bytes) = self.mmaps[midx].slice(byte_off as usize, PLE_HEAD_DIM) {
+                        for d in 0..PLE_HEAD_DIM {
+                            dst[d] = lut[src_bytes[d] as usize];
+                        }
+                        continue;
+                    }
+                }
+                self.shard_files[shard_id].read_exact_at(&mut row_buf, byte_off).map_err(|e| e.to_string())?;
                 for d in 0..PLE_HEAD_DIM {
-                    dst[d] = f32_to_f16_u16(fp8_e4m3_to_f32(row_buf[d]) * self.weight_scale);
+                    dst[d] = lut[row_buf[d] as usize];
                 }
             }
         }
@@ -501,8 +584,72 @@ mod cuda_impl {
             let ls = map.get(&format!("{}.weight_scale", p)).ok_or_else(|| format!("missing {}.weight_scale", p))?;
             let rp = read_bytes(lp)?; let rz = read_bytes(lz)?; let rs = read_bytes(ls)?;
             h_wp[le * bp..(le + 1) * bp].copy_from_slice(&rp);
-            h_wz[le * bz..(le + 1) * bz].copy_from_slice(&rz);
-            h_ws[le * bs..(le + 1) * bs].copy_from_slice(&rs);
+            if rz.len() == bz {
+                h_wz[le * bz..(le + 1) * bz].copy_from_slice(&rz);
+            } else if rz.len() * 4 == bz {
+                let n_g128 = n_g32 / 4;
+                let dst = &mut h_wz[le * bz..(le + 1) * bz];
+                for r in 0..n_z {
+                    for g in 0..n_g128 {
+                        let s_off = (r * n_g128 + g) * 4;
+                        let v = &rz[s_off..s_off + 4];
+                        for sub in 0..4 {
+                            let d_off = (r * n_g32 + g * 4 + sub) * 4;
+                            dst[d_off..d_off + 4].copy_from_slice(v);
+                        }
+                    }
+                }
+            } else {
+                return Err(format!("unexpected wz len {} vs bz {} for {}", rz.len(), bz, p));
+            }
+            let bf16_to_f16 = |b: u16| -> u16 {
+                let f = f32::from_bits((b as u32) << 16);
+                let bits = f.to_bits();
+                let sign = ((bits >> 16) & 0x8000) as u16;
+                let exp = ((bits >> 23) & 0xFF) as i32;
+                let mant = bits & 0x7FFFFF;
+                if exp == 255 { return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 }; }
+                let e = exp - 127 + 15;
+                if e >= 31 { return sign | 0x7BFF; }
+                if e <= 0 {
+                    if e < -10 { return sign; }
+                    let m = (mant | 0x800000) >> (1 - e + 13);
+                    return sign | (m as u16);
+                }
+                sign | ((e as u16) << 10) | ((mant >> 13) as u16)
+            };
+            let is_bf16 = ls.dtype == "BF16";
+            let conv_u16 = |bytes: &[u8]| -> [u8; 2] {
+                let v = u16::from_le_bytes([bytes[0], bytes[1]]);
+                let out = if is_bf16 { bf16_to_f16(v) } else { v };
+                out.to_le_bytes()
+            };
+            if rs.len() == bs {
+                if !is_bf16 {
+                    h_ws[le * bs..(le + 1) * bs].copy_from_slice(&rs);
+                } else {
+                    let dst = &mut h_ws[le * bs..(le + 1) * bs];
+                    for i in (0..bs).step_by(2) {
+                        let c = conv_u16(&rs[i..i + 2]);
+                        dst[i..i + 2].copy_from_slice(&c);
+                    }
+                }
+            } else if rs.len() * 4 == bs {
+                let n_g128 = n_g32 / 4;
+                let dst = &mut h_ws[le * bs..(le + 1) * bs];
+                for r in 0..n_dim {
+                    for g in 0..n_g128 {
+                        let s_off = (r * n_g128 + g) * 2;
+                        let c = conv_u16(&rs[s_off..s_off + 2]);
+                        for sub in 0..4 {
+                            let d_off = (r * n_g32 + g * 4 + sub) * 2;
+                            dst[d_off..d_off + 2].copy_from_slice(&c);
+                        }
+                    }
+                }
+            } else {
+                return Err(format!("unexpected ws len {} vs bs {} for {}", rs.len(), bs, p));
+            }
         }
         let d_wp = dev_alloc(h_wp.len())? as *mut u32;
         let d_wz = dev_alloc(h_wz.len())? as *mut u32;
@@ -655,9 +802,9 @@ mod cuda_impl {
                 let mshg = read_linear_f16(&map, "mtp.layers.0.mlp.shared_expert.gate_proj")?;
                 let mshu = read_linear_f16(&map, "mtp.layers.0.mlp.shared_expert.up_proj")?;
                 let mshd = read_linear_f16(&map, "mtp.layers.0.mlp.shared_expert.down_proj")?;
-                let (mgqw, mgsc) = pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "gate_proj", H, MOE_INTER, st)?;
-                let (muqw, musc) = pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "up_proj", H, MOE_INTER, st)?;
-                let (mdqw, mdsc) = pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "down_proj", MOE_INTER, H, st)?;
+                let (mgqw, mgsc) = if k_draft > 0 { pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "gate_proj", H, MOE_INTER, st)? } else { (std::ptr::null_mut(), std::ptr::null_mut()) };
+                let (muqw, musc) = if k_draft > 0 { pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "up_proj", H, MOE_INTER, st)? } else { (std::ptr::null_mut(), std::ptr::null_mut()) };
+                let (mdqw, mdsc) = if k_draft > 0 { pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "down_proj", MOE_INTER, H, st)? } else { (std::ptr::null_mut(), std::ptr::null_mut()) };
                 let mtp_moe = W8Moe {
                     router: upload_w8a16(&read_linear_f16(&map, "mtp.layers.0.mlp.gate")?, NUM_EXPERTS, H, st)?,
                     sh_gate: upload_w8a16(&slice_rows_u16(&mshg, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,

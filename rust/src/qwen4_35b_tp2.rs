@@ -448,6 +448,11 @@ mod cuda_impl {
 
     extern "C" {
         fn v100_sm70_alloc_zero_copy(bytes: usize) -> *mut std::ffi::c_void;
+        fn v100_sm70_set_ddio_mode(enabled: i32);
+        fn v100_sm70_get_ddio_mode() -> i32;
+        fn v100_sm70_device_info(dev: i32, cc_major: *mut i32, cc_minor: *mut i32, total_bytes: *mut u64, free_bytes: *mut u64) -> i32;
+        fn v100_sm70_alloc_pinned_host(bytes: usize) -> *mut c_void;
+        fn v100_sm70_free_pinned_host(p: *mut c_void) -> i32;
         fn v100_sm70_set_device(dev: i32) -> i32;
         fn v100_sm70_enable_peer_access(src: i32, dst: i32) -> i32;
         fn v100_sm70_stream_create(out: *mut *mut c_void) -> i32;
@@ -502,8 +507,11 @@ mod cuda_impl {
         fn v100_sm70_repack_ct_awq_g32_to_w4a8_g128(wp: *const u32, wz: *const u32, ws: *const c_void, oqw: *mut u32, osc: *mut c_void, el: i32, k: i32, n: i32, st: *mut c_void) -> i32;
         fn v100_sm70_lucy_vq_set_cb256(cb_1024b: *const c_void) -> i32;
         fn v100_sm70_lucy_vq_moe_ep4_f16(x: *const c_void, g: *const u8, u: *const u8, d: *const u8, ids: *const i32, ws: *const f32, y: *mut c_void, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, profile: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_lucy_vq_moe_ep4_f32acc(x: *const c_void, g: *const u8, u: *const u8, d: *const u8, ids: *const i32, ws: *const f32, y_f32: *mut f32, zero_y: i32, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, profile: i32, st: *mut c_void) -> i32;
         fn v100_sm70_fitq_t5_moe_ep4_f16(x: *const c_void, g_t5: *const u8, u_t5: *const u8, d_t5: *const u8, ids: *const i32, ws: *const f32, y: *mut c_void, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_fitq_t5_moe_ep4_f32acc(x: *const c_void, g_t5: *const u8, u_t5: *const u8, d_t5: *const u8, ids: *const i32, ws: *const f32, y_f32: *mut f32, zero_y: i32, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, st: *mut c_void) -> i32;
         fn v100_sm70_w4a8_g128_moe_ep4_f16(x_f16: *const c_void, gqw: *const u32, gsc: *const c_void, uqw: *const u32, usc: *const c_void, dqw: *const u32, dsc: *const c_void, ids: *const i32, ws: *const f32, y: *mut c_void, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_w4a8_g128_moe_ep4_f32acc(x_f16: *const c_void, gqw: *const u32, gsc: *const c_void, uqw: *const u32, usc: *const c_void, dqw: *const u32, dsc: *const c_void, ids: *const i32, ws: *const f32, y_f32: *mut f32, zero_y: i32, m: i32, top_k: i32, e_start: i32, e_local: i32, h: i32, inter: i32, st: *mut c_void) -> i32;
         fn v100_sm70_w8a16_hc_down_silu_inj_f16(x: *const c_void, di: *const c_void, ds: *const c_void, lr: *mut c_void, ii: *const c_void, isc: *const c_void, io: *mut c_void, m: i32, hc_lr: i32, hc: i32, k: i32, st: *mut c_void) -> i32;
         fn v100_sm70_w8a16_dual_linear_f16(x: *const c_void, w0: *const c_void, s0: *const c_void, y0: *mut c_void, n0: i32, w1: *const c_void, s1: *const c_void, y1: *mut c_void, n1: i32, m: i32, k: i32, st: *mut c_void) -> i32;
         fn v100_sm70_w8a16_triple_linear_f16(x: *const c_void, w0: *const c_void, s0: *const c_void, y0: *mut c_void, n0: i32, w1: *const c_void, s1: *const c_void, y1: *mut c_void, n1: i32, w2: *const c_void, s2: *const c_void, y2: *mut c_void, n2: i32, m: i32, k: i32, st: *mut c_void) -> i32;
@@ -642,6 +650,85 @@ mod cuda_impl {
         out
     }
 
+    fn pack_ct_experts_w4a8_ex(
+        map: &HashMap<String, TensorLoc>,
+        exp_prefix: &str,
+        e_start: usize,
+        e_local: usize,
+        proj: &str,
+        k_dim: usize,
+        n_dim: usize,
+        offload_host: bool,
+        st: *mut c_void,
+    ) -> Result<(*mut u32, *mut c_void), String> {
+        let k8 = k_dim / 8;
+        let n_g32 = k_dim / 32;
+        let n_z = n_dim / 8;
+        let bp = n_dim * k8 * 4;
+        let bz = n_z * n_g32 * 4;
+        let bs = n_dim * n_g32 * 2;
+        let b_oqw = n_dim * k8 * 4;
+        let b_osc = n_dim * (k_dim / 128) * 2;
+        let tot_oqw = e_local * b_oqw;
+        let tot_osc = e_local * b_osc;
+        let (out_qw, out_sc) = if offload_host {
+            let hq = unsafe { v100_sm70_alloc_pinned_host(tot_oqw) } as *mut u32;
+            let hs = unsafe { v100_sm70_alloc_pinned_host(tot_osc) };
+            if hq.is_null() || hs.is_null() {
+                return Err("v100_sm70_alloc_pinned_host failed for W4A8 experts".into());
+            }
+            (hq, hs)
+        } else {
+            (dev_alloc(tot_oqw)? as *mut u32, dev_alloc(tot_osc)?)
+        };
+        let chunk_e = if offload_host { 32usize } else { 64usize }.min(e_local.max(1));
+        let d_wp = dev_alloc(chunk_e * bp)? as *mut u32;
+        let d_wz = dev_alloc(chunk_e * bz)? as *mut u32;
+        let d_ws = dev_alloc(chunk_e * bs)?;
+        let d_tmp_oqw = if offload_host { dev_alloc(chunk_e * b_oqw)? as *mut u32 } else { std::ptr::null_mut() };
+        let d_tmp_osc = if offload_host { dev_alloc(chunk_e * b_osc)? } else { std::ptr::null_mut() };
+        let mut h_wp = vec![0u8; chunk_e * bp];
+        let mut h_wz = vec![0u8; chunk_e * bz];
+        let mut h_ws = vec![0u8; chunk_e * bs];
+        let mut off = 0usize;
+        while off < e_local {
+            let cnt = (e_local - off).min(chunk_e);
+            for j in 0..cnt {
+                let e = e_start + off + j;
+                let p = format!("{}.{}.{}", exp_prefix, e, proj);
+                let lp = map.get(&format!("{}.weight_packed", p)).ok_or_else(|| format!("missing {}.weight_packed", p))?;
+                let lz = map.get(&format!("{}.weight_zero_point", p)).ok_or_else(|| format!("missing {}.weight_zero_point", p))?;
+                let ls = map.get(&format!("{}.weight_scale", p)).ok_or_else(|| format!("missing {}.weight_scale", p))?;
+                let rp = read_bytes(lp)?; let rz = read_bytes(lz)?; let rs = read_bytes(ls)?;
+                h_wp[j * bp..(j + 1) * bp].copy_from_slice(&rp);
+                h_wz[j * bz..(j + 1) * bz].copy_from_slice(&rz);
+                h_ws[j * bs..(j + 1) * bs].copy_from_slice(&rs);
+            }
+            unsafe {
+                v100_sm70_memcpy_h2d(d_wp as *mut c_void, h_wp.as_ptr() as *const c_void, cnt * bp, st);
+                v100_sm70_memcpy_h2d(d_wz as *mut c_void, h_wz.as_ptr() as *const c_void, cnt * bz, st);
+                v100_sm70_memcpy_h2d(d_ws, h_ws.as_ptr() as *const c_void, cnt * bs, st);
+                let dst_qw = if offload_host { d_tmp_oqw } else { (out_qw as *mut u8).add(off * b_oqw) as *mut u32 };
+                let dst_sc = if offload_host { d_tmp_osc } else { (out_sc as *mut u8).add(off * b_osc) as *mut c_void };
+                assert_eq!(v100_sm70_repack_ct_awq_g32_to_w4a8_g128(d_wp, d_wz, d_ws, dst_qw, dst_sc, cnt as i32, k_dim as i32, n_dim as i32, st), 0);
+                if offload_host {
+                    v100_sm70_memcpy_d2h((out_qw as *mut u8).add(off * b_oqw) as *mut c_void, d_tmp_oqw as *const c_void, cnt * b_oqw, st);
+                    v100_sm70_memcpy_d2h((out_sc as *mut u8).add(off * b_osc) as *mut c_void, d_tmp_osc as *const c_void, cnt * b_osc, st);
+                }
+                v100_sm70_stream_sync(st);
+            }
+            off += cnt;
+        }
+        unsafe {
+            v100_sm70_free(d_wp as *mut c_void);
+            v100_sm70_free(d_wz as *mut c_void);
+            v100_sm70_free(d_ws);
+            if !d_tmp_oqw.is_null() { v100_sm70_free(d_tmp_oqw as *mut c_void); }
+            if !d_tmp_osc.is_null() { v100_sm70_free(d_tmp_osc); }
+        }
+        Ok((out_qw, out_sc))
+    }
+
     fn pack_ct_experts_w4a8(
         map: &HashMap<String, TensorLoc>,
         exp_prefix: &str,
@@ -651,42 +738,7 @@ mod cuda_impl {
         n_dim: usize,
         st: *mut c_void,
     ) -> Result<(*mut u32, *mut c_void), String> {
-        let k8 = k_dim / 8;
-        let n_g32 = k_dim / 32;
-        let n_z = n_dim / 8;
-        let mut h_wp = vec![0u8; EXPERTS_PER_RANK * n_dim * k8 * 4];
-        let mut h_wz = vec![0u8; EXPERTS_PER_RANK * n_z * n_g32 * 4];
-        let mut h_ws = vec![0u8; EXPERTS_PER_RANK * n_dim * n_g32 * 2];
-        let bp = n_dim * k8 * 4;
-        let bz = n_z * n_g32 * 4;
-        let bs = n_dim * n_g32 * 2;
-        for le in 0..EXPERTS_PER_RANK {
-            let e = e_start + le;
-            let p = format!("{}.{}.{}", exp_prefix, e, proj);
-            let lp = map.get(&format!("{}.weight_packed", p)).ok_or_else(|| format!("missing {}.weight_packed", p))?;
-            let lz = map.get(&format!("{}.weight_zero_point", p)).ok_or_else(|| format!("missing {}.weight_zero_point", p))?;
-            let ls = map.get(&format!("{}.weight_scale", p)).ok_or_else(|| format!("missing {}.weight_scale", p))?;
-            let rp = read_bytes(lp)?; let rz = read_bytes(lz)?; let rs = read_bytes(ls)?;
-            h_wp[le * bp..(le + 1) * bp].copy_from_slice(&rp);
-            h_wz[le * bz..(le + 1) * bz].copy_from_slice(&rz);
-            h_ws[le * bs..(le + 1) * bs].copy_from_slice(&rs);
-        }
-        let d_wp = dev_alloc(h_wp.len())? as *mut u32;
-        let d_wz = dev_alloc(h_wz.len())? as *mut u32;
-        let d_ws = dev_alloc(h_ws.len())?;
-        let d_oqw = dev_alloc(EXPERTS_PER_RANK * n_dim * k8 * 4)? as *mut u32;
-        let d_osc = dev_alloc(EXPERTS_PER_RANK * n_dim * (k_dim / 128) * 2)?;
-        unsafe {
-            v100_sm70_memcpy_h2d(d_wp as *mut c_void, h_wp.as_ptr() as *const c_void, h_wp.len(), st);
-            v100_sm70_memcpy_h2d(d_wz as *mut c_void, h_wz.as_ptr() as *const c_void, h_wz.len(), st);
-            v100_sm70_memcpy_h2d(d_ws, h_ws.as_ptr() as *const c_void, h_ws.len(), st);
-            assert_eq!(v100_sm70_repack_ct_awq_g32_to_w4a8_g128(d_wp, d_wz, d_ws, d_oqw, d_osc, EXPERTS_PER_RANK as i32, k_dim as i32, n_dim as i32, st), 0);
-            v100_sm70_stream_sync(st);
-            v100_sm70_free(d_wp as *mut c_void);
-            v100_sm70_free(d_wz as *mut c_void);
-            v100_sm70_free(d_ws);
-        }
-        Ok((d_oqw, d_osc))
+        pack_ct_experts_w4a8_ex(map, exp_prefix, e_start, EXPERTS_PER_RANK, proj, k_dim, n_dim, false, st)
     }
 
     #[derive(Clone, Copy)]
@@ -702,6 +754,7 @@ mod cuda_impl {
         let ple_host = Arc::new(HostPleTable35::load(&map)?);
         let embed_host = Arc::new(read_f16_u16_vec(&map, "model.language_model.embed_tokens.weight")?);
         let tok = Arc::new(BpeTokenizer::from_tokenizer_json_file(dir.join("tokenizer.json").to_str().unwrap())?);
+        unsafe { v100_sm70_set_ddio_mode(1); }
         println!("[Lucy Qwen4-35B TP2] GPU {:?} DDIO Zero-Copy Pinned AllReduce 활성화", devs);
         let max_m: usize = (1 + k_draft).max(8);
         let mut s0 = [0usize; 2]; let mut s1 = [0usize; 2]; let mut fl = [0usize; 2]; let mut df = [0usize; 2];
@@ -1401,6 +1454,17 @@ mod cuda_impl {
         })
     }
 
+    pub fn run_q35_tp1_serve(
+        model_dir: &str,
+        dev: i32,
+        bind_addr: &str,
+        model_name: &str,
+        max_slots: usize,
+        max_seq: usize,
+    ) -> Result<(), String> {
+        run_q35_serve_impl(model_dir, &[dev], bind_addr, model_name, max_slots, max_seq)
+    }
+
     pub fn run_q35_tp2_serve(
         model_dir: &str,
         devs: [i32; 2],
@@ -1409,6 +1473,31 @@ mod cuda_impl {
         max_slots: usize,
         max_seq: usize,
     ) -> Result<(), String> {
+        run_q35_serve_impl(model_dir, &devs, bind_addr, model_name, max_slots, max_seq)
+    }
+
+    fn run_q35_serve_impl(
+        model_dir: &str,
+        devs: &[i32],
+        bind_addr: &str,
+        model_name: &str,
+        max_slots: usize,
+        max_seq: usize,
+    ) -> Result<(), String> {
+        let tp_size: usize = devs.len();
+        if tp_size != 1 && tp_size != 2 {
+            return Err(format!("unsupported tp_size={} (expected 1 or 2)", tp_size));
+        }
+        let experts_per_rank: usize = NUM_EXPERTS / tp_size;
+        let shared_inter_rank: usize = SHARED_INTER / tp_size;
+        let gdn_nkh_rank: usize = 16 / tp_size;
+        let gdn_nvh_rank: usize = 32 / tp_size;
+        let gdn_conv_ch_rank: usize = 8192 / tp_size;
+        let gdn_z_rank: usize = 4096 / tp_size;
+        let gqa_nqh_rank: usize = 16 / tp_size;
+        let gqa_nkvh_rank: usize = 2 / tp_size;
+        let gdn_qk_rank: usize = gdn_nkh_rank * 128;
+        let gdn_v_rank: usize = gdn_nvh_rank * 128;
         use std::collections::VecDeque;
                 use std::net::TcpListener;
         use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1435,17 +1524,78 @@ mod cuda_impl {
 
         let chunk_cap: usize = 2048usize.max(max_slots);
         let force_ddio = std::env::var("LUCY_FORCE_DDIO").map(|v| v == "1").unwrap_or(false);
-        let use_p2p = !force_ddio && unsafe {
-            v100_sm70_enable_peer_access(devs[0], devs[1]) == 0
-                && v100_sm70_enable_peer_access(devs[1], devs[0]) == 0
-        };
-        if use_p2p {
-            println!("[Lucy Qwen4-35B TP2 Serve] GPU {:?} NVLink/P2P VRAM AllReduce 활성화", devs);
+        let compiled_ddio = unsafe { v100_sm70_get_ddio_mode() != 0 };
+        let use_p2p = if tp_size == 1 {
+            true
         } else {
-            println!("[Lucy Qwen4-35B TP2 Serve] GPU {:?} DDIO Zero-Copy Pinned AllReduce 활성화", devs);
+            !force_ddio && !compiled_ddio && unsafe {
+                v100_sm70_enable_peer_access(devs[0], devs[1]) == 0
+                    && v100_sm70_enable_peer_access(devs[1], devs[0]) == 0
+            }
+        };
+        if tp_size > 1 {
+            unsafe { v100_sm70_set_ddio_mode(if use_p2p { 0 } else { 1 }); }
+            if use_p2p {
+                println!("[Lucy Qwen4-35B TP2 Serve] GPU {:?} NVLink/P2P VRAM AllReduce enabled", devs);
+            } else {
+                println!("[Lucy Qwen4-35B TP2 Serve] GPU {:?} PCIe DDIO Zero-Copy Pinned AllReduce enabled", devs);
+            }
+        } else {
+            println!("[Lucy Qwen4-35B TP1 Serve] Single-GPU mode on GPU {} (zero-sync AllReduce bypass)", devs[0]);
         }
+        let mut cc_maj = 0i32; let mut cc_min = 0i32; let mut vram_tot = 0u64; let mut vram_free = 0u64;
+        let vram_gb: Option<f64> = if unsafe { v100_sm70_device_info(devs[0], &mut cc_maj, &mut cc_min, &mut vram_tot, &mut vram_free) } == 0 && vram_tot > 0 {
+            Some(vram_tot as f64 / (1024.0 * 1024.0 * 1024.0))
+        } else { None };
+        let lvq_file_top = std::env::var("LUCY_VQ_FILE").ok().filter(|v| !v.is_empty());
+        let moe_layer_bytes_est: usize = if let Some(ref lf) = lvq_file_top {
+            let bpg = crate::lucy_vq::LucyVqIndex::open(lf).map(|x| x.bytes_per_grp).unwrap_or(82);
+            experts_per_rank * (2 * MOE_INTER * (H / 128) * bpg + H * (MOE_INTER / 128) * bpg)
+        } else if fitq_dir_top.is_some() {
+            experts_per_rank * (2 * MOE_INTER * (H / 128) * 82 + H * (MOE_INTER / 128) * 82)
+        } else {
+            experts_per_rank * (2 * (MOE_INTER * (H / 8) * 4 + MOE_INTER * (H / 128) * 2) + (H * (MOE_INTER / 8) * 4 + H * (MOE_INTER / 128) * 2))
+        };
+        let moe_layer_gb = (moe_layer_bytes_est as f64) / (1024.0 * 1024.0 * 1024.0);
+        let dflash2_on_top = std::env::var("LUCY_DFLASH2_DIR").ok().or_else(|| std::env::var("LUCY_DMTP_DIR").ok()).filter(|v| !v.is_empty()).is_some();
+        let mtp_env_explicit = std::env::var("LUCY_SERVE_MTP_K").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let base_non_moe_gb = (if tp_size == 1 { 4.2 } else { 3.0 })
+            + (if dflash2_on_top { 1.0 } else { 0.0 });
+        let full_model_vram_gb = base_non_moe_gb + (if mtp_env_explicit.unwrap_or(3) > 0 { if tp_size == 1 { 0.7 } else { 0.45 } } else { 0.0 }) + (NUM_LAYERS as f64) * moe_layer_gb;
+        let full_fits_vram = vram_gb.map(|v| v >= full_model_vram_gb + 1.5).unwrap_or(true);
+        let kv_pool_gb: f64 = if let Ok(v) = std::env::var("LUCY_KV_POOL_GB") {
+            v.trim().parse::<f64>().unwrap_or(7.5).max(0.1)
+        } else if full_fits_vram {
+            crate::host_prefix_cache::resolve_kv_pool_gb(vram_gb, full_model_vram_gb, 7.5).0
+        } else {
+            let v = vram_gb.unwrap_or(16.0);
+            if v >= 22.0 { 2.0 } else if v >= 14.0 { 1.0 } else { 0.5 }
+        };
+        let gpu_moe_layers: usize = match std::env::var("LUCY_GPU_MOE_LAYERS") {
+            Ok(s) if !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto") => {
+                s.trim().parse::<usize>().unwrap_or(NUM_LAYERS).min(NUM_LAYERS)
+            }
+            _ => {
+                if let Some(v) = vram_gb {
+                    let mtp_extra = if mtp_env_explicit.unwrap_or(if full_fits_vram { 3 } else { 0 }) > 0 {
+                        if tp_size == 1 { 0.7 } else { 0.45 }
+                    } else { 0.0 };
+                    let avail_for_moe = v - base_non_moe_gb - mtp_extra - kv_pool_gb - 1.2;
+                    if avail_for_moe <= 0.0 { 0 } else { ((avail_for_moe / moe_layer_gb).floor() as usize).min(NUM_LAYERS) }
+                } else {
+                    NUM_LAYERS
+                }
+            }
+        };
+        let offload_moe_layers = NUM_LAYERS.saturating_sub(gpu_moe_layers);
+        let default_mtp_k: usize = if offload_moe_layers > 0 { 0 } else { 3 };
+        println!(
+            "[Lucy Qwen4-35B TP{} Serve] GPU {:?} (cc {}.{}, VRAM={:.1} GiB) | MoE GPU={}/{} HostRAM={} ({:.0} MiB/L) | KV={:.1} GiB",
+            tp_size, devs, cc_maj, cc_min, vram_gb.unwrap_or(0.0),
+            gpu_moe_layers, NUM_LAYERS, offload_moe_layers, moe_layer_gb * 1024.0, kv_pool_gb
+        );
         let mut s0 = [0usize; 2]; let mut s1 = [0usize; 2]; let mut fl = [0usize; 2]; let mut df = [0usize; 2];
-        for r in 0..2 {
+        for r in 0..tp_size {
             unsafe { v100_sm70_set_device(devs[r]); }
             if use_p2p {
                 s0[r] = dev_alloc(chunk_cap * H * 2)? as usize;
@@ -1464,7 +1614,7 @@ mod cuda_impl {
             }
         }
         let ring = P2pRing { s0, s1, flags: fl, done_flags: df };
-        let bar = Arc::new(Barrier::new(2));
+        let bar = Arc::new(Barrier::new(tp_size));
         let argmax_slots: Arc<Vec<[AtomicU64; 2]>> = Arc::new(
             (0..max_slots.max(128)).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect()
         );
@@ -1477,29 +1627,57 @@ mod cuda_impl {
         let req_queue: Arc<Mutex<VecDeque<ServeReq>>> = Arc::new(Mutex::new(VecDeque::new()));
         use crate::host_prefix_cache::{
             HostPrefixConfig, HostPrefixIndex, HostPrefixMetrics, KvPagePool, KvPoolMetrics,
-            RankSnapshot, GQA_KV_BYTES_PER_TOKEN_PER_LAYER, GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER,
-            KV_PAGE_SIZE,
+            RankSnapshot, KV_PAGE_SIZE,
         };
         const PLE_CONV_BYTES_PER_RANK: usize = 9 * HC_H * 2;
-        const GDN_CONV_BYTES_PER_LAYER: usize = 3 * GDN_CONV_CH_RANK * 2;
-        const GDN_REC_BYTES_PER_LAYER: usize = GDN_NVH_RANK * 128 * 128 * 4;
+        let gdn_conv_bytes_per_layer: usize = 3 * gdn_conv_ch_rank * 2;
+        let gdn_rec_bytes_per_layer: usize = gdn_nvh_rank * 128 * 128 * 4;
+        let gqa_kv_bytes_per_tok: usize = gqa_nkvh_rank * GQA_HD;
+        let gqa_scale_bytes_per_tok: usize = gqa_nkvh_rank * 2;
         const GDN_NUM_LAYERS: usize = 30;
         const GQA_NUM_LAYERS: usize = 10;
-        assert_eq!(PLE_CONV_BYTES_PER_RANK, 9 * HC_H * 2);
-        assert_eq!(GDN_CONV_BYTES_PER_LAYER, 3 * GDN_CONV_CH_RANK * 2);
-        assert_eq!(GDN_REC_BYTES_PER_LAYER, GDN_NVH_RANK * 128 * 128 * 4);
-        assert_eq!(GQA_KV_BYTES_PER_TOKEN_PER_LAYER, GQA_NKVH_RANK * GQA_HD); assert_eq!(GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER, GQA_NKVH_RANK * 2);
         let prefix_cfg = HostPrefixConfig::from_env();
         let prefix_metrics = HostPrefixMetrics::new(prefix_cfg.capacity_bytes);
-        let kv_pool_gb: f64 = std::env::var("LUCY_KV_POOL_GB")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(7.5)
-            .max(0.1);
+        {
+            let quant_tag = if lvq_file_top.is_some() {
+                "lucy_vq"
+            } else if fitq_dir_top.is_some() {
+                "fitq_gguf"
+            } else {
+                "awq"
+            };
+            let drafter_tag = if std::env::var("LUCY_DFLASH2_DIR").ok().filter(|v| !v.is_empty()).is_some() {
+                "dflash2"
+            } else if std::env::var("LUCY_DMTP_DIR").ok().filter(|v| !v.is_empty()).is_some() {
+                "dmtp"
+            } else {
+                "off"
+            };
+            let ic_tag = if tp_size == 1 { "single_gpu" } else if use_p2p { "nvlink" } else { "pcie_ddio" };
+            let snap = crate::config::RuntimeHealthSnapshot {
+                model_family: "qwen4-35b-a3b",
+                tp_size,
+                devices: &devs[..tp_size],
+                cc_major: cc_maj,
+                cc_minor: cc_min,
+                vram_gb: vram_gb.unwrap_or(0.0),
+                interconnect: ic_tag,
+                quant: quant_tag,
+                gpu_moe_layers,
+                host_moe_layers: offload_moe_layers,
+                kv_pool_gb,
+                ram_prefix_gb: prefix_cfg.capacity_gb(),
+                drafter: drafter_tag,
+                mtp_k: mtp_env_explicit.unwrap_or(default_mtp_k),
+                max_slots,
+                max_seq,
+            };
+            crate::config::publish_runtime_health_config(&snap);
+        }
         let bytes_per_page_all_layers = GQA_NUM_LAYERS
             * KV_PAGE_SIZE
             * 2
-            * (GQA_KV_BYTES_PER_TOKEN_PER_LAYER + GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER);
+            * (gqa_kv_bytes_per_tok + gqa_scale_bytes_per_tok);
         let num_kv_pages = (((kv_pool_gb * 1024.0 * 1024.0 * 1024.0) as usize)
             / bytes_per_page_all_layers)
             .max(max_slots * 2);
@@ -1530,7 +1708,7 @@ mod cuda_impl {
         let bdf_drafts_shared: Arc<Mutex<Vec<Vec<i64>>>> = Arc::new(Mutex::new(vec![Vec::new(); max_slots.max(32)]));
         let bdf_draft_dists_shared: Arc<Mutex<Vec<Vec<Vec<(i32, f32)>>>>> = Arc::new(Mutex::new(vec![Vec::new(); max_slots.max(32)]));
         let graph_cap_flags: Arc<[std::sync::atomic::AtomicU32; 2]> = Arc::new([std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]);
-        for r in 0..2 {
+        for r in 0..tp_size {
             let map = Arc::clone(&map);
             let tok = Arc::clone(&tok);
             let ple_host = Arc::clone(&ple_host);
@@ -1557,6 +1735,7 @@ mod cuda_impl {
             let graph_cap_flags = Arc::clone(&graph_cap_flags);
             let bind_s = bind_owned.clone();
             let model_s = model_owned.clone();
+            let devs: Vec<i32> = devs.to_vec();
             let dev = devs[r];
             handles.push(std::thread::spawn(move || -> Result<(), String> {
                 unsafe { v100_sm70_set_device(dev); }
@@ -1567,7 +1746,7 @@ mod cuda_impl {
                 let mut ps1_host = [std::ptr::null_mut::<c_void>(); 4];
                 let mut pf_host = [std::ptr::null_mut::<u32>(); 4];
                 let mut pdf_host = [std::ptr::null_mut::<u32>(); 4];
-                for k in 0..2 {
+                for k in 0..tp_size {
                     ps0_host[k] = ring.s0[k] as *mut c_void;
                     ps1_host[k] = ring.s1[k] as *mut c_void;
                     pf_host[k] = ring.flags[k] as *mut u32;
@@ -1589,7 +1768,15 @@ mod cuda_impl {
                 struct SrvW8Gdn { in_qkv: W8Mat, in_z: W8Mat, in_a: *mut c_void, in_b: *mut c_void, conv1d: *mut c_void, a_log: *mut f32, dt_bias: *mut f32, norm_w: *mut c_void, out_proj: W8Mat }
                 struct SrvW8Gqa { q_proj: W8Mat, k_proj: W8Mat, v_proj: W8Mat, o_proj: W8Mat, q_norm: *mut c_void, k_norm: *mut c_void }
                 enum SrvW8Attn { Gdn(SrvW8Gdn), Gqa(SrvW8Gqa) }
-                struct SrvW8Moe { router: W8Mat, sh_gate: W8Mat, sh_up: W8Mat, sh_down: W8Mat, sh_gate_scalar: *mut c_void, gate_qw: *mut u32, gate_qz: *mut u32, gate_sc: *mut c_void, up_qw: *mut u32, up_qz: *mut u32, up_sc: *mut c_void, down_qw: *mut u32, down_qz: *mut u32, down_sc: *mut c_void, is_w4a8_g128: bool, lvq_profile: i32 }
+                struct SrvW8Moe {
+                    router: W8Mat, sh_gate: W8Mat, sh_up: W8Mat, sh_down: W8Mat, sh_gate_scalar: *mut c_void,
+                    gate_qw: *mut u32, gate_qz: *mut u32, gate_sc: *mut c_void,
+                    up_qw: *mut u32, up_qz: *mut u32, up_sc: *mut c_void,
+                    down_qw: *mut u32, down_qz: *mut u32, down_sc: *mut c_void,
+                    is_w4a8_g128: bool, lvq_profile: i32,
+                    offloaded_host: bool,
+                    exp_gu_bytes: usize, exp_dn_bytes: usize, exp_gu_sc_bytes: usize, exp_dn_sc_bytes: usize,
+                }
                 let fitq_dir = std::env::var("LUCY_FITQ_GGUF_DIR").ok().filter(|v| !v.is_empty());
                 let lvq_file = std::env::var("LUCY_VQ_FILE").ok().filter(|v| !v.is_empty());
                 let lvq_idx: Option<crate::lucy_vq::LucyVqIndex> = if let Some(ref lf) = lvq_file {
@@ -1614,7 +1801,7 @@ mod cuda_impl {
                     Ok(SrvW8Hc { hc_norm, down, up, inject })
                 };
                 let mut layers: Vec<SrvW8Layer> = Vec::with_capacity(NUM_LAYERS);
-                let e_start = r * EXPERTS_PER_RANK;
+                let e_start = r * experts_per_rank;
                 for l in 0..NUM_LAYERS {
                     let p = format!("model.language_model.layers.{}", l);
                     let ple = if l == PLE_LAYER {
@@ -1643,12 +1830,12 @@ mod cuda_impl {
                         let op_full = if use_fq_dense && fitq_idx.as_ref().unwrap().tensors.contains_key(&format!("blk.{}.attn_output.weight", l)) {
                             fitq_idx.as_ref().unwrap().read_q8_0_as_f16(&format!("blk.{}.attn_output.weight", l))?
                         } else { read_linear_f16(&map, &format!("{}.self_attn.o_proj", p))? };
-                        let kv_idx = r;
+                        let kv_rows = gqa_nkvh_rank * GQA_HD;
                         SrvW8Attn::Gqa(SrvW8Gqa {
-                            q_proj: upload_w8a16(&slice_rows_u16(&qp_full, H, r * (GQA_NQH_RANK * GQA_HD * 2), GQA_NQH_RANK * GQA_HD * 2), GQA_NQH_RANK * GQA_HD * 2, H, st)?,
-                            k_proj: upload_w8a16(&slice_rows_u16(&kp_full, H, kv_idx * GQA_HD, GQA_HD), GQA_HD, H, st)?,
-                            v_proj: upload_w8a16(&slice_rows_u16(&vp_full, H, kv_idx * GQA_HD, GQA_HD), GQA_HD, H, st)?,
-                            o_proj: upload_w8a16(&slice_cols_u16(&op_full, H, 16 * GQA_HD, r * (GQA_NQH_RANK * GQA_HD), GQA_NQH_RANK * GQA_HD), H, GQA_NQH_RANK * GQA_HD, st)?,
+                            q_proj: upload_w8a16(&slice_rows_u16(&qp_full, H, r * (gqa_nqh_rank * GQA_HD * 2), gqa_nqh_rank * GQA_HD * 2), gqa_nqh_rank * GQA_HD * 2, H, st)?,
+                            k_proj: upload_w8a16(&slice_rows_u16(&kp_full, H, r * kv_rows, kv_rows), kv_rows, H, st)?,
+                            v_proj: upload_w8a16(&slice_rows_u16(&vp_full, H, r * kv_rows, kv_rows), kv_rows, H, st)?,
+                            o_proj: upload_w8a16(&slice_cols_u16(&op_full, H, 16 * GQA_HD, r * (gqa_nqh_rank * GQA_HD), gqa_nqh_rank * GQA_HD), H, gqa_nqh_rank * GQA_HD, st)?,
                             q_norm: upload_u16(&read_f16_u16_vec(&map, &format!("{}.self_attn.q_norm.weight", p))?, st)?,
                             k_norm: upload_u16(&read_f16_u16_vec(&map, &format!("{}.self_attn.k_norm.weight", p))?, st)?,
                         })
@@ -1657,27 +1844,27 @@ mod cuda_impl {
                             && fitq_idx.as_ref().unwrap().tensors.contains_key(&format!("blk.{}.attn_qkv.weight", l))
                             && fitq_idx.as_ref().unwrap().tensors.contains_key(&format!("blk.{}.attn_gate.weight", l))
                             && fitq_idx.as_ref().unwrap().tensors.contains_key(&format!("blk.{}.ssm_out.weight", l));
-                        let mut qkv_sh = Vec::with_capacity(GDN_CONV_CH_RANK * H);
-                        let mut z_sh = Vec::with_capacity(GDN_Z_RANK * H);
-                        let mut op_sh = Vec::with_capacity(H * GDN_Z_RANK);
+                        let mut qkv_sh = Vec::with_capacity(gdn_conv_ch_rank * H);
+                        let mut z_sh = Vec::with_capacity(gdn_z_rank * H);
+                        let mut op_sh = Vec::with_capacity(H * gdn_z_rank);
                         if fq_gdn {
                             let fidx = fitq_idx.as_ref().unwrap();
                             let qkv_gg = fidx.read_q8_0_as_f16(&format!("blk.{}.attn_qkv.weight", l))?;
-                            qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_gg, H, r * 1024, 1024));
-                            qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_gg, H, 2048 + r * 1024, 1024));
-                            for hh in (r * 16)..((r + 1) * 16) {
+                            qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_gg, H, r * gdn_qk_rank, gdn_qk_rank));
+                            qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_gg, H, 2048 + r * gdn_qk_rank, gdn_qk_rank));
+                            for hh in (r * gdn_nvh_rank)..((r + 1) * gdn_nvh_rank) {
                                 let hg = (hh & 1) * 16 + (hh >> 1);
                                 qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_gg, H, 4096 + hg * 128, 128));
                             }
                             let z_gg = fidx.read_q8_0_as_f16(&format!("blk.{}.attn_gate.weight", l))?;
-                            for hh in (r * 16)..((r + 1) * 16) {
+                            for hh in (r * gdn_nvh_rank)..((r + 1) * gdn_nvh_rank) {
                                 let hg = (hh & 1) * 16 + (hh >> 1);
                                 z_sh.extend_from_slice(&slice_rows_u16(&z_gg, H, hg * 128, 128));
                             }
                             let op_gg = fidx.read_q8_0_as_f16(&format!("blk.{}.ssm_out.weight", l))?;
                             for row in 0..H {
                                 let rbase = row * 4096;
-                                for hh in (r * 16)..((r + 1) * 16) {
+                                for hh in (r * gdn_nvh_rank)..((r + 1) * gdn_nvh_rank) {
                                     let hg = (hh & 1) * 16 + (hh >> 1);
                                     let c0 = rbase + hg * 128;
                                     op_sh.extend_from_slice(&op_gg[c0..c0 + 128]);
@@ -1685,33 +1872,33 @@ mod cuda_impl {
                             }
                         } else {
                             let qkv_full = read_linear_f16(&map, &format!("{}.linear_attn.in_proj_qkv", p))?;
-                            qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_full, H, r * 1024, 1024));
-                            qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_full, H, 2048 + r * 1024, 1024));
-                            qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_full, H, 4096 + r * 2048, 2048));
+                            qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_full, H, r * gdn_qk_rank, gdn_qk_rank));
+                            qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_full, H, 2048 + r * gdn_qk_rank, gdn_qk_rank));
+                            qkv_sh.extend_from_slice(&slice_rows_u16(&qkv_full, H, 4096 + r * gdn_v_rank, gdn_v_rank));
                             let z_full = read_linear_f16(&map, &format!("{}.linear_attn.in_proj_z", p))?;
-                            z_sh = slice_rows_u16(&z_full, H, r * GDN_Z_RANK, GDN_Z_RANK);
+                            z_sh = slice_rows_u16(&z_full, H, r * gdn_z_rank, gdn_z_rank);
                             let op_full = read_linear_f16(&map, &format!("{}.linear_attn.out_proj", p))?;
-                            op_sh = slice_cols_u16(&op_full, H, 32 * 128, r * GDN_Z_RANK, GDN_Z_RANK);
+                            op_sh = slice_cols_u16(&op_full, H, 32 * 128, r * gdn_z_rank, gdn_z_rank);
                         }
                         let conv_full = read_f16_u16_vec(&map, &format!("{}.linear_attn.conv1d.weight", p))?;
-                        let mut conv_sh = Vec::with_capacity(GDN_CONV_CH_RANK * 4);
-                        conv_sh.extend_from_slice(&slice_rows_u16(&conv_full, 4, r * 1024, 1024));
-                        conv_sh.extend_from_slice(&slice_rows_u16(&conv_full, 4, 2048 + r * 1024, 1024));
-                        conv_sh.extend_from_slice(&slice_rows_u16(&conv_full, 4, 4096 + r * 2048, 2048));
+                        let mut conv_sh = Vec::with_capacity(gdn_conv_ch_rank * 4);
+                        conv_sh.extend_from_slice(&slice_rows_u16(&conv_full, 4, r * gdn_qk_rank, gdn_qk_rank));
+                        conv_sh.extend_from_slice(&slice_rows_u16(&conv_full, 4, 2048 + r * gdn_qk_rank, gdn_qk_rank));
+                        conv_sh.extend_from_slice(&slice_rows_u16(&conv_full, 4, 4096 + r * gdn_v_rank, gdn_v_rank));
                         let a_full = read_linear_f16(&map, &format!("{}.linear_attn.in_proj_a", p))?;
                         let b_full = read_linear_f16(&map, &format!("{}.linear_attn.in_proj_b", p))?;
                         let al_full = read_f32_vec(&map, &format!("{}.linear_attn.A_log", p))?;
                         let db_full = read_f32_vec(&map, &format!("{}.linear_attn.dt_bias", p))?;
                         SrvW8Attn::Gdn(SrvW8Gdn {
-                            in_qkv: upload_w8a16(&qkv_sh, GDN_CONV_CH_RANK, H, st)?,
-                            in_z: upload_w8a16(&z_sh, GDN_Z_RANK, H, st)?,
-                            in_a: upload_u16(&slice_rows_u16(&a_full, H, r * GDN_NVH_RANK, GDN_NVH_RANK), st)?,
-                            in_b: upload_u16(&slice_rows_u16(&b_full, H, r * GDN_NVH_RANK, GDN_NVH_RANK), st)?,
+                            in_qkv: upload_w8a16(&qkv_sh, gdn_conv_ch_rank, H, st)?,
+                            in_z: upload_w8a16(&z_sh, gdn_z_rank, H, st)?,
+                            in_a: upload_u16(&slice_rows_u16(&a_full, H, r * gdn_nvh_rank, gdn_nvh_rank), st)?,
+                            in_b: upload_u16(&slice_rows_u16(&b_full, H, r * gdn_nvh_rank, gdn_nvh_rank), st)?,
                             conv1d: upload_u16(&conv_sh, st)?,
-                            a_log: upload_f32(&al_full[r * GDN_NVH_RANK..(r + 1) * GDN_NVH_RANK], st)?,
-                            dt_bias: upload_f32(&db_full[r * GDN_NVH_RANK..(r + 1) * GDN_NVH_RANK], st)?,
+                            a_log: upload_f32(&al_full[r * gdn_nvh_rank..(r + 1) * gdn_nvh_rank], st)?,
+                            dt_bias: upload_f32(&db_full[r * gdn_nvh_rank..(r + 1) * gdn_nvh_rank], st)?,
                             norm_w: upload_u16(&read_f16_u16_vec(&map, &format!("{}.linear_attn.norm.weight", p))?, st)?,
-                            out_proj: upload_w8a16(&op_sh, H, GDN_Z_RANK, st)?,
+                            out_proj: upload_w8a16(&op_sh, H, gdn_z_rank, st)?,
                         })
                     };
                     let sh_g_full = if use_fq_dense && fitq_idx.as_ref().unwrap().tensors.contains_key(&format!("blk.{}.ffn_gate_shexp.weight", l)) {
@@ -1725,48 +1912,55 @@ mod cuda_impl {
                     } else { read_linear_f16(&map, &format!("{}.mlp.shared_expert.down_proj", p))? };
                     let ep = format!("{}.mlp.experts", p);
                     let lvq_profile_val: i32 = lvq_idx.as_ref().map(|x| x.profile as i32).unwrap_or(0);
-                    let (use_w4a8_g128, gate_qw, gate_sc, up_qw, up_sc, down_qw, down_sc) = if let Some(ref lidx) = lvq_idx {
-                        let upload_raw = |raw: &[u8]| -> Result<*mut u32, String> {
+                    let offload_layer = l >= gpu_moe_layers;
+                    let upload_or_pin = |raw: &[u8]| -> Result<*mut u32, String> {
+                        if offload_layer {
+                            let hp = unsafe { v100_sm70_alloc_pinned_host(raw.len()) };
+                            if hp.is_null() {
+                                return Err(format!("v100_sm70_alloc_pinned_host({}) failed on layer {}", raw.len(), l));
+                            }
+                            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), hp as *mut u8, raw.len()); }
+                            Ok(hp as *mut u32)
+                        } else {
                             let d = dev_alloc(raw.len())?;
                             unsafe { v100_sm70_memcpy_h2d(d, raw.as_ptr() as *const c_void, raw.len(), st); }
                             Ok(d as *mut u32)
-                        };
-                        let gb = lidx.read_layer_experts(l, 0, e_start, EXPERTS_PER_RANK)?;
-                        let ub = lidx.read_layer_experts(l, 1, e_start, EXPERTS_PER_RANK)?;
-                        let db = lidx.read_layer_experts(l, 2, e_start, EXPERTS_PER_RANK)?;
-                        (false, upload_raw(&gb)?, std::ptr::null_mut(), upload_raw(&ub)?, std::ptr::null_mut(), upload_raw(&db)?, std::ptr::null_mut())
+                        }
+                    };
+                    let (use_w4a8_g128, gate_qw, gate_sc, up_qw, up_sc, down_qw, down_sc, exp_gu_bytes, exp_dn_bytes, exp_gu_sc_bytes, exp_dn_sc_bytes) = if let Some(ref lidx) = lvq_idx {
+                        let gb = lidx.read_layer_experts(l, 0, e_start, experts_per_rank)?;
+                        let ub = lidx.read_layer_experts(l, 1, e_start, experts_per_rank)?;
+                        let db = lidx.read_layer_experts(l, 2, e_start, experts_per_rank)?;
+                        (false, upload_or_pin(&gb)?, std::ptr::null_mut(), upload_or_pin(&ub)?, std::ptr::null_mut(), upload_or_pin(&db)?, std::ptr::null_mut(), gb.len() / experts_per_rank, db.len() / experts_per_rank, 0usize, 0usize)
                     } else if let Some(ref fidx) = fitq_idx {
-                        let upload_raw = |raw: &[u8]| -> Result<*mut u32, String> {
-                            let d = dev_alloc(raw.len())?;
-                            unsafe { v100_sm70_memcpy_h2d(d, raw.as_ptr() as *const c_void, raw.len(), st); }
-                            Ok(d as *mut u32)
-                        };
-                        let gb = fidx.read_fitq_t5_experts(&format!("blk.{}.ffn_gate_exps.weight", l), e_start, EXPERTS_PER_RANK, MOE_INTER, H)?;
-                        let ub = fidx.read_fitq_t5_experts(&format!("blk.{}.ffn_up_exps.weight", l), e_start, EXPERTS_PER_RANK, MOE_INTER, H)?;
-                        let db = fidx.read_fitq_t5_experts(&format!("blk.{}.ffn_down_exps.weight", l), e_start, EXPERTS_PER_RANK, H, MOE_INTER)?;
-                        (false, upload_raw(&gb)?, std::ptr::null_mut(), upload_raw(&ub)?, std::ptr::null_mut(), upload_raw(&db)?, std::ptr::null_mut())
+                        let gb = fidx.read_fitq_t5_experts(&format!("blk.{}.ffn_gate_exps.weight", l), e_start, experts_per_rank, MOE_INTER, H)?;
+                        let ub = fidx.read_fitq_t5_experts(&format!("blk.{}.ffn_up_exps.weight", l), e_start, experts_per_rank, MOE_INTER, H)?;
+                        let db = fidx.read_fitq_t5_experts(&format!("blk.{}.ffn_down_exps.weight", l), e_start, experts_per_rank, H, MOE_INTER)?;
+                        (false, upload_or_pin(&gb)?, std::ptr::null_mut(), upload_or_pin(&ub)?, std::ptr::null_mut(), upload_or_pin(&db)?, std::ptr::null_mut(), gb.len() / experts_per_rank, db.len() / experts_per_rank, 0usize, 0usize)
                     } else {
-                        let (gqw, gsc) = pack_ct_experts_w4a8(&map, &ep, e_start, "gate_proj", H, MOE_INTER, st)?;
-                        let (uqw, usc) = pack_ct_experts_w4a8(&map, &ep, e_start, "up_proj", H, MOE_INTER, st)?;
-                        let (dqw, dsc) = pack_ct_experts_w4a8(&map, &ep, e_start, "down_proj", MOE_INTER, H, st)?;
-                        (true, gqw, gsc, uqw, usc, dqw, dsc)
+                        let (gqw, gsc) = pack_ct_experts_w4a8_ex(&map, &ep, e_start, experts_per_rank, "gate_proj", H, MOE_INTER, offload_layer, st)?;
+                        let (uqw, usc) = pack_ct_experts_w4a8_ex(&map, &ep, e_start, experts_per_rank, "up_proj", H, MOE_INTER, offload_layer, st)?;
+                        let (dqw, dsc) = pack_ct_experts_w4a8_ex(&map, &ep, e_start, experts_per_rank, "down_proj", MOE_INTER, H, offload_layer, st)?;
+                        (true, gqw, gsc, uqw, usc, dqw, dsc, MOE_INTER * (H / 8) * 4, H * (MOE_INTER / 8) * 4, MOE_INTER * (H / 128) * 2, H * (MOE_INTER / 128) * 2)
                     };
                     let gate_qz: *mut u32 = std::ptr::null_mut();
                     let up_qz: *mut u32 = std::ptr::null_mut();
                     let down_qz: *mut u32 = std::ptr::null_mut();
                     let moe = SrvW8Moe {
                         router: upload_w8a16(&read_linear_f16(&map, &format!("{}.mlp.gate", p))?, NUM_EXPERTS, H, st)?,
-                        sh_gate: upload_w8a16(&slice_rows_u16(&sh_g_full, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,
-                        sh_up: upload_w8a16(&slice_rows_u16(&sh_u_full, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,
-                        sh_down: upload_w8a16(&slice_cols_u16(&sh_d_full, H, SHARED_INTER, r * SHARED_INTER_RANK, SHARED_INTER_RANK), H, SHARED_INTER_RANK, st)?,
+                        sh_gate: upload_w8a16(&slice_rows_u16(&sh_g_full, H, r * shared_inter_rank, shared_inter_rank), shared_inter_rank, H, st)?,
+                        sh_up: upload_w8a16(&slice_rows_u16(&sh_u_full, H, r * shared_inter_rank, shared_inter_rank), shared_inter_rank, H, st)?,
+                        sh_down: upload_w8a16(&slice_cols_u16(&sh_d_full, H, SHARED_INTER, r * shared_inter_rank, shared_inter_rank), H, shared_inter_rank, st)?,
                         sh_gate_scalar: upload_u16(&read_f16_u16_vec(&map, &format!("{}.mlp.shared_expert_gate.weight", p))?, st)?,
                         gate_qw, gate_qz, gate_sc, up_qw, up_qz, up_sc, down_qw, down_qz, down_sc,
                         is_w4a8_g128: use_w4a8_g128, lvq_profile: lvq_profile_val,
+                        offloaded_host: offload_layer,
+                        exp_gu_bytes, exp_dn_bytes, exp_gu_sc_bytes, exp_dn_sc_bytes,
                     };
                     layers.push(SrvW8Layer { ple, attn_hc, attn, mlp_hc, moe });
                 }
                 let final_hc = load_hc_w8_srv(&map, "model.language_model.hyper_connection_mixer", false, st)?;
-                let vocab_rank = VOCAB / 2;
+                let vocab_rank = VOCAB / tp_size;
                 let mut lm_full_r0: Option<Vec<u16>> = None;
                 let lm_sh = if let Some(ref fidx) = fitq_idx {
                     if fidx.tensors.contains_key("output.weight") {
@@ -2061,19 +2255,19 @@ mod cuda_impl {
                     gdn_conv: Vec<*mut c_void>, gdn_rec: Vec<*mut f32>,
                     saved_qkv: Vec<*mut c_void>, saved_dec: Vec<*mut f32>, saved_beta: Vec<*mut f32>,
                 }
-                let srv_mtp_k: usize = std::env::var("LUCY_SERVE_MTP_K").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3).min(15);
+                let srv_mtp_k: usize = std::env::var("LUCY_SERVE_MTP_K").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default_mtp_k).min(15);
                 let srv_mtp: Option<SrvMtpWeights> = if srv_mtp_k > 0 {
                     let mtp_vm_alloc = (1 + srv_mtp_k).max(df_b_model).max(9);
                     let mq = read_linear_f16(&map, "mtp.layers.0.self_attn.q_proj")?;
                     let mk = read_linear_f16(&map, "mtp.layers.0.self_attn.k_proj")?;
                     let mv = read_linear_f16(&map, "mtp.layers.0.self_attn.v_proj")?;
                     let mo = read_linear_f16(&map, "mtp.layers.0.self_attn.o_proj")?;
-                    let kv_idx_m = r;
+                    let kv_rows_m = gqa_nkvh_rank * GQA_HD;
                     let mtp_gqa = SrvW8Gqa {
-                        q_proj: upload_w8a16(&slice_rows_u16(&mq, H, r * (GQA_NQH_RANK * GQA_HD * 2), GQA_NQH_RANK * GQA_HD * 2), GQA_NQH_RANK * GQA_HD * 2, H, st)?,
-                        k_proj: upload_w8a16(&slice_rows_u16(&mk, H, kv_idx_m * GQA_HD, GQA_HD), GQA_HD, H, st)?,
-                        v_proj: upload_w8a16(&slice_rows_u16(&mv, H, kv_idx_m * GQA_HD, GQA_HD), GQA_HD, H, st)?,
-                        o_proj: upload_w8a16(&slice_cols_u16(&mo, H, 16 * GQA_HD, r * (GQA_NQH_RANK * GQA_HD), GQA_NQH_RANK * GQA_HD), H, GQA_NQH_RANK * GQA_HD, st)?,
+                        q_proj: upload_w8a16(&slice_rows_u16(&mq, H, r * (gqa_nqh_rank * GQA_HD * 2), gqa_nqh_rank * GQA_HD * 2), gqa_nqh_rank * GQA_HD * 2, H, st)?,
+                        k_proj: upload_w8a16(&slice_rows_u16(&mk, H, r * kv_rows_m, kv_rows_m), kv_rows_m, H, st)?,
+                        v_proj: upload_w8a16(&slice_rows_u16(&mv, H, r * kv_rows_m, kv_rows_m), kv_rows_m, H, st)?,
+                        o_proj: upload_w8a16(&slice_cols_u16(&mo, H, 16 * GQA_HD, r * (gqa_nqh_rank * GQA_HD), gqa_nqh_rank * GQA_HD), H, gqa_nqh_rank * GQA_HD, st)?,
                         q_norm: upload_u16(&read_f16_u16_vec(&map, "mtp.layers.0.self_attn.q_norm.weight")?, st)?,
                         k_norm: upload_u16(&read_f16_u16_vec(&map, "mtp.layers.0.self_attn.k_norm.weight")?, st)?,
                     };
@@ -2081,11 +2275,11 @@ mod cuda_impl {
                     let mshu = read_linear_f16(&map, "mtp.layers.0.mlp.shared_expert.up_proj")?;
                     let mshd = read_linear_f16(&map, "mtp.layers.0.mlp.shared_expert.down_proj")?;
                     let max_kv = max_seq.min(16384);
-                    let d_k = dev_alloc(max_kv * GQA_NKVH_RANK * GQA_HD * 2)?;
-                    let d_v = dev_alloc(max_kv * GQA_NKVH_RANK * GQA_HD * 2)?;
+                    let d_k = dev_alloc(max_kv * gqa_nkvh_rank * GQA_HD * 2)?;
+                    let d_v = dev_alloc(max_kv * gqa_nkvh_rank * GQA_HD * 2)?;
                     unsafe {
-                        v100_sm70_memset_zero(d_k, max_kv * GQA_NKVH_RANK * GQA_HD * 2, st);
-                        v100_sm70_memset_zero(d_v, max_kv * GQA_NKVH_RANK * GQA_HD * 2, st);
+                        v100_sm70_memset_zero(d_k, max_kv * gqa_nkvh_rank * GQA_HD * 2, st);
+                        v100_sm70_memset_zero(d_v, max_kv * gqa_nkvh_rank * GQA_HD * 2, st);
                     }
                     let mut gdn_conv = Vec::with_capacity(30);
                     let mut gdn_rec = Vec::with_capacity(30);
@@ -2093,15 +2287,15 @@ mod cuda_impl {
                     let mut saved_dec = Vec::with_capacity(30);
                     let mut saved_beta = Vec::with_capacity(30);
                     for _ in 0..30 {
-                        gdn_conv.push(dev_alloc(3 * GDN_CONV_CH_RANK * 2)?);
-                        gdn_rec.push(dev_alloc(GDN_NVH_RANK * 128 * 128 * 4)? as *mut f32);
-                        saved_qkv.push(dev_alloc(mtp_vm_alloc * GDN_CONV_CH_RANK * 2)?);
-                        saved_dec.push(dev_alloc(mtp_vm_alloc * GDN_NVH_RANK * 4)? as *mut f32);
-                        saved_beta.push(dev_alloc(mtp_vm_alloc * GDN_NVH_RANK * 4)? as *mut f32);
+                        gdn_conv.push(dev_alloc(3 * gdn_conv_ch_rank * 2)?);
+                        gdn_rec.push(dev_alloc(gdn_nvh_rank * 128 * 128 * 4)? as *mut f32);
+                        saved_qkv.push(dev_alloc(mtp_vm_alloc * gdn_conv_ch_rank * 2)?);
+                        saved_dec.push(dev_alloc(mtp_vm_alloc * gdn_nvh_rank * 4)? as *mut f32);
+                        saved_beta.push(dev_alloc(mtp_vm_alloc * gdn_nvh_rank * 4)? as *mut f32);
                     }
-                    let (mgqw, mgsc) = pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "gate_proj", H, MOE_INTER, st)?;
-                    let (muqw, musc) = pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "up_proj", H, MOE_INTER, st)?;
-                    let (mdqw, mdsc) = pack_ct_experts_w4a8(&map, "mtp.layers.0.mlp.experts", e_start, "down_proj", MOE_INTER, H, st)?;
+                    let (mgqw, mgsc) = pack_ct_experts_w4a8_ex(&map, "mtp.layers.0.mlp.experts", e_start, experts_per_rank, "gate_proj", H, MOE_INTER, false, st)?;
+                    let (muqw, musc) = pack_ct_experts_w4a8_ex(&map, "mtp.layers.0.mlp.experts", e_start, experts_per_rank, "up_proj", H, MOE_INTER, false, st)?;
+                    let (mdqw, mdsc) = pack_ct_experts_w4a8_ex(&map, "mtp.layers.0.mlp.experts", e_start, experts_per_rank, "down_proj", MOE_INTER, H, false, st)?;
                     Some(SrvMtpWeights {
                         norm_emb: upload_u16(&read_f16_u16_vec(&map, "mtp.pre_fc_norm_embedding.weight")?, st)?,
                         norm_hid: upload_u16(&read_f16_u16_vec(&map, "mtp.pre_fc_norm_hidden.weight")?, st)?,
@@ -2112,9 +2306,9 @@ mod cuda_impl {
                         final_hc: load_hc_w8_srv(&map, "mtp.hyper_connection_mixer", false, st)?,
                         gqa: mtp_gqa,
                         router: upload_w8a16(&read_linear_f16(&map, "mtp.layers.0.mlp.gate")?, NUM_EXPERTS, H, st)?,
-                        sh_g: upload_w8a16(&slice_rows_u16(&mshg, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,
-                        sh_u: upload_w8a16(&slice_rows_u16(&mshu, H, r * SHARED_INTER_RANK, SHARED_INTER_RANK), SHARED_INTER_RANK, H, st)?,
-                        sh_d: upload_w8a16(&slice_cols_u16(&mshd, H, SHARED_INTER, r * SHARED_INTER_RANK, SHARED_INTER_RANK), H, SHARED_INTER_RANK, st)?,
+                        sh_g: upload_w8a16(&slice_rows_u16(&mshg, H, r * shared_inter_rank, shared_inter_rank), shared_inter_rank, H, st)?,
+                        sh_u: upload_w8a16(&slice_rows_u16(&mshu, H, r * shared_inter_rank, shared_inter_rank), shared_inter_rank, H, st)?,
+                        sh_d: upload_w8a16(&slice_cols_u16(&mshd, H, SHARED_INTER, r * shared_inter_rank, shared_inter_rank), H, shared_inter_rank, st)?,
                         sh_gs: upload_u16(&read_f16_u16_vec(&map, "mtp.layers.0.mlp.shared_expert_gate.weight")?, st)?,
                         gate_qw: mgqw, gate_sc: mgsc, up_qw: muqw, up_sc: musc, down_qw: mdqw, down_sc: mdsc,
                         d_e: dev_alloc(H * 2)?, d_en: dev_alloc(H * 2)?, d_ef: dev_alloc(H * 2)?,
@@ -2158,24 +2352,24 @@ mod cuda_impl {
                 let d_ple_gv = dev_alloc(chunk_cap * HC_H * 2)?;
                 let d_ple_gn = dev_alloc(chunk_cap * HC_H * 2)?;
                 let d_ple_conv_st = dev_alloc(max_slots * 9 * HC_H * 2)?;
-                let d_qkv = dev_alloc(chunk_cap * GDN_CONV_CH_RANK * 2)?;
-                let d_qkv_out = dev_alloc(chunk_cap * GDN_CONV_CH_RANK * 2)?;
-                let d_z = dev_alloc(chunk_cap * GDN_Z_RANK * 2)?;
-                let d_gdn_out = dev_alloc(chunk_cap * GDN_Z_RANK * 2)?;
-                let d_dec = dev_alloc(chunk_cap * GDN_NVH_RANK * 4)? as *mut f32;
-                let d_beta = dev_alloc(chunk_cap * GDN_NVH_RANK * 4)? as *mut f32;
-                let d_gqa_qproj = dev_alloc(chunk_cap * GQA_NQH_RANK * GQA_HD * 2 * 2)?;
-                let d_gqa_kproj = dev_alloc(chunk_cap * GQA_NKVH_RANK * GQA_HD * 2)?;
-                let d_gqa_vproj = dev_alloc(chunk_cap * GQA_NKVH_RANK * GQA_HD * 2)?;
-                let d_gqa_q = dev_alloc(chunk_cap * GQA_NQH_RANK * GQA_HD * 2)?;
-                let d_gqa_gate = dev_alloc(chunk_cap * GQA_NQH_RANK * GQA_HD * 2)?;
-                let d_gqa_out = dev_alloc(chunk_cap * GQA_NQH_RANK * GQA_HD * 2)?;
+                let d_qkv = dev_alloc(chunk_cap * gdn_conv_ch_rank * 2)?;
+                let d_qkv_out = dev_alloc(chunk_cap * gdn_conv_ch_rank * 2)?;
+                let d_z = dev_alloc(chunk_cap * gdn_z_rank * 2)?;
+                let d_gdn_out = dev_alloc(chunk_cap * gdn_z_rank * 2)?;
+                let d_dec = dev_alloc(chunk_cap * gdn_nvh_rank * 4)? as *mut f32;
+                let d_beta = dev_alloc(chunk_cap * gdn_nvh_rank * 4)? as *mut f32;
+                let d_gqa_qproj = dev_alloc(chunk_cap * gqa_nqh_rank * GQA_HD * 2 * 2)?;
+                let d_gqa_kproj = dev_alloc(chunk_cap * gqa_nkvh_rank * GQA_HD * 2)?;
+                let d_gqa_vproj = dev_alloc(chunk_cap * gqa_nkvh_rank * GQA_HD * 2)?;
+                let d_gqa_q = dev_alloc(chunk_cap * gqa_nqh_rank * GQA_HD * 2)?;
+                let d_gqa_gate = dev_alloc(chunk_cap * gqa_nqh_rank * GQA_HD * 2)?;
+                let d_gqa_out = dev_alloc(chunk_cap * gqa_nqh_rank * GQA_HD * 2)?;
                 let d_router = dev_alloc(chunk_cap * NUM_EXPERTS * 2)?;
                 let d_topk_ids = dev_alloc(chunk_cap * TOP_K * 4)? as *mut i32;
                 let d_topk_w = dev_alloc(chunk_cap * TOP_K * 4)? as *mut f32;
                 let d_moe_mid = dev_alloc(max_slots.max(512) * TOP_K * MOE_INTER * 2)?;
-                let d_sh_g = dev_alloc(chunk_cap * SHARED_INTER_RANK * 2)?;
-                let d_sh_u = dev_alloc(chunk_cap * SHARED_INTER_RANK * 2)?;
+                let d_sh_g = dev_alloc(chunk_cap * shared_inter_rank * 2)?;
+                let d_sh_u = dev_alloc(chunk_cap * shared_inter_rank * 2)?;
                 let d_sh_o = dev_alloc(chunk_cap * H * 2)?;
                 let d_sh_gs = dev_alloc(chunk_cap * 2)?;
                 let d_w_deq = dev_alloc(H * MOE_INTER * 2)?;
@@ -2224,7 +2418,7 @@ mod cuda_impl {
                     d_saved_beta_ptrs: *mut *const f32,
                 }
                 let bmtp_state: Option<BmtpState> = if use_batch_mtp && srv_mtp.is_some() && max_slots > 1 {
-                    let bmtp_kv_bytes = max_slots * BMTP_MAX_KV * GQA_NKVH_RANK * GQA_HD * 2;
+                    let bmtp_kv_bytes = max_slots * BMTP_MAX_KV * gqa_nkvh_rank * GQA_HD * 2;
                     let k_cache = dev_alloc(bmtp_kv_bytes)?;
                     let v_cache = dev_alloc(bmtp_kv_bytes)?;
                     unsafe {
@@ -2236,10 +2430,10 @@ mod cuda_impl {
                     let mut saved_dec = Vec::with_capacity(30);
                     let mut saved_beta = Vec::with_capacity(30);
                     for _ in 0..30 {
-                        saved_qkv_in.push(dev_alloc(BMTP_MAX_M * GDN_CONV_CH_RANK * 2)?);
-                        saved_qkv_out.push(dev_alloc(BMTP_MAX_M * GDN_CONV_CH_RANK * 2)?);
-                        saved_dec.push(dev_alloc(BMTP_MAX_M * GDN_NVH_RANK * 4)? as *mut f32);
-                        saved_beta.push(dev_alloc(BMTP_MAX_M * GDN_NVH_RANK * 4)? as *mut f32);
+                        saved_qkv_in.push(dev_alloc(BMTP_MAX_M * gdn_conv_ch_rank * 2)?);
+                        saved_qkv_out.push(dev_alloc(BMTP_MAX_M * gdn_conv_ch_rank * 2)?);
+                        saved_dec.push(dev_alloc(BMTP_MAX_M * gdn_nvh_rank * 4)? as *mut f32);
+                        saved_beta.push(dev_alloc(BMTP_MAX_M * gdn_nvh_rank * 4)? as *mut f32);
                     }
                     let d_saved_qkv_in_ptrs = dev_alloc(30 * 8)? as *mut *const c_void;
                     let d_saved_qkv_out_ptrs = dev_alloc(30 * 8)? as *mut *const c_void;
@@ -2285,17 +2479,17 @@ mod cuda_impl {
                 let d_ar_seq = dev_alloc(4)? as *mut u32;
                 const GQA_SPLITK_MAX_M: usize = 128;
                 const GQA_SPLITK_SPLITS: usize = 8;
-                let d_gqa_part_o = dev_alloc(GQA_SPLITK_MAX_M * GQA_NQH_RANK * GQA_SPLITK_SPLITS * GQA_HD * 4)?;
-                let d_gqa_part_m = dev_alloc(GQA_SPLITK_MAX_M * GQA_NQH_RANK * GQA_SPLITK_SPLITS * 4)?;
-                let d_gqa_part_l = dev_alloc(GQA_SPLITK_MAX_M * GQA_NQH_RANK * GQA_SPLITK_SPLITS * 4)?;
+                let d_gqa_part_o = dev_alloc(GQA_SPLITK_MAX_M * gqa_nqh_rank * GQA_SPLITK_SPLITS * GQA_HD * 4)?;
+                let d_gqa_part_m = dev_alloc(GQA_SPLITK_MAX_M * gqa_nqh_rank * GQA_SPLITK_SPLITS * 4)?;
+                let d_gqa_part_l = dev_alloc(GQA_SPLITK_MAX_M * gqa_nqh_rank * GQA_SPLITK_SPLITS * 4)?;
                 let use_legacy_moe = std::env::var("LUCY_MOE_LEGACY").map(|v| v == "1").unwrap_or(false);
                 let moe_oea_thresh: f32 = std::env::var("LUCY_MOE_OEA").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0);
                 unsafe { v100_sm70_lucy_vq_set_oea_thresh(moe_oea_thresh); }
                 if r == 0 && moe_oea_thresh > 0.0 { eprintln!("[Lucy 35B TP2] OEA enabled (thresh={:.4})", moe_oea_thresh); }
                 let force_dp4a_m1 = std::env::var("LUCY_MOE_DP4A_M1").map(|v| v == "1").unwrap_or(false);
                 let use_gqa_splitk = std::env::var("LUCY_GQA_SPLITK").map(|v| v != "0").unwrap_or(true);
-                let use_serve_graph = std::env::var("LUCY_SERVE_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
-                let mtp_k: usize = std::env::var("LUCY_SERVE_MTP_K").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3).min(7);
+                let use_serve_graph = offload_moe_layers == 0 && std::env::var("LUCY_SERVE_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
+                let mtp_k: usize = std::env::var("LUCY_SERVE_MTP_K").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default_mtp_k).min(7);
                 let mtp_relax: f32 = std::env::var("LUCY_SERVE_MTP_RELAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0f32).max(0.0f32);
                 let mtp_use_relax = mtp_relax > 0.0;
                 let mtp_relax_cfg = if mtp_use_relax {
@@ -2313,7 +2507,10 @@ mod cuda_impl {
                 let sync_both_ok = |ok: bool| -> bool {
                     graph_cap_flags[r].store(if ok { 1 } else { 0 }, Ordering::Release);
                     bar.wait();
-                    let both = graph_cap_flags[0].load(Ordering::Acquire) != 0 && graph_cap_flags[1].load(Ordering::Acquire) != 0;
+                    let mut both = true;
+                    for k in 0..tp_size {
+                        if graph_cap_flags[k].load(Ordering::Acquire) == 0 { both = false; }
+                    }
                     bar.wait();
                     both
                 };
@@ -2333,17 +2530,17 @@ mod cuda_impl {
                 let mut local_page_table = vec![-1i32; max_slots * max_pages_per_slot];
                 for l in 0..NUM_LAYERS {
                     if l % 4 == 3 {
-                        let kc = dev_alloc(num_kv_pages * KV_PAGE_SIZE * GQA_NKVH_RANK * GQA_HD)?;
-                        let vc = dev_alloc(num_kv_pages * KV_PAGE_SIZE * GQA_NKVH_RANK * GQA_HD)?;
-                        let ks = dev_alloc(num_kv_pages * KV_PAGE_SIZE * GQA_NKVH_RANK * 2)?;
-                        let vs = dev_alloc(num_kv_pages * KV_PAGE_SIZE * GQA_NKVH_RANK * 2)?;
+                        let kc = dev_alloc(num_kv_pages * KV_PAGE_SIZE * gqa_nkvh_rank * GQA_HD)?;
+                        let vc = dev_alloc(num_kv_pages * KV_PAGE_SIZE * gqa_nkvh_rank * GQA_HD)?;
+                        let ks = dev_alloc(num_kv_pages * KV_PAGE_SIZE * gqa_nkvh_rank * 2)?;
+                        let vs = dev_alloc(num_kv_pages * KV_PAGE_SIZE * gqa_nkvh_rank * 2)?;
                         gqa_k_cache.push(kc);
                         gqa_v_cache.push(vc);
                         gqa_k_scale.push(ks);
                         gqa_v_scale.push(vs);
                     } else {
-                        let cs = dev_alloc(max_slots * 3 * GDN_CONV_CH_RANK * 2)?;
-                        let rs = dev_alloc(max_slots * GDN_NVH_RANK * 128 * 128 * 4)?;
+                        let cs = dev_alloc(max_slots * 3 * gdn_conv_ch_rank * 2)?;
+                        let rs = dev_alloc(max_slots * gdn_nvh_rank * 128 * 128 * 4)?;
                         gdn_conv_st.push(cs);
                         gdn_rec_st.push(rs as *mut f32);
                     }
@@ -2353,8 +2550,8 @@ mod cuda_impl {
 
                 if r == 0 {
                     println!(
-                        "[Lucy v1.5 Serve GPU {:?}] 48층 로드 완료 ({:.2}s) | max_slots={} max_seq={} | kv=paged_q8 ({:.1}GiB, {} pages, {} tok) | ram_prefix_gb={} min_prefix_tok={} stride={} | http://{} (model={})",
-                        devs, t_load.elapsed().as_secs_f64(), max_slots, max_seq,
+                        "[Lucy v1.5 Serve TP{} GPU {:?}] 40L loaded ({:.2}s) | moe_gpu={}/40 offload_ram={} | max_slots={} max_seq={} | kv=paged_q8 ({:.1}GiB, {} pages, {} tok) | ram_prefix_gb={} min_prefix_tok={} stride={} | http://{} (model={})",
+                        tp_size, devs, t_load.elapsed().as_secs_f64(), gpu_moe_layers, offload_moe_layers, max_slots, max_seq,
                         kv_pool_gb, num_kv_pages, num_kv_pages * KV_PAGE_SIZE,
                         prefix_cfg.capacity_gb(), prefix_cfg.min_prefix_tokens, prefix_cfg.stride_tokens,
                         bind_s, model_s
@@ -2395,7 +2592,7 @@ mod cuda_impl {
                         cur_ar_src(step), d_ar_out,
                         d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
                         pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32,
-                        step, m * H as i32, r as i32, 2, st,
+                        step, m * H as i32, r as i32, tp_size as i32, st,
                     );
                 };
                 let (d_gdn_conv_ptrs, d_mtp_conv_ptrs, d_gdn_rec_ptrs, d_mtp_rec_ptrs) = if let Some(ref mtp) = srv_mtp {
@@ -2429,6 +2626,52 @@ mod cuda_impl {
                         v100_sm70_qwen4_hc_mix_f16(d_hnorm, d_hc_ml, d_mixed, m, HC as i32, H as i32, st);
                     }
                 };
+                const STAGE_MAX_E: usize = 64;
+                struct MoeOffloadStage {
+                    d_gate: *mut u32,
+                    d_up: *mut u32,
+                    d_down: *mut u32,
+                    d_gate_sc: *mut c_void,
+                    d_up_sc: *mut c_void,
+                    d_down_sc: *mut c_void,
+                    d_topk_ids: *mut i32,
+                    d_y_f32: *mut f32,
+                    h_ids_d2h: *mut i32,
+                    h_ids_remap: *mut i32,
+                    remap_stride: usize,
+                }
+                let moe_stage: Option<MoeOffloadStage> = if offload_moe_layers > 0 {
+                    let mut max_gu = 0usize; let mut max_dn = 0usize;
+                    let mut max_gu_sc = 0usize; let mut max_dn_sc = 0usize;
+                    for lg in &layers {
+                        if lg.moe.offloaded_host {
+                            max_gu = max_gu.max(lg.moe.exp_gu_bytes);
+                            max_dn = max_dn.max(lg.moe.exp_dn_bytes);
+                            max_gu_sc = max_gu_sc.max(lg.moe.exp_gu_sc_bytes);
+                            max_dn_sc = max_dn_sc.max(lg.moe.exp_dn_sc_bytes);
+                        }
+                    }
+                    let d_gate = dev_alloc((STAGE_MAX_E * max_gu).max(64))? as *mut u32;
+                    let d_up = dev_alloc((STAGE_MAX_E * max_gu).max(64))? as *mut u32;
+                    let d_down = dev_alloc((STAGE_MAX_E * max_dn).max(64))? as *mut u32;
+                    let d_gate_sc = if max_gu_sc > 0 { dev_alloc(STAGE_MAX_E * max_gu_sc)? } else { std::ptr::null_mut() };
+                    let d_up_sc = if max_gu_sc > 0 { dev_alloc(STAGE_MAX_E * max_gu_sc)? } else { std::ptr::null_mut() };
+                    let d_down_sc = if max_dn_sc > 0 { dev_alloc(STAGE_MAX_E * max_dn_sc)? } else { std::ptr::null_mut() };
+                    let remap_stride = 512 * TOP_K;
+                    let d_topk_ids_st = dev_alloc(remap_stride * 4)? as *mut i32;
+                    let d_y_f32_st = dev_alloc(512 * H * 4)? as *mut f32;
+                    let h_ids_d2h = unsafe { v100_sm70_alloc_pinned_host(remap_stride * 4) } as *mut i32;
+                    let h_ids_remap = unsafe { v100_sm70_alloc_pinned_host(4 * remap_stride * 4) } as *mut i32;
+                    if h_ids_d2h.is_null() || h_ids_remap.is_null() {
+                        return Err("v100_sm70_alloc_pinned_host failed for MoE staging".into());
+                    }
+                    Some(MoeOffloadStage {
+                        d_gate, d_up, d_down, d_gate_sc, d_up_sc, d_down_sc,
+                        d_topk_ids: d_topk_ids_st, d_y_f32: d_y_f32_st, h_ids_d2h, h_ids_remap, remap_stride,
+                    })
+                } else {
+                    None
+                };
                 let run_moe = |moe: &SrvW8Moe, m: usize, out_buf: *mut c_void| unsafe {
                     let mi = m as i32;
                     let rtr_ok = m <= 64 && NUM_EXPERTS == 256 && TOP_K == 8
@@ -2437,7 +2680,157 @@ mod cuda_impl {
                         v100_sm70_w8a16_linear_f16(d_mixed, moe.router.i8p, moe.router.sc, d_router, mi, NUM_EXPERTS as i32, H as i32, st);
                         v100_sm70_qwen4_router_topk_f16(d_router, d_topk_ids, d_topk_w, mi, NUM_EXPERTS as i32, TOP_K as i32, st);
                     }
-                    if moe.lvq_profile > 0 {
+                    if moe.offloaded_host {
+                        let stg = moe_stage.as_ref().unwrap();
+                        let mut off = 0usize;
+                        while off < m {
+                            let sub = (m - off).min(512);
+                            let n_ids = sub * TOP_K;
+                            let sub_x = (d_mixed as *const u8).add(off * H * 2) as *const c_void;
+                            let sub_out = (out_buf as *mut u8).add(off * H * 2) as *mut c_void;
+                            let sub_w = d_topk_w.add(off * TOP_K);
+                            v100_sm70_memcpy_d2h(stg.h_ids_d2h as *mut c_void, d_topk_ids.add(off * TOP_K) as *const c_void, n_ids * 4, st);
+                            v100_sm70_stream_sync(st);
+                            let ids_slice = std::slice::from_raw_parts(stg.h_ids_d2h, n_ids);
+                            let mut present = [false; NUM_EXPERTS];
+                            for &eid in ids_slice {
+                                if eid >= 0 {
+                                    let eu = eid as usize;
+                                    if eu >= e_start && eu < e_start + experts_per_rank {
+                                        present[eu - e_start] = true;
+                                    }
+                                }
+                            }
+                            let mut unique_le = [0usize; NUM_EXPERTS];
+                            let mut u_cnt = 0usize;
+                            for le in 0..experts_per_rank {
+                                if present[le] {
+                                    unique_le[u_cnt] = le;
+                                    u_cnt += 1;
+                                }
+                            }
+                            if u_cnt == 0 {
+                                v100_sm70_memset_zero(sub_out, sub * H * 2, st);
+                            } else {
+                                let multi_pass = u_cnt > STAGE_MAX_E;
+                                let mut p_start = 0usize;
+                                let mut pass_idx = 0usize;
+                                while p_start < u_cnt {
+                                    let pass_u = (u_cnt - p_start).min(STAGE_MAX_E);
+                                    let mut le_to_slot = [-1i32; NUM_EXPERTS];
+                                    for i in 0..pass_u {
+                                        le_to_slot[unique_le[p_start + i]] = i as i32;
+                                    }
+                                    let h_remap_ptr = stg.h_ids_remap.add((pass_idx & 3) * stg.remap_stride);
+                                    let remap_slice = std::slice::from_raw_parts_mut(h_remap_ptr, n_ids);
+                                    for j in 0..n_ids {
+                                        let eid = ids_slice[j];
+                                        if eid >= 0 {
+                                            let eu = eid as usize;
+                                            if eu >= e_start && eu < e_start + experts_per_rank {
+                                                remap_slice[j] = le_to_slot[eu - e_start];
+                                            } else {
+                                                remap_slice[j] = -1;
+                                            }
+                                        } else {
+                                            remap_slice[j] = -1;
+                                        }
+                                    }
+                                    v100_sm70_memcpy_h2d(stg.d_topk_ids as *mut c_void, h_remap_ptr as *const c_void, n_ids * 4, st);
+                                    let mut si = 0usize;
+                                    while si < pass_u {
+                                        let le0 = unique_le[p_start + si];
+                                        let mut run = 1usize;
+                                        while si + run < pass_u && unique_le[p_start + si + run] == le0 + run {
+                                            run += 1;
+                                        }
+                                        v100_sm70_memcpy_h2d(
+                                            (stg.d_gate as *mut u8).add(si * moe.exp_gu_bytes) as *mut c_void,
+                                            (moe.gate_qw as *const u8).add(le0 * moe.exp_gu_bytes) as *const c_void,
+                                            run * moe.exp_gu_bytes, st,
+                                        );
+                                        v100_sm70_memcpy_h2d(
+                                            (stg.d_up as *mut u8).add(si * moe.exp_gu_bytes) as *mut c_void,
+                                            (moe.up_qw as *const u8).add(le0 * moe.exp_gu_bytes) as *const c_void,
+                                            run * moe.exp_gu_bytes, st,
+                                        );
+                                        v100_sm70_memcpy_h2d(
+                                            (stg.d_down as *mut u8).add(si * moe.exp_dn_bytes) as *mut c_void,
+                                            (moe.down_qw as *const u8).add(le0 * moe.exp_dn_bytes) as *const c_void,
+                                            run * moe.exp_dn_bytes, st,
+                                        );
+                                        if moe.is_w4a8_g128 {
+                                            v100_sm70_memcpy_h2d(
+                                                (stg.d_gate_sc as *mut u8).add(si * moe.exp_gu_sc_bytes) as *mut c_void,
+                                                (moe.gate_sc as *const u8).add(le0 * moe.exp_gu_sc_bytes) as *const c_void,
+                                                run * moe.exp_gu_sc_bytes, st,
+                                            );
+                                            v100_sm70_memcpy_h2d(
+                                                (stg.d_up_sc as *mut u8).add(si * moe.exp_gu_sc_bytes) as *mut c_void,
+                                                (moe.up_sc as *const u8).add(le0 * moe.exp_gu_sc_bytes) as *const c_void,
+                                                run * moe.exp_gu_sc_bytes, st,
+                                            );
+                                            v100_sm70_memcpy_h2d(
+                                                (stg.d_down_sc as *mut u8).add(si * moe.exp_dn_sc_bytes) as *mut c_void,
+                                                (moe.down_sc as *const u8).add(le0 * moe.exp_dn_sc_bytes) as *const c_void,
+                                                run * moe.exp_dn_sc_bytes, st,
+                                            );
+                                        }
+                                        si += run;
+                                    }
+                                    if multi_pass {
+                                        let zero_y = if p_start == 0 { 1i32 } else { 0i32 };
+                                        if moe.lvq_profile > 0 {
+                                            v100_sm70_lucy_vq_moe_ep4_f32acc(
+                                                sub_x, stg.d_gate as *const u8, stg.d_up as *const u8, stg.d_down as *const u8,
+                                                stg.d_topk_ids, sub_w, stg.d_y_f32, zero_y,
+                                                sub as i32, TOP_K as i32, 0, pass_u as i32, H as i32, MOE_INTER as i32, moe.lvq_profile, st,
+                                            );
+                                        } else if moe.gate_sc.is_null() {
+                                            v100_sm70_fitq_t5_moe_ep4_f32acc(
+                                                sub_x, stg.d_gate as *const u8, stg.d_up as *const u8, stg.d_down as *const u8,
+                                                stg.d_topk_ids, sub_w, stg.d_y_f32, zero_y,
+                                                sub as i32, TOP_K as i32, 0, pass_u as i32, H as i32, MOE_INTER as i32, st,
+                                            );
+                                        } else {
+                                            v100_sm70_w4a8_g128_moe_ep4_f32acc(
+                                                sub_x, stg.d_gate, stg.d_gate_sc, stg.d_up, stg.d_up_sc, stg.d_down, stg.d_down_sc,
+                                                stg.d_topk_ids, sub_w, stg.d_y_f32, zero_y,
+                                                sub as i32, TOP_K as i32, 0, pass_u as i32, H as i32, MOE_INTER as i32, st,
+                                            );
+                                        }
+                                    } else if moe.lvq_profile > 0 {
+                                        v100_sm70_lucy_vq_moe_ep4_f16(
+                                            sub_x, stg.d_gate as *const u8, stg.d_up as *const u8, stg.d_down as *const u8,
+                                            stg.d_topk_ids, sub_w, sub_out,
+                                            sub as i32, TOP_K as i32, 0, pass_u as i32, H as i32, MOE_INTER as i32, moe.lvq_profile, st,
+                                        );
+                                    } else if moe.gate_sc.is_null() {
+                                        v100_sm70_fitq_t5_moe_ep4_f16(
+                                            sub_x, stg.d_gate as *const u8, stg.d_up as *const u8, stg.d_down as *const u8,
+                                            stg.d_topk_ids, sub_w, sub_out,
+                                            sub as i32, TOP_K as i32, 0, pass_u as i32, H as i32, MOE_INTER as i32, st,
+                                        );
+                                    } else {
+                                        v100_sm70_w4a8_g128_moe_ep4_f16(
+                                            sub_x, stg.d_gate, stg.d_gate_sc, stg.d_up, stg.d_up_sc, stg.d_down, stg.d_down_sc,
+                                            stg.d_topk_ids, sub_w, sub_out,
+                                            sub as i32, TOP_K as i32, 0, pass_u as i32, H as i32, MOE_INTER as i32, st,
+                                        );
+                                    }
+                                    p_start += pass_u;
+                                    pass_idx += 1;
+                                    if multi_pass && (pass_idx & 3) == 0 && p_start < u_cnt {
+                                        v100_sm70_stream_sync(st);
+                                    }
+                                }
+                                if multi_pass {
+                                    v100_sm70_f32_to_f16(stg.d_y_f32, sub_out, (sub * H) as i32, st);
+                                }
+                            }
+                            off += sub;
+                        }
+                    } else if moe.lvq_profile > 0 {
                         let mut off = 0usize;
                         while off < m {
                             let sub = (m - off).min(2048);
@@ -2447,7 +2840,7 @@ mod cuda_impl {
                                 d_topk_ids.add(off * TOP_K),
                                 d_topk_w.add(off * TOP_K),
                                 (out_buf as *mut u8).add(off * H * 2) as *mut c_void,
-                                sub as i32, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, moe.lvq_profile, st,
+                                sub as i32, TOP_K as i32, e_start as i32, experts_per_rank as i32, H as i32, MOE_INTER as i32, moe.lvq_profile, st,
                             );
                             off += sub;
                         }
@@ -2461,7 +2854,7 @@ mod cuda_impl {
                                 d_topk_ids.add(off * TOP_K),
                                 d_topk_w.add(off * TOP_K),
                                 (out_buf as *mut u8).add(off * H * 2) as *mut c_void,
-                                sub as i32, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                                sub as i32, TOP_K as i32, e_start as i32, experts_per_rank as i32, H as i32, MOE_INTER as i32, st,
                             );
                             off += sub;
                         }
@@ -2477,7 +2870,7 @@ mod cuda_impl {
                                 d_topk_ids.add(off * TOP_K),
                                 d_topk_w.add(off * TOP_K),
                                 (out_buf as *mut u8).add(off * H * 2) as *mut c_void,
-                                sub as i32, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                                sub as i32, TOP_K as i32, e_start as i32, experts_per_rank as i32, H as i32, MOE_INTER as i32, st,
                             );
                             off += sub;
                         }
@@ -2490,7 +2883,7 @@ mod cuda_impl {
                                 moe.gate_qw, moe.gate_sc, moe.up_qw, moe.up_sc, moe.down_qw, moe.down_sc,
                                 d_topk_ids.add(off * TOP_K), d_topk_w.add(off * TOP_K),
                                 (out_buf as *mut u8).add(off * H * 2) as *mut c_void,
-                                sub as i32, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                                sub as i32, TOP_K as i32, e_start as i32, experts_per_rank as i32, H as i32, MOE_INTER as i32, st,
                             );
                             off += sub;
                         }
@@ -2501,7 +2894,7 @@ mod cuda_impl {
                             moe.up_qw, moe.up_qz, moe.up_sc,
                             moe.down_qw, moe.down_qz, moe.down_sc,
                             d_topk_ids, d_topk_w, out_buf,
-                            mi, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                            mi, TOP_K as i32, e_start as i32, experts_per_rank as i32, H as i32, MOE_INTER as i32, st,
                         );
                     } else if m <= 512 {
                         v100_sm70_qwen4_moe_ep4_decode_f16(
@@ -2510,7 +2903,7 @@ mod cuda_impl {
                             moe.up_qw, moe.up_qz, moe.up_sc,
                             moe.down_qw, moe.down_qz, moe.down_sc,
                             d_topk_ids, d_topk_w, d_moe_mid, out_buf,
-                            mi, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st,
+                            mi, TOP_K as i32, e_start as i32, experts_per_rank as i32, H as i32, MOE_INTER as i32, st,
                         );
                     } else {
                         let mut h_ids = vec![0i32; m * TOP_K];
@@ -2518,11 +2911,11 @@ mod cuda_impl {
                         v100_sm70_memcpy_d2h(h_ids.as_mut_ptr() as *mut c_void, d_topk_ids as *const c_void, m * TOP_K * 4, st);
                         v100_sm70_memcpy_d2h(h_w.as_mut_ptr() as *mut c_void, d_topk_w as *const c_void, m * TOP_K * 4, st);
                         v100_sm70_stream_sync(st);
-                        let mut buckets: Vec<(Vec<i32>, Vec<f32>)> = (0..EXPERTS_PER_RANK).map(|_| (Vec::new(), Vec::new())).collect();
+                        let mut buckets: Vec<(Vec<i32>, Vec<f32>)> = (0..experts_per_rank).map(|_| (Vec::new(), Vec::new())).collect();
                         for tok_i in 0..m {
                             for tk in 0..TOP_K {
                                 let eid = h_ids[tok_i * TOP_K + tk] as usize;
-                                if eid >= e_start && eid < e_start + EXPERTS_PER_RANK {
+                                if eid >= e_start && eid < e_start + experts_per_rank {
                                     let le = eid - e_start;
                                     buckets[le].0.push(tok_i as i32);
                                     buckets[le].1.push(h_w[tok_i * TOP_K + tk]);
@@ -2531,7 +2924,7 @@ mod cuda_impl {
                         }
                         let mut flat_idx = Vec::with_capacity(m * TOP_K / 3);
                         let mut flat_w = Vec::with_capacity(m * TOP_K / 3);
-                        let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(EXPERTS_PER_RANK);
+                        let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(experts_per_rank);
                         for (le, (tids, tws)) in buckets.iter().enumerate() {
                             if !tids.is_empty() {
                                 let off = flat_idx.len();
@@ -2568,15 +2961,15 @@ mod cuda_impl {
                         v100_sm70_f32_to_f16(d_y_f32, out_buf, mi * H as i32, st);
                     }
                     let sh_ok = m <= 64
-                        && v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, moe.sh_gate.i8p, moe.sh_gate.sc, moe.sh_up.i8p, moe.sh_up.sc, moe.sh_gate_scalar, d_sh_g, d_sh_gs, mi, SHARED_INTER_RANK as i32, H as i32, st) == 0;
+                        && v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, moe.sh_gate.i8p, moe.sh_gate.sc, moe.sh_up.i8p, moe.sh_up.sc, moe.sh_gate_scalar, d_sh_g, d_sh_gs, mi, shared_inter_rank as i32, H as i32, st) == 0;
                     if sh_ok {
-                        v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, moe.sh_down.i8p, moe.sh_down.sc, d_sh_gs, out_buf, mi, H as i32, SHARED_INTER_RANK as i32, st);
+                        v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, moe.sh_down.i8p, moe.sh_down.sc, d_sh_gs, out_buf, mi, H as i32, shared_inter_rank as i32, st);
                     } else {
-                        v100_sm70_w8a16_linear_f16(d_mixed, moe.sh_gate.i8p, moe.sh_gate.sc, d_sh_g, mi, SHARED_INTER_RANK as i32, H as i32, st);
-                        v100_sm70_w8a16_linear_f16(d_mixed, moe.sh_up.i8p, moe.sh_up.sc, d_sh_u, mi, SHARED_INTER_RANK as i32, H as i32, st);
-                        v100_sm70_swiglu_f16(d_sh_g, d_sh_u, d_sh_g, mi * SHARED_INTER_RANK as i32, st);
+                        v100_sm70_w8a16_linear_f16(d_mixed, moe.sh_gate.i8p, moe.sh_gate.sc, d_sh_g, mi, shared_inter_rank as i32, H as i32, st);
+                        v100_sm70_w8a16_linear_f16(d_mixed, moe.sh_up.i8p, moe.sh_up.sc, d_sh_u, mi, shared_inter_rank as i32, H as i32, st);
+                        v100_sm70_swiglu_f16(d_sh_g, d_sh_u, d_sh_g, mi * shared_inter_rank as i32, st);
                         v100_sm70_f16_linear_f16(d_mixed, moe.sh_gate_scalar, d_sh_gs, mi, 1, H as i32, st);
-                        v100_sm70_w8a16_linear_f16(d_sh_g, moe.sh_down.i8p, moe.sh_down.sc, d_sh_o, mi, H as i32, SHARED_INTER_RANK as i32, st);
+                        v100_sm70_w8a16_linear_f16(d_sh_g, moe.sh_down.i8p, moe.sh_down.sc, d_sh_o, mi, H as i32, shared_inter_rank as i32, st);
                         v100_sm70_qwen4_shared_gate_add_f16(out_buf, d_sh_o, d_sh_gs, mi, H as i32, st);
                     }
                 };
@@ -2611,8 +3004,8 @@ mod cuda_impl {
                                         }
                                         v100_sm70_qwen4_mtp_add_embed_batch_f16(d_hc_ml, d_ple_emb, d_hyper, bi, H as i32, st);
                                         run_hc_mix(&mtp.attn_hc, bi, false);
-                                        v100_sm70_w8a16_dual_linear_f16(d_mixed, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, bi, H as i32, st);
-                                        v100_sm70_qwen35_gqa_prep_kv_prefill_indirect(d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, mtp.gqa.q_norm, mtp.gqa.k_norm, d_gqa_q, d_gqa_gate, mtp.d_k, mtp.d_v, bi, d_mtp_pos, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st);
+                                        v100_sm70_w8a16_dual_linear_f16(d_mixed, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, (gqa_nkvh_rank * GQA_HD) as i32, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, (gqa_nkvh_rank * GQA_HD) as i32, bi, H as i32, st);
+                                        v100_sm70_qwen35_gqa_prep_kv_prefill_indirect(d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, mtp.gqa.q_norm, mtp.gqa.k_norm, d_gqa_q, d_gqa_gate, mtp.d_k, mtp.d_v, bi, d_mtp_pos, gqa_nqh_rank as i32, gqa_nkvh_rank as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st);
                                         v100_sm70_q4_graph_end_instantiate(st, &mut exec) == 0 && !exec.is_null()
                                     } else { false }
                                 };
@@ -2633,12 +3026,12 @@ mod cuda_impl {
                             v100_sm70_qwen4_mtp_add_embed_batch_f16(d_hc_ml, d_ple_emb, d_hyper, bi, H as i32, st);
                             run_hc_mix(&mtp.attn_hc, bi, false);
                             if b <= 8 {
-                                v100_sm70_w8a16_dual_linear_f16(d_mixed, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, bi, H as i32, st);
+                                v100_sm70_w8a16_dual_linear_f16(d_mixed, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, (gqa_nkvh_rank * GQA_HD) as i32, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, (gqa_nkvh_rank * GQA_HD) as i32, bi, H as i32, st);
                             } else {
-                                v100_sm70_w8a16_linear_f16(d_mixed, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, bi, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
-                                v100_sm70_w8a16_linear_f16(d_mixed, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, bi, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
+                                v100_sm70_w8a16_linear_f16(d_mixed, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, bi, (gqa_nkvh_rank * GQA_HD) as i32, H as i32, st);
+                                v100_sm70_w8a16_linear_f16(d_mixed, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, bi, (gqa_nkvh_rank * GQA_HD) as i32, H as i32, st);
                             }
-                            v100_sm70_qwen35_gqa_prep_kv_prefill_f16(d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, mtp.gqa.q_norm, mtp.gqa.k_norm, d_gqa_q, d_gqa_gate, mtp.d_k, mtp.d_v, bi, mpos_i, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st);
+                            v100_sm70_qwen35_gqa_prep_kv_prefill_f16(d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, mtp.gqa.q_norm, mtp.gqa.k_norm, d_gqa_q, d_gqa_gate, mtp.d_k, mtp.d_v, bi, mpos_i, gqa_nqh_rank as i32, gqa_nkvh_rank as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st);
                         }
                         if use_g { mtp_kv_warmed.insert(b); }
                     }
@@ -2735,28 +3128,28 @@ mod cuda_impl {
                     let ple_slot = (d_ple_conv_st as *mut u8).add(slot * PLE_CONV_BYTES_PER_RANK) as *mut c_void;
                     v100_sm70_memcpy_h2d(ple_slot, snap.ple_conv_st.as_ptr() as *const c_void, PLE_CONV_BYTES_PER_RANK, st);
                     for gi in 0..GDN_NUM_LAYERS {
-                        let cs_slot = (gdn_conv_st[gi] as *mut u8).add(slot * GDN_CONV_BYTES_PER_LAYER) as *mut c_void;
-                        let rs_slot = (gdn_rec_st[gi] as *mut u8).add(slot * GDN_REC_BYTES_PER_LAYER) as *mut c_void;
+                        let cs_slot = (gdn_conv_st[gi] as *mut u8).add(slot * gdn_conv_bytes_per_layer) as *mut c_void;
+                        let rs_slot = (gdn_rec_st[gi] as *mut u8).add(slot * gdn_rec_bytes_per_layer) as *mut c_void;
                         v100_sm70_memcpy_h2d(
                             cs_slot,
-                            snap.gdn_conv_st[gi * GDN_CONV_BYTES_PER_LAYER..].as_ptr() as *const c_void,
-                            GDN_CONV_BYTES_PER_LAYER,
+                            snap.gdn_conv_st[gi * gdn_conv_bytes_per_layer..].as_ptr() as *const c_void,
+                            gdn_conv_bytes_per_layer,
                             st,
                         );
                         v100_sm70_memcpy_h2d(
                             rs_slot,
-                            snap.gdn_rec_st[gi * GDN_REC_BYTES_PER_LAYER..].as_ptr() as *const c_void,
-                            GDN_REC_BYTES_PER_LAYER,
+                            snap.gdn_rec_st[gi * gdn_rec_bytes_per_layer..].as_ptr() as *const c_void,
+                            gdn_rec_bytes_per_layer,
                             st,
                         );
                     }
                     let plen = snap.prefix_len;
                     if plen > 0 {
-                        let kv_layer = plen * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
-                        let sc_layer = plen * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
+                        let kv_layer = plen * gqa_kv_bytes_per_tok;
+                        let sc_layer = plen * gqa_scale_bytes_per_tok;
                         let kv_al = (kv_layer + 255) & !255;
                         let sc_al = (sc_layer + 255) & !255;
-                        let buf = if (GQA_KV_BYTES_PER_TOKEN_PER_LAYER & 15) == 0 && (GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER & 1) == 0 {
+                        let buf = if (gqa_kv_bytes_per_tok & 15) == 0 && (gqa_scale_bytes_per_tok & 1) == 0 {
                             ensure_kv_snap_scratch(kv_al * 2 + sc_al * 2)
                         } else {
                             std::ptr::null_mut()
@@ -2775,7 +3168,7 @@ mod cuda_impl {
                                     d_kf, d_vf, d_ksf, d_vsf,
                                     d_page_table as *const i32, slot as i32, max_pages_per_slot as i32,
                                     gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
-                                    plen as i32, GQA_KV_BYTES_PER_TOKEN_PER_LAYER as i32, GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER as i32, st,
+                                    plen as i32, gqa_kv_bytes_per_tok as i32, gqa_scale_bytes_per_tok as i32, st,
                                 );
                             }
                         } else {
@@ -2786,12 +3179,12 @@ mod cuda_impl {
                                     let phys = pt[pt_base + pi] as usize;
                                     let tok_start = pi * KV_PAGE_SIZE;
                                     let tok_cnt = (plen - tok_start).min(KV_PAGE_SIZE);
-                                    let kv_bytes = tok_cnt * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
-                                    let sc_bytes = tok_cnt * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
-                                    let gpu_kv_off = phys * KV_PAGE_SIZE * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
-                                    let gpu_sc_off = phys * KV_PAGE_SIZE * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
-                                    let host_kv_off = qi * kv_layer + tok_start * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
-                                    let host_sc_off = qi * sc_layer + tok_start * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
+                                    let kv_bytes = tok_cnt * gqa_kv_bytes_per_tok;
+                                    let sc_bytes = tok_cnt * gqa_scale_bytes_per_tok;
+                                    let gpu_kv_off = phys * KV_PAGE_SIZE * gqa_kv_bytes_per_tok;
+                                    let gpu_sc_off = phys * KV_PAGE_SIZE * gqa_scale_bytes_per_tok;
+                                    let host_kv_off = qi * kv_layer + tok_start * gqa_kv_bytes_per_tok;
+                                    let host_sc_off = qi * sc_layer + tok_start * gqa_scale_bytes_per_tok;
                                     v100_sm70_memcpy_h2d((gqa_k_cache[qi] as *mut u8).add(gpu_kv_off) as *mut c_void, snap.gqa_k_cache[host_kv_off..].as_ptr() as *const c_void, kv_bytes, st);
                                     v100_sm70_memcpy_h2d((gqa_v_cache[qi] as *mut u8).add(gpu_kv_off) as *mut c_void, snap.gqa_v_cache[host_kv_off..].as_ptr() as *const c_void, kv_bytes, st);
                                     v100_sm70_memcpy_h2d((gqa_k_scale[qi] as *mut u8).add(gpu_sc_off) as *mut c_void, snap.gqa_k_scale[host_sc_off..].as_ptr() as *const c_void, sc_bytes, st);
@@ -2802,32 +3195,32 @@ mod cuda_impl {
                     }
                 };
                 let capture_slot_to_snapshot = |slot: usize, prefix_len: usize, pt: &[i32]| -> RankSnapshot {
-                    let mut snap = RankSnapshot::allocate_sized(prefix_len, PLE_CONV_BYTES_PER_RANK, GDN_NUM_LAYERS * GDN_CONV_BYTES_PER_LAYER, GDN_NUM_LAYERS * GDN_REC_BYTES_PER_LAYER, GQA_NUM_LAYERS * prefix_len * GQA_KV_BYTES_PER_TOKEN_PER_LAYER, GQA_NUM_LAYERS * prefix_len * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER);
+                    let mut snap = RankSnapshot::allocate_sized(prefix_len, PLE_CONV_BYTES_PER_RANK, GDN_NUM_LAYERS * gdn_conv_bytes_per_layer, GDN_NUM_LAYERS * gdn_rec_bytes_per_layer, GQA_NUM_LAYERS * prefix_len * gqa_kv_bytes_per_tok, GQA_NUM_LAYERS * prefix_len * gqa_scale_bytes_per_tok);
                     unsafe {
                         let ple_slot = (d_ple_conv_st as *const u8).add(slot * PLE_CONV_BYTES_PER_RANK) as *const c_void;
                         v100_sm70_memcpy_d2h(snap.ple_conv_st.as_mut_ptr() as *mut c_void, ple_slot, PLE_CONV_BYTES_PER_RANK, st);
                         for gi in 0..GDN_NUM_LAYERS {
-                            let cs_slot = (gdn_conv_st[gi] as *const u8).add(slot * GDN_CONV_BYTES_PER_LAYER) as *const c_void;
-                            let rs_slot = (gdn_rec_st[gi] as *const u8).add(slot * GDN_REC_BYTES_PER_LAYER) as *const c_void;
+                            let cs_slot = (gdn_conv_st[gi] as *const u8).add(slot * gdn_conv_bytes_per_layer) as *const c_void;
+                            let rs_slot = (gdn_rec_st[gi] as *const u8).add(slot * gdn_rec_bytes_per_layer) as *const c_void;
                             v100_sm70_memcpy_d2h(
-                                snap.gdn_conv_st[gi * GDN_CONV_BYTES_PER_LAYER..].as_mut_ptr() as *mut c_void,
+                                snap.gdn_conv_st[gi * gdn_conv_bytes_per_layer..].as_mut_ptr() as *mut c_void,
                                 cs_slot,
-                                GDN_CONV_BYTES_PER_LAYER,
+                                gdn_conv_bytes_per_layer,
                                 st,
                             );
                             v100_sm70_memcpy_d2h(
-                                snap.gdn_rec_st[gi * GDN_REC_BYTES_PER_LAYER..].as_mut_ptr() as *mut c_void,
+                                snap.gdn_rec_st[gi * gdn_rec_bytes_per_layer..].as_mut_ptr() as *mut c_void,
                                 rs_slot,
-                                GDN_REC_BYTES_PER_LAYER,
+                                gdn_rec_bytes_per_layer,
                                 st,
                             );
                         }
                         if prefix_len > 0 {
-                            let kv_layer = prefix_len * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
-                            let sc_layer = prefix_len * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
+                            let kv_layer = prefix_len * gqa_kv_bytes_per_tok;
+                            let sc_layer = prefix_len * gqa_scale_bytes_per_tok;
                             let kv_al = (kv_layer + 255) & !255;
                             let sc_al = (sc_layer + 255) & !255;
-                            let buf = if (GQA_KV_BYTES_PER_TOKEN_PER_LAYER & 15) == 0 && (GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER & 1) == 0 {
+                            let buf = if (gqa_kv_bytes_per_tok & 15) == 0 && (gqa_scale_bytes_per_tok & 1) == 0 {
                                 ensure_kv_snap_scratch(kv_al * 2 + sc_al * 2)
                             } else {
                                 std::ptr::null_mut()
@@ -2842,7 +3235,7 @@ mod cuda_impl {
                                         gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                         d_page_table as *const i32, slot as i32, max_pages_per_slot as i32,
                                         d_kf, d_vf, d_ksf, d_vsf,
-                                        prefix_len as i32, GQA_KV_BYTES_PER_TOKEN_PER_LAYER as i32, GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER as i32, st,
+                                        prefix_len as i32, gqa_kv_bytes_per_tok as i32, gqa_scale_bytes_per_tok as i32, st,
                                     );
                                     v100_sm70_memcpy_d2h(snap.gqa_k_cache[qi * kv_layer..].as_mut_ptr() as *mut c_void, d_kf, kv_layer, st);
                                     v100_sm70_memcpy_d2h(snap.gqa_v_cache[qi * kv_layer..].as_mut_ptr() as *mut c_void, d_vf, kv_layer, st);
@@ -2857,12 +3250,12 @@ mod cuda_impl {
                                         let phys = pt[pt_base + pi] as usize;
                                         let tok_start = pi * KV_PAGE_SIZE;
                                         let tok_cnt = (prefix_len - tok_start).min(KV_PAGE_SIZE);
-                                        let kv_bytes = tok_cnt * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
-                                        let sc_bytes = tok_cnt * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
-                                        let gpu_kv_off = phys * KV_PAGE_SIZE * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
-                                        let gpu_sc_off = phys * KV_PAGE_SIZE * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
-                                        let host_kv_off = qi * kv_layer + tok_start * GQA_KV_BYTES_PER_TOKEN_PER_LAYER;
-                                        let host_sc_off = qi * sc_layer + tok_start * GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER;
+                                        let kv_bytes = tok_cnt * gqa_kv_bytes_per_tok;
+                                        let sc_bytes = tok_cnt * gqa_scale_bytes_per_tok;
+                                        let gpu_kv_off = phys * KV_PAGE_SIZE * gqa_kv_bytes_per_tok;
+                                        let gpu_sc_off = phys * KV_PAGE_SIZE * gqa_scale_bytes_per_tok;
+                                        let host_kv_off = qi * kv_layer + tok_start * gqa_kv_bytes_per_tok;
+                                        let host_sc_off = qi * sc_layer + tok_start * gqa_scale_bytes_per_tok;
                                         v100_sm70_memcpy_d2h(snap.gqa_k_cache[host_kv_off..].as_mut_ptr() as *mut c_void, (gqa_k_cache[qi] as *const u8).add(gpu_kv_off) as *const c_void, kv_bytes, st);
                                         v100_sm70_memcpy_d2h(snap.gqa_v_cache[host_kv_off..].as_mut_ptr() as *mut c_void, (gqa_v_cache[qi] as *const u8).add(gpu_kv_off) as *const c_void, kv_bytes, st);
                                         v100_sm70_memcpy_d2h(snap.gqa_k_scale[host_sc_off..].as_mut_ptr() as *mut c_void, (gqa_k_scale[qi] as *const u8).add(gpu_sc_off) as *const c_void, sc_bytes, st);
@@ -2983,7 +3376,7 @@ mod cuda_impl {
                 }
                 let mut kv_pool = KvPagePool::new(max_slots, max_pages_per_slot, num_kv_pages);
                 let mark_pt_dirty = || {
-                    for k in 0..2 {
+                    for k in 0..tp_size {
                         pt_dirty[k].store(true, Ordering::Release);
                     }
                 };
@@ -3515,10 +3908,10 @@ mod cuda_impl {
                                     let ple_slot = (d_ple_conv_st as *mut u8).add(slot * 9 * HC_H * 2) as *mut c_void;
                                     v100_sm70_memset_zero(ple_slot, 9 * HC_H * 2, st);
                                     for gi in 0..30 {
-                                        let cs_slot = (gdn_conv_st[gi] as *mut u8).add(slot * 3 * GDN_CONV_CH_RANK * 2) as *mut c_void;
-                                        let rs_slot = gdn_rec_st[gi].add(slot * GDN_NVH_RANK * 128 * 128) as *mut c_void;
-                                        v100_sm70_memset_zero(cs_slot, 3 * GDN_CONV_CH_RANK * 2, st);
-                                        v100_sm70_memset_zero(rs_slot, GDN_NVH_RANK * 128 * 128 * 4, st);
+                                        let cs_slot = (gdn_conv_st[gi] as *mut u8).add(slot * 3 * gdn_conv_ch_rank * 2) as *mut c_void;
+                                        let rs_slot = gdn_rec_st[gi].add(slot * gdn_nvh_rank * 128 * 128) as *mut c_void;
+                                        v100_sm70_memset_zero(cs_slot, 3 * gdn_conv_ch_rank * 2, st);
+                                        v100_sm70_memset_zero(rs_slot, gdn_nvh_rank * 128 * 128 * 4, st);
                                     }
                                 }
                                 v100_sm70_memcpy_h2d(d_x_in, h_emb.as_ptr() as *const c_void, clen * H * 2, st);
@@ -3550,29 +3943,29 @@ mod cuda_impl {
                                 let ar_in = cur_ar_src(ar_step);
                                 match &lg.attn {
                                     SrvW8Attn::Gdn(g) => {
-                                        let cs_slot = unsafe { (gdn_conv_st[gi] as *mut u8).add(slot * 3 * GDN_CONV_CH_RANK * 2) as *mut c_void };
-                                        let rs_slot = unsafe { gdn_rec_st[gi].add(slot * GDN_NVH_RANK * 128 * 128) };
+                                        let cs_slot = unsafe { (gdn_conv_st[gi] as *mut u8).add(slot * 3 * gdn_conv_ch_rank * 2) as *mut c_void };
+                                        let rs_slot = unsafe { gdn_rec_st[gi].add(slot * gdn_nvh_rank * 128 * 128) };
                                         unsafe {
-                                            v100_sm70_w8a16_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, ci, GDN_CONV_CH_RANK as i32, H as i32, st);
-                                            v100_sm70_w8a16_linear_f16(d_mixed, g.in_z.i8p, g.in_z.sc, d_z, ci, GDN_Z_RANK as i32, H as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, ci, gdn_conv_ch_rank as i32, H as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, g.in_z.i8p, g.in_z.sc, d_z, ci, gdn_z_rank as i32, H as i32, st);
                                         }
                                         unsafe {
-                                            v100_sm70_gdn_conv1d_silu_prefill_2d_f16(d_qkv, cs_slot, g.conv1d, d_qkv_out, ci, GDN_CONV_CH_RANK as i32, st);
-                                            v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, ci, GDN_NVH_RANK as i32, H as i32, st);
+                                            v100_sm70_gdn_conv1d_silu_prefill_2d_f16(d_qkv, cs_slot, g.conv1d, d_qkv_out, ci, gdn_conv_ch_rank as i32, st);
+                                            v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, ci, gdn_nvh_rank as i32, H as i32, st);
                                         }
                                         unsafe {
-                                            v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, rs_slot, d_gdn_out, ci, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                            v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, rs_slot, d_gdn_out, ci, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
                                         }
                                         unsafe {
-                                            v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, ci, H as i32, GDN_Z_RANK as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, ci, H as i32, gdn_z_rank as i32, st);
                                         }
                                         gi += 1;
                                     }
                                     SrvW8Attn::Gqa(a) => {
                                         unsafe {
-                                            v100_sm70_w8a16_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, ci, (GQA_NQH_RANK * GQA_HD * 2) as i32, H as i32, st);
-                                            v100_sm70_w8a16_linear_f16(d_mixed, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, ci, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
-                                            v100_sm70_w8a16_linear_f16(d_mixed, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, ci, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, ci, (gqa_nqh_rank * GQA_HD * 2) as i32, H as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, ci, (gqa_nkvh_rank * GQA_HD) as i32, H as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, ci, (gqa_nkvh_rank * GQA_HD) as i32, H as i32, st);
                                         }
                                         unsafe {
                                             v100_sm70_qwen35_gqa_prep_kv_prefill_paged_q8(
@@ -3580,7 +3973,7 @@ mod cuda_impl {
                                                 d_gqa_q, d_gqa_gate,
                                                 gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                                 d_page_table, slot as i32, max_pages_per_slot as i32,
-                                                ci, start_pos as i32, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                ci, start_pos as i32, gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                 GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                             );
                                         }
@@ -3589,12 +3982,12 @@ mod cuda_impl {
                                                 d_gqa_q, d_gqa_gate,
                                                 gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                                 d_page_table, slot as i32, max_pages_per_slot as i32,
-                                                d_gqa_out, ci, start_pos as i32, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                d_gqa_out, ci, start_pos as i32, gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                 GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                             );
                                         }
                                         unsafe {
-                                            v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, ci, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, ci, H as i32, (gqa_nqh_rank * GQA_HD) as i32, st);
                                         }
                                         qi += 1;
                                     }
@@ -3737,7 +4130,7 @@ mod cuda_impl {
                                     let mut rng_state = init_rng_state(pf.req.sampling.seed, (pf.slot as u64).wrapping_add(pf.req.prompt_ids.len() as u64).wrapping_add(total_reqs.load(Ordering::Relaxed) as u64));
                                     let nt = if use_topk {
                                         let mut cands = Vec::with_capacity(64);
-                                        for kr in 0..2 {
+                                        for kr in 0..tp_size {
                                             for tk in 0..16 {
                                                 let p = topk_slots[0][kr][tk].load(Ordering::Acquire);
                                                 let v = f32::from_bits((p >> 32) as u32);
@@ -3748,7 +4141,7 @@ mod cuda_impl {
                                         sample_from_candidates(&cands, &pf.req.sampling, &mut rng_state)
                                     } else {
                                         let mut bv = -1e30f32; let mut best = 0i32;
-                                        for k in 0..2 {
+                                        for k in 0..tp_size {
                                             let p = argmax_slots[0][k].load(Ordering::Acquire);
                                             let v = f32::from_bits((p >> 32) as u32);
                                             let id = (p & 0xFFFF_FFFF) as i32;
@@ -3900,21 +4293,21 @@ mod cuda_impl {
                                                 run_hc_mix(&lg.attn_hc, mi, true);
                                                 match &lg.attn {
                                                     SrvW8Attn::Gdn(g) => {
-                                                        v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mi, H as i32, st);
-                                                        v100_sm70_gdn_conv1d_silu_slots_f16(d_qkv, gdn_conv_st[gi], g.conv1d, d_qkv_out, d_slot_ids, mi, GDN_CONV_CH_RANK as i32, st);
-                                                        v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, mi, GDN_NVH_RANK as i32, H as i32, st);
-                                                        v100_sm70_gdn_delta_rule_gated_norm_sigmoid_slots_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, gdn_rec_st[gi], d_gdn_out, d_slot_ids, mi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
-                                                        v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_buf0, mi, H as i32, GDN_Z_RANK as i32, st);
+                                                        v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, gdn_conv_ch_rank as i32, g.in_z.i8p, g.in_z.sc, d_z, gdn_z_rank as i32, mi, H as i32, st);
+                                                        v100_sm70_gdn_conv1d_silu_slots_f16(d_qkv, gdn_conv_st[gi], g.conv1d, d_qkv_out, d_slot_ids, mi, gdn_conv_ch_rank as i32, st);
+                                                        v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, mi, gdn_nvh_rank as i32, H as i32, st);
+                                                        v100_sm70_gdn_delta_rule_gated_norm_sigmoid_slots_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, gdn_rec_st[gi], d_gdn_out, d_slot_ids, mi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
+                                                        v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_buf0, mi, H as i32, gdn_z_rank as i32, st);
                                                         gi += 1;
                                                     }
                                                     SrvW8Attn::Gqa(a) => {
-                                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mi, H as i32, st);
+                                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (gqa_nqh_rank * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (gqa_nkvh_rank * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (gqa_nkvh_rank * GQA_HD) as i32, mi, H as i32, st);
                                                         v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(
                                                             d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
                                                             d_gqa_q, d_gqa_gate,
                                                             gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                                             d_page_table, d_slot_ids, d_pos_arr, mi, max_pages_per_slot as i32,
-                                                            GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                            gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                             GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                                         );
                                                         if use_gqa_splitk {
@@ -3924,7 +4317,7 @@ mod cuda_impl {
                                                                 d_page_table, d_slot_ids, d_pos_arr,
                                                                 d_gqa_part_o, d_gqa_part_m, d_gqa_part_l,
                                                                 d_gqa_out, mi, max_pages_per_slot as i32,
-                                                                GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                                gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                                 GQA_HD as i32, GQA_SPLITK_SPLITS as i32, (GQA_HD as f32).powf(-0.5), st,
                                                             );
                                                         } else {
@@ -3932,23 +4325,23 @@ mod cuda_impl {
                                                                 d_gqa_q, d_gqa_gate,
                                                                 gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                                                 d_page_table, d_slot_ids, d_pos_arr, d_gqa_out, mi, max_pages_per_slot as i32,
-                                                                GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                                gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                                 GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                                             );
                                                         }
-                                                        v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_buf0, mi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                                        v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_buf0, mi, H as i32, (gqa_nqh_rank * GQA_HD) as i32, st);
                                                         qi += 1;
                                                     }
                                                 }
                                                 v100_sm70_p2p128_hc_inject_2048_smallm_graph(
                                                     d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank0, r as i32, 2, st,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank0, r as i32, tp_size as i32, st,
                                                 );
                                                 run_hc_mix(&lg.mlp_hc, mi, true);
                                                 run_moe(&lg.moe, m, ar_buf1);
                                                 v100_sm70_p2p128_hc_inject_2048_smallm_graph(
                                                     d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank1, r as i32, 2, st,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank1, r as i32, tp_size as i32, st,
                                                 );
                                             }
                                             run_hc_mix(&final_hc, mi, false);
@@ -4000,27 +4393,27 @@ mod cuda_impl {
                                     match &lg.attn {
                                         SrvW8Attn::Gdn(g) => {
                                             unsafe {
-                                                v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mi, H as i32, st);
-                                                v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, mi, GDN_NVH_RANK as i32, H as i32, st);
-                                                v100_sm70_gdn_conv1d_silu_slots_f16(d_qkv, gdn_conv_st[gi], g.conv1d, d_qkv_out, d_slot_ids, mi, GDN_CONV_CH_RANK as i32, st);
+                                                v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, d_qkv, gdn_conv_ch_rank as i32, g.in_z.i8p, g.in_z.sc, d_z, gdn_z_rank as i32, mi, H as i32, st);
+                                                v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, d_dec, d_beta, mi, gdn_nvh_rank as i32, H as i32, st);
+                                                v100_sm70_gdn_conv1d_silu_slots_f16(d_qkv, gdn_conv_st[gi], g.conv1d, d_qkv_out, d_slot_ids, mi, gdn_conv_ch_rank as i32, st);
                                             }
                                             unsafe {
-                                                v100_sm70_gdn_delta_rule_gated_norm_sigmoid_slots_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, gdn_rec_st[gi], d_gdn_out, d_slot_ids, mi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                v100_sm70_gdn_delta_rule_gated_norm_sigmoid_slots_f16(d_qkv_out, d_z, d_dec, d_beta, g.norm_w, gdn_rec_st[gi], d_gdn_out, d_slot_ids, mi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
                                             }
                                             unsafe {
-                                                v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, mi, H as i32, GDN_Z_RANK as i32, st);
+                                                v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, mi, H as i32, gdn_z_rank as i32, st);
                                             }
                                             gi += 1;
                                         }
                                         SrvW8Attn::Gqa(a) => {
                                             unsafe {
-                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mi, H as i32, st);
+                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (gqa_nqh_rank * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (gqa_nkvh_rank * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (gqa_nkvh_rank * GQA_HD) as i32, mi, H as i32, st);
                                                 v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(
                                                     d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
                                                     d_gqa_q, d_gqa_gate,
                                                     gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                                     d_page_table, d_slot_ids, d_pos_arr, mi, max_pages_per_slot as i32,
-                                                    GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                    gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                     GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                                 );
                                             }
@@ -4032,7 +4425,7 @@ mod cuda_impl {
                                                         d_page_table, d_slot_ids, d_pos_arr,
                                                         d_gqa_part_o, d_gqa_part_m, d_gqa_part_l,
                                                         d_gqa_out, mi, max_pages_per_slot as i32,
-                                                        GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                        gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                         GQA_HD as i32, GQA_SPLITK_SPLITS as i32, (GQA_HD as f32).powf(-0.5), st,
                                                     );
                                                 } else {
@@ -4040,13 +4433,13 @@ mod cuda_impl {
                                                         d_gqa_q, d_gqa_gate,
                                                         gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                                         d_page_table, d_slot_ids, d_pos_arr, d_gqa_out, mi, max_pages_per_slot as i32,
-                                                        GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                        gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                         GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                                     );
                                                 }
                                             }
                                             unsafe {
-                                                v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, mi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                                v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, mi, H as i32, (gqa_nqh_rank * GQA_HD) as i32, st);
                                             }
                                             qi += 1;
                                         }
@@ -4124,7 +4517,7 @@ mod cuda_impl {
                                     if let Some(st_s) = active_slots[si].as_mut() {
                                         let nt = if use_topk && !st_s.sampling.is_greedy() {
                                             let mut cands = Vec::with_capacity(64);
-                                            for kr in 0..2 {
+                                            for kr in 0..tp_size {
                                                 for tk in 0..16 {
                                                     let p = topk_slots[bi][kr][tk].load(Ordering::Acquire);
                                                     let v = f32::from_bits((p >> 32) as u32);
@@ -4135,7 +4528,7 @@ mod cuda_impl {
                                             sample_from_candidates(&cands, &st_s.sampling, &mut st_s.rng_state)
                                         } else if use_topk {
                                             let mut bv = -1e30f32; let mut best = 0i32;
-                                            for kr in 0..2 {
+                                            for kr in 0..tp_size {
                                                 let p = topk_slots[bi][kr][0].load(Ordering::Acquire);
                                                 let v = f32::from_bits((p >> 32) as u32);
                                                 let id = (p & 0xFFFF_FFFF) as i32;
@@ -4144,7 +4537,7 @@ mod cuda_impl {
                                             best
                                         } else {
                                             let mut bv = -1e30f32; let mut best = 0i32;
-                                            for k in 0..2 {
+                                            for k in 0..tp_size {
                                                 let p = argmax_slots[bi][k].load(Ordering::Acquire);
                                                 let v = f32::from_bits((p >> 32) as u32);
                                                 let id = (p & 0xFFFF_FFFF) as i32;
@@ -4259,30 +4652,30 @@ mod cuda_impl {
                                                 v100_sm70_w8a16_linear_f16(mtp.d_hn, mtp.fc_hid.i8p, mtp.fc_hid.sc, mtp.d_hf, HC as i32, H as i32, H as i32, st);
                                                 v100_sm70_qwen4_mtp_add_embed_f16(mtp.d_hf, mtp.d_ef, d_hyper, H as i32, st);
                                                 run_hc_mix(&mtp.attn_hc, 1, true);
-                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, mtp.gqa.q_proj.i8p, mtp.gqa.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, 1, H as i32, st);
+                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, mtp.gqa.q_proj.i8p, mtp.gqa.q_proj.sc, d_gqa_qproj, (gqa_nqh_rank * GQA_HD * 2) as i32, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, (gqa_nkvh_rank * GQA_HD) as i32, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, (gqa_nkvh_rank * GQA_HD) as i32, 1, H as i32, st);
                                                 v100_sm70_qwen35_gqa_prep_kv_prefill_indirect(
                                                     d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, mtp.gqa.q_norm, mtp.gqa.k_norm,
                                                     d_gqa_q, d_gqa_gate, mtp.d_k, mtp.d_v, 1, d_mtp_pos,
-                                                    GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                                    gqa_nqh_rank as i32, gqa_nkvh_rank as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                                 );
                                                 v100_sm70_qwen35_gqa_verify_causal_gated_indirect(
                                                     d_gqa_q, d_gqa_gate, mtp.d_k, mtp.d_v, d_gqa_out,
-                                                    1, d_mtp_pos, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                    1, d_mtp_pos, gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                     GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                                 );
-                                                v100_sm70_w8a16_linear_f16(d_gqa_out, mtp.gqa.o_proj.i8p, mtp.gqa.o_proj.sc, ar_b0, 1, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                                v100_sm70_w8a16_linear_f16(d_gqa_out, mtp.gqa.o_proj.i8p, mtp.gqa.o_proj.sc, ar_b0, 1, H as i32, (gqa_nqh_rank * GQA_HD) as i32, st);
                                                 v100_sm70_p2p128_hc_inject_2048_smallm_graph(
                                                     d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, 1, b0, r as i32, 2, st,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, 1, b0, r as i32, tp_size as i32, st,
                                                 );
                                                 run_hc_mix(&mtp.mlp_hc, 1, true);
                                                 v100_sm70_w8a16_router_topk256_f16(d_mixed, mtp.router.i8p, mtp.router.sc, d_topk_ids, d_topk_w, 1, H as i32, st);
-                                                v100_sm70_w4a8_g128_moe_ep4_f16(d_mixed, mtp.gate_qw, mtp.gate_sc, mtp.up_qw, mtp.up_sc, mtp.down_qw, mtp.down_sc, d_topk_ids, d_topk_w, ar_b1, 1, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st);
-                                                v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, mtp.sh_u.i8p, mtp.sh_u.sc, mtp.sh_gs, d_sh_g, d_sh_gs, 1, SHARED_INTER_RANK as i32, H as i32, st);
-                                                v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_gs, ar_b1, 1, H as i32, SHARED_INTER_RANK as i32, st);
+                                                v100_sm70_w4a8_g128_moe_ep4_f16(d_mixed, mtp.gate_qw, mtp.gate_sc, mtp.up_qw, mtp.up_sc, mtp.down_qw, mtp.down_sc, d_topk_ids, d_topk_w, ar_b1, 1, TOP_K as i32, e_start as i32, experts_per_rank as i32, H as i32, MOE_INTER as i32, st);
+                                                v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, mtp.sh_u.i8p, mtp.sh_u.sc, mtp.sh_gs, d_sh_g, d_sh_gs, 1, shared_inter_rank as i32, H as i32, st);
+                                                v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_gs, ar_b1, 1, H as i32, shared_inter_rank as i32, st);
                                                 v100_sm70_p2p128_hc_inject_2048_smallm_graph(
                                                     d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, 1, b1, r as i32, 2, st,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, 1, b1, r as i32, tp_size as i32, st,
                                                 );
                                                 if do_sample {
                                                     run_hc_mix(&mtp.final_hc, 1, false);
@@ -4312,26 +4705,26 @@ mod cuda_impl {
                                         v100_sm70_qwen4_mtp_add_embed_f16(mtp.d_hf, mtp.d_ef, d_hyper, H as i32, st);
                                         run_hc_mix(&mtp.attn_hc, 1, true);
                                         let ar_in = cur_ar_src(*ar_s);
-                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, mtp.gqa.q_proj.i8p, mtp.gqa.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, 1, H as i32, st);
+                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, mtp.gqa.q_proj.i8p, mtp.gqa.q_proj.sc, d_gqa_qproj, (gqa_nqh_rank * GQA_HD * 2) as i32, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, (gqa_nkvh_rank * GQA_HD) as i32, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, (gqa_nkvh_rank * GQA_HD) as i32, 1, H as i32, st);
                                         v100_sm70_qwen35_gqa_prep_kv_prefill_f16(
                                             d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, mtp.gqa.q_norm, mtp.gqa.k_norm,
                                             d_gqa_q, d_gqa_gate, mtp.d_k, mtp.d_v, 1, mpos_i,
-                                            GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                            gqa_nqh_rank as i32, gqa_nkvh_rank as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                         );
                                         v100_sm70_qwen35_gqa_prefill_causal_gated_f16(
                                             d_gqa_q, d_gqa_gate, mtp.d_k, mtp.d_v, d_gqa_out,
-                                            1, mpos_i, GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                            1, mpos_i, gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                             GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                         );
-                                        v100_sm70_w8a16_linear_f16(d_gqa_out, mtp.gqa.o_proj.i8p, mtp.gqa.o_proj.sc, ar_in, 1, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                        v100_sm70_w8a16_linear_f16(d_gqa_out, mtp.gqa.o_proj.i8p, mtp.gqa.o_proj.sc, ar_in, 1, H as i32, (gqa_nqh_rank * GQA_HD) as i32, st);
                                         do_allreduce(1, *ar_s); *ar_s = (*ar_s).wrapping_add(1);
                                         v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, 1, HC as i32, H as i32, st);
                                         run_hc_mix(&mtp.mlp_hc, 1, true);
                                         let ar_b1 = cur_ar_src(*ar_s);
                                         v100_sm70_w8a16_router_topk256_f16(d_mixed, mtp.router.i8p, mtp.router.sc, d_topk_ids, d_topk_w, 1, H as i32, st);
-                                        v100_sm70_w4a8_g128_moe_ep4_f16(d_mixed, mtp.gate_qw, mtp.gate_sc, mtp.up_qw, mtp.up_sc, mtp.down_qw, mtp.down_sc, d_topk_ids, d_topk_w, ar_b1, 1, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st);
-                                        v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, mtp.sh_u.i8p, mtp.sh_u.sc, mtp.sh_gs, d_sh_g, d_sh_gs, 1, SHARED_INTER_RANK as i32, H as i32, st);
-                                        v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_gs, ar_b1, 1, H as i32, SHARED_INTER_RANK as i32, st);
+                                        v100_sm70_w4a8_g128_moe_ep4_f16(d_mixed, mtp.gate_qw, mtp.gate_sc, mtp.up_qw, mtp.up_sc, mtp.down_qw, mtp.down_sc, d_topk_ids, d_topk_w, ar_b1, 1, TOP_K as i32, e_start as i32, experts_per_rank as i32, H as i32, MOE_INTER as i32, st);
+                                        v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, mtp.sh_u.i8p, mtp.sh_u.sc, mtp.sh_gs, d_sh_g, d_sh_gs, 1, shared_inter_rank as i32, H as i32, st);
+                                        v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_gs, ar_b1, 1, H as i32, shared_inter_rank as i32, st);
                                         do_allreduce(1, *ar_s); *ar_s = (*ar_s).wrapping_add(1);
                                         v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, 1, HC as i32, H as i32, st);
                                         if do_sample {
@@ -4354,7 +4747,7 @@ mod cuda_impl {
                                     argmax_slots[0][r].store(((loc_val.to_bits() as u64) << 32) | (gid as u64), Ordering::Release);
                                     bar.wait();
                                     let mut bv = -1e30f32; let mut best = 0i32;
-                                    for k in 0..2 {
+                                    for k in 0..tp_size {
                                         let pv = argmax_slots[0][k].load(Ordering::Acquire);
                                         let v = f32::from_bits((pv >> 32) as u32);
                                         let id = (pv & 0xFFFF_FFFF) as i32;
@@ -4537,8 +4930,8 @@ mod cuda_impl {
                             let mtp_vm: usize = 1 + mtp_k;
                             let mtp_vmi: i32 = mtp_vm as i32;
                             let ple_st_bytes = 9 * HC_H * 2;
-                            let gdn_c_bytes = 3 * GDN_CONV_CH_RANK * 2;
-                            let gdn_r_bytes = GDN_NVH_RANK * 128 * 128 * 4;
+                            let gdn_c_bytes = 3 * gdn_conv_ch_rank * 2;
+                            let gdn_r_bytes = gdn_nvh_rank * 128 * 128 * 4;
                             let slot_ple_ptr = unsafe { (d_ple_conv_st as *mut u8).add(slot * ple_st_bytes) as *mut c_void };
                             let c1_ro_gdn = bmtp_state.is_some() && mtp_vm <= BMTP_MAX_M;
                             unsafe {
@@ -4607,27 +5000,27 @@ mod cuda_impl {
                                                 match &lg.attn {
                                                     SrvW8Attn::Gdn(g) => {
                                                         if let Some(ref bmtp) = bmtp_state.as_ref().filter(|_| c1_ro_gdn) {
-                                                            v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, bmtp.saved_qkv_in[gi], GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mtp_vmi, H as i32, st);
-                                                            v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, bmtp.saved_dec[gi], bmtp.saved_beta[gi], mtp_vmi, GDN_NVH_RANK as i32, H as i32, st);
-                                                            v100_sm70_gdn_conv1d_silu_verify_batch_f16(bmtp.saved_qkv_in[gi], gdn_conv_st[gi], g.conv1d, bmtp.saved_qkv_out[gi], bmtp.d_slot_c, 1, mtp_vmi, GDN_CONV_CH_RANK as i32, st);
-                                                            v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(bmtp.saved_qkv_out[gi], d_z, bmtp.saved_dec[gi], bmtp.saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, bmtp.d_slot_c, 1, mtp_vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                            v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, bmtp.saved_qkv_in[gi], gdn_conv_ch_rank as i32, g.in_z.i8p, g.in_z.sc, d_z, gdn_z_rank as i32, mtp_vmi, H as i32, st);
+                                                            v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, bmtp.saved_dec[gi], bmtp.saved_beta[gi], mtp_vmi, gdn_nvh_rank as i32, H as i32, st);
+                                                            v100_sm70_gdn_conv1d_silu_verify_batch_f16(bmtp.saved_qkv_in[gi], gdn_conv_st[gi], g.conv1d, bmtp.saved_qkv_out[gi], bmtp.d_slot_c, 1, mtp_vmi, gdn_conv_ch_rank as i32, st);
+                                                            v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(bmtp.saved_qkv_out[gi], d_z, bmtp.saved_dec[gi], bmtp.saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, bmtp.d_slot_c, 1, mtp_vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
                                                         } else {
-                                                            v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, mtp.saved_qkv[gi], GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mtp_vmi, H as i32, st);
-                                                            v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, mtp.saved_dec[gi], mtp.saved_beta[gi], mtp_vmi, GDN_NVH_RANK as i32, H as i32, st);
-                                                            v100_sm70_gdn_conv1d_silu_prefill_f16(mtp.saved_qkv[gi], mtp.gdn_conv[gi], g.conv1d, d_qkv_out, mtp_vmi, GDN_CONV_CH_RANK as i32, st);
-                                                            v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, mtp.saved_dec[gi], mtp.saved_beta[gi], g.norm_w, mtp.gdn_rec[gi], d_gdn_out, mtp_vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                            v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, mtp.saved_qkv[gi], gdn_conv_ch_rank as i32, g.in_z.i8p, g.in_z.sc, d_z, gdn_z_rank as i32, mtp_vmi, H as i32, st);
+                                                            v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, mtp.saved_dec[gi], mtp.saved_beta[gi], mtp_vmi, gdn_nvh_rank as i32, H as i32, st);
+                                                            v100_sm70_gdn_conv1d_silu_prefill_f16(mtp.saved_qkv[gi], mtp.gdn_conv[gi], g.conv1d, d_qkv_out, mtp_vmi, gdn_conv_ch_rank as i32, st);
+                                                            v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, mtp.saved_dec[gi], mtp.saved_beta[gi], g.norm_w, mtp.gdn_rec[gi], d_gdn_out, mtp_vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
                                                         }
-                                                        v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_buf0, mtp_vmi, H as i32, GDN_Z_RANK as i32, st);
+                                                        v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_buf0, mtp_vmi, H as i32, gdn_z_rank as i32, st);
                                                         gi += 1;
                                                     }
                                                     SrvW8Attn::Gqa(a) => {
-                                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mtp_vmi, H as i32, st);
+                                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (gqa_nqh_rank * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (gqa_nkvh_rank * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (gqa_nkvh_rank * GQA_HD) as i32, mtp_vmi, H as i32, st);
                                                         v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(
                                                             d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
                                                             d_gqa_q, d_gqa_gate,
                                                             gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                                             d_page_table, d_slot_ids, d_pos_arr, mtp_vmi, max_pages_per_slot as i32,
-                                                            GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                            gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                             GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                                         );
                                                         if use_gqa_splitk {
@@ -4637,7 +5030,7 @@ mod cuda_impl {
                                                                 d_page_table, d_slot_ids, d_pos_arr,
                                                                 d_gqa_part_o, d_gqa_part_m, d_gqa_part_l,
                                                                 d_gqa_out, mtp_vmi, max_pages_per_slot as i32,
-                                                                GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                                gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                                 GQA_HD as i32, GQA_SPLITK_SPLITS as i32, (GQA_HD as f32).powf(-0.5), st,
                                                             );
                                                         } else {
@@ -4645,23 +5038,23 @@ mod cuda_impl {
                                                                 d_gqa_q, d_gqa_gate,
                                                                 gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                                                 d_page_table, d_slot_ids, d_pos_arr, d_gqa_out, mtp_vmi, max_pages_per_slot as i32,
-                                                                GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                                gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                                 GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                                             );
                                                         }
-                                                        v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_buf0, mtp_vmi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                                        v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_buf0, mtp_vmi, H as i32, (gqa_nqh_rank * GQA_HD) as i32, st);
                                                         qi += 1;
                                                     }
                                                 }
                                                 v100_sm70_p2p128_hc_inject_2048_smallm_graph(
                                                     d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mtp_vmi, bank0, r as i32, 2, st,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mtp_vmi, bank0, r as i32, tp_size as i32, st,
                                                 );
                                                 run_hc_mix(&lg.mlp_hc, mtp_vmi, true);
                                                 run_moe(&lg.moe, mtp_vm, ar_buf1);
                                                 v100_sm70_p2p128_hc_inject_2048_smallm_graph(
                                                     d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mtp_vmi, bank1, r as i32, 2, st,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mtp_vmi, bank1, r as i32, tp_size as i32, st,
                                                 );
                                             }
                                             v100_sm70_memcpy_d2d(mtp.d_verify_hyper, d_hyper, mtp_vm * HC_H * 2, st);
@@ -4721,29 +5114,29 @@ mod cuda_impl {
                                         SrvW8Attn::Gdn(g) => {
                                             unsafe {
                                                 if let Some(ref bmtp) = bmtp_state.as_ref().filter(|_| c1_ro_gdn) {
-                                                    v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, bmtp.saved_qkv_in[gi], GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mtp_vmi, H as i32, st);
-                                                    v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, bmtp.saved_dec[gi], bmtp.saved_beta[gi], mtp_vmi, GDN_NVH_RANK as i32, H as i32, st);
-                                                    v100_sm70_gdn_conv1d_silu_verify_batch_f16(bmtp.saved_qkv_in[gi], gdn_conv_st[gi], g.conv1d, bmtp.saved_qkv_out[gi], bmtp.d_slot_c, 1, mtp_vmi, GDN_CONV_CH_RANK as i32, st);
-                                                    v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(bmtp.saved_qkv_out[gi], d_z, bmtp.saved_dec[gi], bmtp.saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, bmtp.d_slot_c, 1, mtp_vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                    v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, bmtp.saved_qkv_in[gi], gdn_conv_ch_rank as i32, g.in_z.i8p, g.in_z.sc, d_z, gdn_z_rank as i32, mtp_vmi, H as i32, st);
+                                                    v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, bmtp.saved_dec[gi], bmtp.saved_beta[gi], mtp_vmi, gdn_nvh_rank as i32, H as i32, st);
+                                                    v100_sm70_gdn_conv1d_silu_verify_batch_f16(bmtp.saved_qkv_in[gi], gdn_conv_st[gi], g.conv1d, bmtp.saved_qkv_out[gi], bmtp.d_slot_c, 1, mtp_vmi, gdn_conv_ch_rank as i32, st);
+                                                    v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(bmtp.saved_qkv_out[gi], d_z, bmtp.saved_dec[gi], bmtp.saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, bmtp.d_slot_c, 1, mtp_vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
                                                 } else {
-                                                    v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, mtp.saved_qkv[gi], GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mtp_vmi, H as i32, st);
-                                                    v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, mtp.saved_dec[gi], mtp.saved_beta[gi], mtp_vmi, GDN_NVH_RANK as i32, H as i32, st);
-                                                    v100_sm70_gdn_conv1d_silu_prefill_f16(mtp.saved_qkv[gi], mtp.gdn_conv[gi], g.conv1d, d_qkv_out, mtp_vmi, GDN_CONV_CH_RANK as i32, st);
-                                                    v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, mtp.saved_dec[gi], mtp.saved_beta[gi], g.norm_w, mtp.gdn_rec[gi], d_gdn_out, mtp_vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                    v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, mtp.saved_qkv[gi], gdn_conv_ch_rank as i32, g.in_z.i8p, g.in_z.sc, d_z, gdn_z_rank as i32, mtp_vmi, H as i32, st);
+                                                    v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, mtp.saved_dec[gi], mtp.saved_beta[gi], mtp_vmi, gdn_nvh_rank as i32, H as i32, st);
+                                                    v100_sm70_gdn_conv1d_silu_prefill_f16(mtp.saved_qkv[gi], mtp.gdn_conv[gi], g.conv1d, d_qkv_out, mtp_vmi, gdn_conv_ch_rank as i32, st);
+                                                    v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, mtp.saved_dec[gi], mtp.saved_beta[gi], g.norm_w, mtp.gdn_rec[gi], d_gdn_out, mtp_vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
                                                 }
-                                                v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, mtp_vmi, H as i32, GDN_Z_RANK as i32, st);
+                                                v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, mtp_vmi, H as i32, gdn_z_rank as i32, st);
                                             }
                                             gi += 1;
                                         }
                                         SrvW8Attn::Gqa(a) => {
                                             unsafe {
-                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mtp_vmi, H as i32, st);
+                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (gqa_nqh_rank * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (gqa_nkvh_rank * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (gqa_nkvh_rank * GQA_HD) as i32, mtp_vmi, H as i32, st);
                                                 v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(
                                                     d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
                                                     d_gqa_q, d_gqa_gate,
                                                     gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                                     d_page_table, d_slot_ids, d_pos_arr, mtp_vmi, max_pages_per_slot as i32,
-                                                    GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                    gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                     GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                                 );
                                                 if use_gqa_splitk {
@@ -4753,7 +5146,7 @@ mod cuda_impl {
                                                         d_page_table, d_slot_ids, d_pos_arr,
                                                         d_gqa_part_o, d_gqa_part_m, d_gqa_part_l,
                                                         d_gqa_out, mtp_vmi, max_pages_per_slot as i32,
-                                                        GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                        gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                         GQA_HD as i32, GQA_SPLITK_SPLITS as i32, (GQA_HD as f32).powf(-0.5), st,
                                                     );
                                                 } else {
@@ -4761,11 +5154,11 @@ mod cuda_impl {
                                                         d_gqa_q, d_gqa_gate,
                                                         gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                                         d_page_table, d_slot_ids, d_pos_arr, d_gqa_out, mtp_vmi, max_pages_per_slot as i32,
-                                                        GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                        gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                         GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                                     );
                                                 }
-                                                v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, mtp_vmi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                                v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, mtp_vmi, H as i32, (gqa_nqh_rank * GQA_HD) as i32, st);
                                             }
                                             qi += 1;
                                         }
@@ -4808,7 +5201,7 @@ mod cuda_impl {
                                     let mut target_dists: Vec<Vec<(i32, f32)>> = Vec::with_capacity(mtp_vm);
                                     for bi in 0..mtp_vm {
                                         let mut cands: Vec<(i32, f32)> = Vec::with_capacity(32);
-                                        for kr in 0..2 {
+                                        for kr in 0..tp_size {
                                             for tk in 0..16 {
                                                 let pv = topk_slots[bi][kr][tk].load(Ordering::Acquire);
                                                 cands.push(((pv & 0xFFFF_FFFF) as i32, f32::from_bits((pv >> 32) as u32)));
@@ -4845,7 +5238,7 @@ mod cuda_impl {
                                 let mut all_lgs: Vec<Vec<f32>> = Vec::with_capacity(mtp_vm);
                                 for bi in 0..mtp_vm {
                                     let mut cands: Vec<(i32, f32)> = Vec::with_capacity(64);
-                                    for kr in 0..2 {
+                                    for kr in 0..tp_size {
                                         for tk in 0..16 {
                                             let pv = topk_slots[bi][kr][tk].load(Ordering::Acquire);
                                             cands.push(((pv & 0xFFFF_FFFF) as i32, f32::from_bits((pv >> 32) as u32)));
@@ -4876,7 +5269,7 @@ mod cuda_impl {
                                 let mut target_outs = vec![0i32; mtp_vm];
                                 for bi in 0..mtp_vm {
                                     let mut bv = -1e30f32; let mut best = 0i32;
-                                    for k in 0..2 {
+                                    for k in 0..tp_size {
                                         let pv = argmax_slots[bi][k].load(Ordering::Acquire);
                                         let v = f32::from_bits((pv >> 32) as u32);
                                         let id = (pv & 0xFFFF_FFFF) as i32;
@@ -4901,8 +5294,8 @@ mod cuda_impl {
                                     let keep_m = (n_accept + 1) as i32;
                                     v100_sm70_memcpy_h2d(bmtp.d_keep_k as *mut c_void, &keep_m as *const i32 as *const c_void, 4, st);
                                     v100_sm70_qwen4_ple_conv_commit_batch_f16(d_ple_gn, d_ple_conv_st, bmtp.d_slot_c, bmtp.d_keep_k, 1, mtp_vmi, HC_H as i32, st);
-                                    v100_sm70_gdn_conv_commit_all30_f16(bmtp.d_saved_qkv_in_ptrs, d_gdn_conv_ptrs as *const *mut c_void, bmtp.d_slot_c, bmtp.d_keep_k, 1, mtp_vmi, GDN_CONV_CH_RANK as i32, 30, st);
-                                    v100_sm70_gdn_rec_commit_all30_f16(bmtp.d_saved_qkv_out_ptrs, bmtp.d_saved_dec_ptrs, bmtp.d_saved_beta_ptrs, d_gdn_rec_ptrs as *const *mut f32, bmtp.d_slot_c, bmtp.d_keep_k, 1, mtp_vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, 30, st);
+                                    v100_sm70_gdn_conv_commit_all30_f16(bmtp.d_saved_qkv_in_ptrs, d_gdn_conv_ptrs as *const *mut c_void, bmtp.d_slot_c, bmtp.d_keep_k, 1, mtp_vmi, gdn_conv_ch_rank as i32, 30, st);
+                                    v100_sm70_gdn_rec_commit_all30_f16(bmtp.d_saved_qkv_out_ptrs, bmtp.d_saved_dec_ptrs, bmtp.d_saved_beta_ptrs, d_gdn_rec_ptrs as *const *mut f32, bmtp.d_slot_c, bmtp.d_keep_k, 1, mtp_vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, 30, st);
                                 } else if n_accept == mtp_k {
                                     v100_sm70_memcpy_d2d(slot_ple_ptr, mtp.d_ple_conv, ple_st_bytes, st);
                                     v100_sm70_batch_copy_slot_u4(d_gdn_conv_ptrs as *const *mut c_void, d_mtp_conv_ptrs as *const *mut c_void, 30, gdn_c_bytes as i32, slot as i32, 0, st);
@@ -4923,8 +5316,8 @@ mod cuda_impl {
                                                     if let SrvW8Attn::Gdn(g) = &layers[l].attn {
                                                         let dc = (gdn_conv_st[gi] as *mut u8).add(slot * gdn_c_bytes) as *mut c_void;
                                                         let dr = (gdn_rec_st[gi] as *mut u8).add(slot * gdn_r_bytes) as *mut f32;
-                                                        v100_sm70_gdn_conv1d_silu_prefill_f16(mtp.saved_qkv[gi], dc, g.conv1d, d_qkv_out, keep_m, GDN_CONV_CH_RANK as i32, st);
-                                                        v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, mtp.saved_dec[gi], mtp.saved_beta[gi], g.norm_w, dr, d_gdn_out, keep_m, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                        v100_sm70_gdn_conv1d_silu_prefill_f16(mtp.saved_qkv[gi], dc, g.conv1d, d_qkv_out, keep_m, gdn_conv_ch_rank as i32, st);
+                                                        v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, mtp.saved_dec[gi], mtp.saved_beta[gi], g.norm_w, dr, d_gdn_out, keep_m, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
                                                         gi += 1;
                                                     }
                                                 }
@@ -4946,8 +5339,8 @@ mod cuda_impl {
                                             if let SrvW8Attn::Gdn(g) = &layers[l].attn {
                                                 let dc = (gdn_conv_st[gi] as *mut u8).add(slot * gdn_c_bytes) as *mut c_void;
                                                 let dr = (gdn_rec_st[gi] as *mut u8).add(slot * gdn_r_bytes) as *mut f32;
-                                                v100_sm70_gdn_conv1d_silu_prefill_f16(mtp.saved_qkv[gi], dc, g.conv1d, d_qkv_out, keep_m, GDN_CONV_CH_RANK as i32, st);
-                                                v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, mtp.saved_dec[gi], mtp.saved_beta[gi], g.norm_w, dr, d_gdn_out, keep_m, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
+                                                v100_sm70_gdn_conv1d_silu_prefill_f16(mtp.saved_qkv[gi], dc, g.conv1d, d_qkv_out, keep_m, gdn_conv_ch_rank as i32, st);
+                                                v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, mtp.saved_dec[gi], mtp.saved_beta[gi], g.norm_w, dr, d_gdn_out, keep_m, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
                                                 gi += 1;
                                             }
                                         }
@@ -5127,22 +5520,22 @@ mod cuda_impl {
                                                 v100_sm70_w8a16_linear_f16(bmtp.d_hn, mtp.fc_hid.i8p, mtp.fc_hid.sc, bmtp.d_hf, (c * HC) as i32, H as i32, H as i32, st);
                                                 v100_sm70_qwen4_mtp_add_embed_batch_f16(bmtp.d_hf, bmtp.d_ef, d_hyper, ci, H as i32, st);
                                                 run_hc_mix(&mtp.attn_hc, ci, true);
-                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, mtp.gqa.q_proj.i8p, mtp.gqa.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, ci, H as i32, st);
+                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, mtp.gqa.q_proj.i8p, mtp.gqa.q_proj.sc, d_gqa_qproj, (gqa_nqh_rank * GQA_HD * 2) as i32, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, (gqa_nkvh_rank * GQA_HD) as i32, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, (gqa_nkvh_rank * GQA_HD) as i32, ci, H as i32, st);
                                                 v100_sm70_qwen35_gqa_prep_kv_slots_f16(
                                                     d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, mtp.gqa.q_norm, mtp.gqa.k_norm,
                                                     d_gqa_q, d_gqa_gate, bmtp.k_cache, bmtp.v_cache,
                                                     bmtp.d_slot_c, bmtp.d_pos_c, ci, BMTP_MAX_KV as i32,
-                                                    GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                                    gqa_nqh_rank as i32, gqa_nkvh_rank as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                                 );
                                                 v100_sm70_qwen35_gqa_decode_gated_slots_f16(
                                                     d_gqa_q, d_gqa_gate, bmtp.k_cache, bmtp.v_cache, d_gqa_out,
                                                     bmtp.d_slot_c, bmtp.d_pos_c, ci, BMTP_MAX_KV as i32,
-                                                    GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                                    gqa_nqh_rank as i32, gqa_nkvh_rank as i32, GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                                 );
-                                                v100_sm70_w8a16_linear_f16(d_gqa_out, mtp.gqa.o_proj.i8p, mtp.gqa.o_proj.sc, ar_b0, ci, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                                v100_sm70_w8a16_linear_f16(d_gqa_out, mtp.gqa.o_proj.i8p, mtp.gqa.o_proj.sc, ar_b0, ci, H as i32, (gqa_nqh_rank * GQA_HD) as i32, st);
                                                 v100_sm70_p2p128_hc_inject_2048_smallm_graph(
                                                     d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, ci, b0, r as i32, 2, st,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, ci, b0, r as i32, tp_size as i32, st,
                                                 );
                                                 run_hc_mix(&mtp.mlp_hc, ci, true);
                                                 if c <= 8 && NUM_EXPERTS == 256 && TOP_K == 8 {
@@ -5151,21 +5544,21 @@ mod cuda_impl {
                                                     v100_sm70_w8a16_linear_f16(d_mixed, mtp.router.i8p, mtp.router.sc, d_router, ci, NUM_EXPERTS as i32, H as i32, st);
                                                     v100_sm70_qwen4_router_topk_f16(d_router, d_topk_ids, d_topk_w, ci, NUM_EXPERTS as i32, TOP_K as i32, st);
                                                 }
-                                                v100_sm70_w4a8_g128_moe_ep4_f16(d_mixed, mtp.gate_qw, mtp.gate_sc, mtp.up_qw, mtp.up_sc, mtp.down_qw, mtp.down_sc, d_topk_ids, d_topk_w, ar_b1, ci, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st);
+                                                v100_sm70_w4a8_g128_moe_ep4_f16(d_mixed, mtp.gate_qw, mtp.gate_sc, mtp.up_qw, mtp.up_sc, mtp.down_qw, mtp.down_sc, d_topk_ids, d_topk_w, ar_b1, ci, TOP_K as i32, e_start as i32, experts_per_rank as i32, H as i32, MOE_INTER as i32, st);
                                                 if c <= 8 {
-                                                    v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, mtp.sh_u.i8p, mtp.sh_u.sc, mtp.sh_gs, d_sh_g, d_sh_gs, ci, SHARED_INTER_RANK as i32, H as i32, st);
-                                                    v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_gs, ar_b1, ci, H as i32, SHARED_INTER_RANK as i32, st);
+                                                    v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, mtp.sh_u.i8p, mtp.sh_u.sc, mtp.sh_gs, d_sh_g, d_sh_gs, ci, shared_inter_rank as i32, H as i32, st);
+                                                    v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_gs, ar_b1, ci, H as i32, shared_inter_rank as i32, st);
                                                 } else {
-                                                    v100_sm70_w8a16_linear_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, d_sh_g, ci, SHARED_INTER_RANK as i32, H as i32, st);
-                                                    v100_sm70_w8a16_linear_f16(d_mixed, mtp.sh_u.i8p, mtp.sh_u.sc, d_sh_u, ci, SHARED_INTER_RANK as i32, H as i32, st);
-                                                    v100_sm70_swiglu_f16(d_sh_g, d_sh_u, d_sh_g, ci * SHARED_INTER_RANK as i32, st);
+                                                    v100_sm70_w8a16_linear_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, d_sh_g, ci, shared_inter_rank as i32, H as i32, st);
+                                                    v100_sm70_w8a16_linear_f16(d_mixed, mtp.sh_u.i8p, mtp.sh_u.sc, d_sh_u, ci, shared_inter_rank as i32, H as i32, st);
+                                                    v100_sm70_swiglu_f16(d_sh_g, d_sh_u, d_sh_g, ci * shared_inter_rank as i32, st);
                                                     v100_sm70_f16_linear_f16(d_mixed, mtp.sh_gs, d_sh_gs, ci, 1, H as i32, st);
-                                                    v100_sm70_w8a16_linear_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_o, ci, H as i32, SHARED_INTER_RANK as i32, st);
+                                                    v100_sm70_w8a16_linear_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_o, ci, H as i32, shared_inter_rank as i32, st);
                                                     v100_sm70_qwen4_shared_gate_add_f16(ar_b1, d_sh_o, d_sh_gs, ci, H as i32, st);
                                                 }
                                                 v100_sm70_p2p128_hc_inject_2048_smallm_graph(
                                                     d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, ci, b1, r as i32, 2, st,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, ci, b1, r as i32, tp_size as i32, st,
                                                 );
                                                 run_hc_mix(&mtp.final_hc, ci, false);
                                                 v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, ci, vocab_rank as i32, H as i32, st);
@@ -5195,19 +5588,19 @@ mod cuda_impl {
                                         v100_sm70_qwen4_mtp_add_embed_batch_f16(bmtp.d_hf, bmtp.d_ef, d_hyper, ci, H as i32, st);
                                         run_hc_mix(&mtp.attn_hc, ci, true);
                                         let ar_in = cur_ar_src(ar_step);
-                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, mtp.gqa.q_proj.i8p, mtp.gqa.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, ci, H as i32, st);
+                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, mtp.gqa.q_proj.i8p, mtp.gqa.q_proj.sc, d_gqa_qproj, (gqa_nqh_rank * GQA_HD * 2) as i32, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, (gqa_nkvh_rank * GQA_HD) as i32, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, (gqa_nkvh_rank * GQA_HD) as i32, ci, H as i32, st);
                                         v100_sm70_qwen35_gqa_prep_kv_slots_f16(
                                             d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, mtp.gqa.q_norm, mtp.gqa.k_norm,
                                             d_gqa_q, d_gqa_gate, bmtp.k_cache, bmtp.v_cache,
                                             bmtp.d_slot_c, bmtp.d_pos_c, ci, BMTP_MAX_KV as i32,
-                                            GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                            gqa_nqh_rank as i32, gqa_nkvh_rank as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                         );
                                         v100_sm70_qwen35_gqa_decode_gated_slots_f16(
                                             d_gqa_q, d_gqa_gate, bmtp.k_cache, bmtp.v_cache, d_gqa_out,
                                             bmtp.d_slot_c, bmtp.d_pos_c, ci, BMTP_MAX_KV as i32,
-                                            GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32, GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
+                                            gqa_nqh_rank as i32, gqa_nkvh_rank as i32, GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                         );
-                                        v100_sm70_w8a16_linear_f16(d_gqa_out, mtp.gqa.o_proj.i8p, mtp.gqa.o_proj.sc, ar_in, ci, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                        v100_sm70_w8a16_linear_f16(d_gqa_out, mtp.gqa.o_proj.i8p, mtp.gqa.o_proj.sc, ar_in, ci, H as i32, (gqa_nqh_rank * GQA_HD) as i32, st);
                                         do_allreduce(ci, ar_step); ar_step = ar_step.wrapping_add(1);
                                         v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, ci, HC as i32, H as i32, st);
                                         run_hc_mix(&mtp.mlp_hc, ci, true);
@@ -5218,16 +5611,16 @@ mod cuda_impl {
                                             v100_sm70_w8a16_linear_f16(d_mixed, mtp.router.i8p, mtp.router.sc, d_router, ci, NUM_EXPERTS as i32, H as i32, st);
                                             v100_sm70_qwen4_router_topk_f16(d_router, d_topk_ids, d_topk_w, ci, NUM_EXPERTS as i32, TOP_K as i32, st);
                                         }
-                                        v100_sm70_w4a8_g128_moe_ep4_f16(d_mixed, mtp.gate_qw, mtp.gate_sc, mtp.up_qw, mtp.up_sc, mtp.down_qw, mtp.down_sc, d_topk_ids, d_topk_w, ar_in2, ci, TOP_K as i32, e_start as i32, EXPERTS_PER_RANK as i32, H as i32, MOE_INTER as i32, st);
+                                        v100_sm70_w4a8_g128_moe_ep4_f16(d_mixed, mtp.gate_qw, mtp.gate_sc, mtp.up_qw, mtp.up_sc, mtp.down_qw, mtp.down_sc, d_topk_ids, d_topk_w, ar_in2, ci, TOP_K as i32, e_start as i32, experts_per_rank as i32, H as i32, MOE_INTER as i32, st);
                                         if c <= 8 {
-                                            v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, mtp.sh_u.i8p, mtp.sh_u.sc, mtp.sh_gs, d_sh_g, d_sh_gs, ci, SHARED_INTER_RANK as i32, H as i32, st);
-                                            v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_gs, ar_in2, ci, H as i32, SHARED_INTER_RANK as i32, st);
+                                            v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, mtp.sh_u.i8p, mtp.sh_u.sc, mtp.sh_gs, d_sh_g, d_sh_gs, ci, shared_inter_rank as i32, H as i32, st);
+                                            v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_gs, ar_in2, ci, H as i32, shared_inter_rank as i32, st);
                                         } else {
-                                            v100_sm70_w8a16_linear_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, d_sh_g, ci, SHARED_INTER_RANK as i32, H as i32, st);
-                                            v100_sm70_w8a16_linear_f16(d_mixed, mtp.sh_u.i8p, mtp.sh_u.sc, d_sh_u, ci, SHARED_INTER_RANK as i32, H as i32, st);
-                                            v100_sm70_swiglu_f16(d_sh_g, d_sh_u, d_sh_g, ci * SHARED_INTER_RANK as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, d_sh_g, ci, shared_inter_rank as i32, H as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_mixed, mtp.sh_u.i8p, mtp.sh_u.sc, d_sh_u, ci, shared_inter_rank as i32, H as i32, st);
+                                            v100_sm70_swiglu_f16(d_sh_g, d_sh_u, d_sh_g, ci * shared_inter_rank as i32, st);
                                             v100_sm70_f16_linear_f16(d_mixed, mtp.sh_gs, d_sh_gs, ci, 1, H as i32, st);
-                                            v100_sm70_w8a16_linear_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_o, ci, H as i32, SHARED_INTER_RANK as i32, st);
+                                            v100_sm70_w8a16_linear_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_o, ci, H as i32, shared_inter_rank as i32, st);
                                             v100_sm70_qwen4_shared_gate_add_f16(ar_in2, d_sh_o, d_sh_gs, ci, H as i32, st);
                                         }
                                         do_allreduce(ci, ar_step); ar_step = ar_step.wrapping_add(1);
@@ -5252,7 +5645,7 @@ mod cuda_impl {
                                 bar.wait();
                                 for bi in 0..c {
                                     let mut bv = -1e30f32; let mut best = 0i32;
-                                    for k in 0..2 {
+                                    for k in 0..tp_size {
                                         let pv = argmax_slots[bi][k].load(Ordering::Acquire);
                                         let v = f32::from_bits((pv >> 32) as u32);
                                         let id = (pv & 0xFFFF_FFFF) as i32;
@@ -5464,21 +5857,21 @@ mod cuda_impl {
                                                 }
                                                 match &lg.attn {
                                                     SrvW8Attn::Gdn(g) => {
-                                                        v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, bmtp.saved_qkv_in[gi], GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mi, H as i32, st);
-                                                        v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, bmtp.saved_dec[gi], bmtp.saved_beta[gi], mi, GDN_NVH_RANK as i32, H as i32, st);
-                                                        v100_sm70_gdn_conv1d_silu_verify_batch_f16(bmtp.saved_qkv_in[gi], gdn_conv_st[gi], g.conv1d, bmtp.saved_qkv_out[gi], bmtp.d_slot_c, ci, vmi, GDN_CONV_CH_RANK as i32, st);
-                                                        v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(bmtp.saved_qkv_out[gi], d_z, bmtp.saved_dec[gi], bmtp.saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, bmtp.d_slot_c, ci, vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
-                                                        v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_buf0, mi, H as i32, GDN_Z_RANK as i32, st);
+                                                        v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, bmtp.saved_qkv_in[gi], gdn_conv_ch_rank as i32, g.in_z.i8p, g.in_z.sc, d_z, gdn_z_rank as i32, mi, H as i32, st);
+                                                        v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, bmtp.saved_dec[gi], bmtp.saved_beta[gi], mi, gdn_nvh_rank as i32, H as i32, st);
+                                                        v100_sm70_gdn_conv1d_silu_verify_batch_f16(bmtp.saved_qkv_in[gi], gdn_conv_st[gi], g.conv1d, bmtp.saved_qkv_out[gi], bmtp.d_slot_c, ci, vmi, gdn_conv_ch_rank as i32, st);
+                                                        v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(bmtp.saved_qkv_out[gi], d_z, bmtp.saved_dec[gi], bmtp.saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, bmtp.d_slot_c, ci, vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
+                                                        v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_buf0, mi, H as i32, gdn_z_rank as i32, st);
                                                         gi += 1;
                                                     }
                                                     SrvW8Attn::Gqa(a) => {
-                                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mi, H as i32, st);
+                                                        v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (gqa_nqh_rank * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (gqa_nkvh_rank * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (gqa_nkvh_rank * GQA_HD) as i32, mi, H as i32, st);
                                                         v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(
                                                             d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
                                                             d_gqa_q, d_gqa_gate,
                                                             gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                                             d_page_table, d_slot_ids, d_pos_arr, mi, max_pages_per_slot as i32,
-                                                            GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                            gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                             GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                                         );
                                                         if use_gqa_splitk {
@@ -5488,7 +5881,7 @@ mod cuda_impl {
                                                                 d_page_table, d_slot_ids, d_pos_arr,
                                                                 d_gqa_part_o, d_gqa_part_m, d_gqa_part_l,
                                                                 d_gqa_out, mi, max_pages_per_slot as i32,
-                                                                GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                                gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                                 GQA_HD as i32, GQA_SPLITK_SPLITS as i32, (GQA_HD as f32).powf(-0.5), st,
                                                             );
                                                         } else {
@@ -5496,23 +5889,23 @@ mod cuda_impl {
                                                                 d_gqa_q, d_gqa_gate,
                                                                 gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                                                 d_page_table, d_slot_ids, d_pos_arr, d_gqa_out, mi, max_pages_per_slot as i32,
-                                                                GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                                gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                                 GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                                             );
                                                         }
-                                                        v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_buf0, mi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                                        v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_buf0, mi, H as i32, (gqa_nqh_rank * GQA_HD) as i32, st);
                                                         qi += 1;
                                                     }
                                                 }
                                                 v100_sm70_p2p128_hc_inject_2048_smallm_graph(
                                                     d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank0, r as i32, 2, st,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank0, r as i32, tp_size as i32, st,
                                                 );
                                                 run_hc_mix(&lg.mlp_hc, mi, true);
                                                 run_moe(&lg.moe, m, ar_buf1);
                                                 v100_sm70_p2p128_hc_inject_2048_smallm_graph(
                                                     d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank1, r as i32, 2, st,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank1, r as i32, tp_size as i32, st,
                                                 );
                                             }
                                             v100_sm70_memcpy_d2d(bmtp.d_verify_hyper, d_hyper, m * HC_H * 2, st);
@@ -5569,23 +5962,23 @@ mod cuda_impl {
                                     match &lg.attn {
                                         SrvW8Attn::Gdn(g) => {
                                             unsafe {
-                                                v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, bmtp.saved_qkv_in[gi], GDN_CONV_CH_RANK as i32, g.in_z.i8p, g.in_z.sc, d_z, GDN_Z_RANK as i32, mi, H as i32, st);
-                                                v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, bmtp.saved_dec[gi], bmtp.saved_beta[gi], mi, GDN_NVH_RANK as i32, H as i32, st);
-                                                v100_sm70_gdn_conv1d_silu_verify_batch_f16(bmtp.saved_qkv_in[gi], gdn_conv_st[gi], g.conv1d, bmtp.saved_qkv_out[gi], bmtp.d_slot_c, ci, vmi, GDN_CONV_CH_RANK as i32, st);
-                                                v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(bmtp.saved_qkv_out[gi], d_z, bmtp.saved_dec[gi], bmtp.saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, bmtp.d_slot_c, ci, vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, st);
-                                                v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, mi, H as i32, GDN_Z_RANK as i32, st);
+                                                v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, bmtp.saved_qkv_in[gi], gdn_conv_ch_rank as i32, g.in_z.i8p, g.in_z.sc, d_z, gdn_z_rank as i32, mi, H as i32, st);
+                                                v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, bmtp.saved_dec[gi], bmtp.saved_beta[gi], mi, gdn_nvh_rank as i32, H as i32, st);
+                                                v100_sm70_gdn_conv1d_silu_verify_batch_f16(bmtp.saved_qkv_in[gi], gdn_conv_st[gi], g.conv1d, bmtp.saved_qkv_out[gi], bmtp.d_slot_c, ci, vmi, gdn_conv_ch_rank as i32, st);
+                                                v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(bmtp.saved_qkv_out[gi], d_z, bmtp.saved_dec[gi], bmtp.saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, bmtp.d_slot_c, ci, vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
+                                                v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, mi, H as i32, gdn_z_rank as i32, st);
                                             }
                                             gi += 1;
                                         }
                                         SrvW8Attn::Gqa(a) => {
                                             unsafe {
-                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (GQA_NQH_RANK * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (GQA_NKVH_RANK * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (GQA_NKVH_RANK * GQA_HD) as i32, mi, H as i32, st);
+                                                v100_sm70_w8a16_triple_linear_f16(d_mixed, a.q_proj.i8p, a.q_proj.sc, d_gqa_qproj, (gqa_nqh_rank * GQA_HD * 2) as i32, a.k_proj.i8p, a.k_proj.sc, d_gqa_kproj, (gqa_nkvh_rank * GQA_HD) as i32, a.v_proj.i8p, a.v_proj.sc, d_gqa_vproj, (gqa_nkvh_rank * GQA_HD) as i32, mi, H as i32, st);
                                                 v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(
                                                     d_gqa_qproj, d_gqa_kproj, d_gqa_vproj, a.q_norm, a.k_norm,
                                                     d_gqa_q, d_gqa_gate,
                                                     gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                                     d_page_table, d_slot_ids, d_pos_arr, mi, max_pages_per_slot as i32,
-                                                    GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                    gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                     GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                                 );
                                                 if use_gqa_splitk {
@@ -5595,7 +5988,7 @@ mod cuda_impl {
                                                         d_page_table, d_slot_ids, d_pos_arr,
                                                         d_gqa_part_o, d_gqa_part_m, d_gqa_part_l,
                                                         d_gqa_out, mi, max_pages_per_slot as i32,
-                                                        GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                        gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                         GQA_HD as i32, GQA_SPLITK_SPLITS as i32, (GQA_HD as f32).powf(-0.5), st,
                                                     );
                                                 } else {
@@ -5603,11 +5996,11 @@ mod cuda_impl {
                                                         d_gqa_q, d_gqa_gate,
                                                         gqa_k_cache[qi], gqa_v_cache[qi], gqa_k_scale[qi], gqa_v_scale[qi],
                                                         d_page_table, d_slot_ids, d_pos_arr, d_gqa_out, mi, max_pages_per_slot as i32,
-                                                        GQA_NQH_RANK as i32, GQA_NKVH_RANK as i32,
+                                                        gqa_nqh_rank as i32, gqa_nkvh_rank as i32,
                                                         GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                                     );
                                                 }
-                                                v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, mi, H as i32, (GQA_NQH_RANK * GQA_HD) as i32, st);
+                                                v100_sm70_w8a16_linear_f16(d_gqa_out, a.o_proj.i8p, a.o_proj.sc, ar_in, mi, H as i32, (gqa_nqh_rank * GQA_HD) as i32, st);
                                             }
                                             qi += 1;
                                         }
@@ -5658,7 +6051,7 @@ mod cuda_impl {
                                             for k in 0..vm {
                                                 let row = bi * vm + k;
                                                 let mut bv = -1e30f32; let mut best = 0i32;
-                                                for kr in 0..2 {
+                                                for kr in 0..tp_size {
                                                     let pv = topk_slots[row][kr][0].load(Ordering::Acquire);
                                                     let v = f32::from_bits((pv >> 32) as u32);
                                                     let id = (pv & 0xFFFF_FFFF) as i32;
@@ -5674,7 +6067,7 @@ mod cuda_impl {
                                             for k in 0..vm {
                                                 let row = bi * vm + k;
                                                 let mut cands: Vec<(i32, f32)> = Vec::with_capacity(32);
-                                                for kr in 0..2 {
+                                                for kr in 0..tp_size {
                                                     for tk in 0..16 {
                                                         let pv = topk_slots[row][kr][tk].load(Ordering::Acquire);
                                                         cands.push(((pv & 0xFFFF_FFFF) as i32, f32::from_bits((pv >> 32) as u32)));
@@ -5715,7 +6108,7 @@ mod cuda_impl {
                                     for k in 0..vm {
                                         let row = bi * vm + k;
                                         let mut bv = -1e30f32; let mut best = 0i32;
-                                        for kr in 0..2 {
+                                        for kr in 0..tp_size {
                                             let pv = argmax_slots[row][kr].load(Ordering::Acquire);
                                             let v = f32::from_bits((pv >> 32) as u32);
                                             let id = (pv & 0xFFFF_FFFF) as i32;
@@ -5734,8 +6127,8 @@ mod cuda_impl {
                                 v100_sm70_memcpy_h2d(bmtp.d_keep_k as *mut c_void, keep_k.as_ptr() as *const c_void, c * 4, st);
                                 v100_sm70_bmtp_scatter_accept_hyper_f16(bmtp.d_verify_hyper, bmtp.d_slot_c, bmtp.d_keep_k, d_last_hyper_slots, ci, vmi, HC_H as i32, st);
                                 v100_sm70_qwen4_ple_conv_commit_batch_f16(d_ple_gn, d_ple_conv_st, bmtp.d_slot_c, bmtp.d_keep_k, ci, vmi, HC_H as i32, st);
-                                v100_sm70_gdn_conv_commit_all30_f16(bmtp.d_saved_qkv_in_ptrs, d_gdn_conv_ptrs as *const *mut c_void, bmtp.d_slot_c, bmtp.d_keep_k, ci, vmi, GDN_CONV_CH_RANK as i32, 30, st);
-                                v100_sm70_gdn_rec_commit_all30_f16(bmtp.d_saved_qkv_out_ptrs, bmtp.d_saved_dec_ptrs, bmtp.d_saved_beta_ptrs, d_gdn_rec_ptrs as *const *mut f32, bmtp.d_slot_c, bmtp.d_keep_k, ci, vmi, GDN_NKH_RANK as i32, GDN_NVH_RANK as i32, 30, st);
+                                v100_sm70_gdn_conv_commit_all30_f16(bmtp.d_saved_qkv_in_ptrs, d_gdn_conv_ptrs as *const *mut c_void, bmtp.d_slot_c, bmtp.d_keep_k, ci, vmi, gdn_conv_ch_rank as i32, 30, st);
+                                v100_sm70_gdn_rec_commit_all30_f16(bmtp.d_saved_qkv_out_ptrs, bmtp.d_saved_dec_ptrs, bmtp.d_saved_beta_ptrs, d_gdn_rec_ptrs as *const *mut f32, bmtp.d_slot_c, bmtp.d_keep_k, ci, vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, 30, st);
                             }
                             if let Some(ref df) = df_state {
                                 let mut acc_rows: Vec<i32> = Vec::with_capacity(m);
@@ -5809,13 +6202,13 @@ mod cuda_impl {
                                     }
                                     v100_sm70_qwen4_mtp_add_embed_batch_f16(bmtp.d_hf, bmtp.d_ef, d_hyper, nri, H as i32, st);
                                     run_hc_mix(&mtp.attn_hc, nri, false);
-                                    v100_sm70_w8a16_linear_f16(d_mixed, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, nri, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
-                                    v100_sm70_w8a16_linear_f16(d_mixed, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, nri, (GQA_NKVH_RANK * GQA_HD) as i32, H as i32, st);
+                                    v100_sm70_w8a16_linear_f16(d_mixed, mtp.gqa.k_proj.i8p, mtp.gqa.k_proj.sc, d_gqa_kproj, nri, (gqa_nkvh_rank * GQA_HD) as i32, H as i32, st);
+                                    v100_sm70_w8a16_linear_f16(d_mixed, mtp.gqa.v_proj.i8p, mtp.gqa.v_proj.sc, d_gqa_vproj, nri, (gqa_nkvh_rank * GQA_HD) as i32, H as i32, st);
                                     v100_sm70_qwen35_gqa_prep_kv_only_slots_f16(
                                         d_gqa_kproj, d_gqa_vproj, mtp.gqa.k_norm,
                                         bmtp.k_cache, bmtp.v_cache,
                                         bmtp.d_ref_slot, bmtp.d_ref_pos, nri, BMTP_MAX_KV as i32,
-                                        GQA_NKVH_RANK as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
+                                        gqa_nkvh_rank as i32, GQA_HD as i32, GQA_ROPE_DIM as i32, ROPE_THETA, RMS_EPS, st,
                                     );
                                 }
                             }
@@ -5937,4 +6330,4 @@ mod cuda_impl {
 }
 
 #[cfg(feature = "cuda")]
-pub use cuda_impl::{run_q35_tp2_mtp_generate, run_q35_tp2_serve};
+pub use cuda_impl::{run_q35_tp1_serve, run_q35_tp2_mtp_generate, run_q35_tp2_serve};
