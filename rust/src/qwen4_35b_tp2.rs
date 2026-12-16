@@ -2887,12 +2887,19 @@ mod cuda_impl {
                     kc: Vec<u16>,
                     vc: Vec<u16>,
                 }
-                const DF_SNAP_MAX: usize = 512;
+                let df_snap_max: usize = std::env::var("LUCY_DF_SNAP_MAX")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(512)
+                    .clamp(1, DF_MAX_CTX);
+                if r == 0 {
+                    eprintln!("[Lucy 35B TP2] DF_SNAP_MAX={}", df_snap_max);
+                }
                 let mut rank_snapshots: HashMap<u64, RankSnapshot> = HashMap::new();
                 let mut df_snapshots: HashMap<u64, DfRingSnap> = HashMap::new();
                 let capture_df_snap = |slot: usize, df: &DfState, c_start: usize, c_end: usize| -> Option<DfRingSnap> {
                     if c_start == usize::MAX || c_end <= c_start { return None; }
-                    let lo = c_start.max(c_end.saturating_sub(DF_SNAP_MAX)).max(c_end.saturating_sub(DF_MAX_CTX));
+                    let lo = c_start.max(c_end.saturating_sub(df_snap_max)).max(c_end.saturating_sub(DF_MAX_CTX));
                     let cnt = c_end - lo;
                     if cnt == 0 { return None; }
                     let mut kc = vec![0u16; 5 * cnt * 256];
