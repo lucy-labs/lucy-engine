@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Pelican Cyclist</title>
+<style>
+html,body{margin:0;height:100%;background:#bde3f7;overflow:hidden}
+svg{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<svg id="scene" viewBox="0 0 500 400" preserveAspectRatio="xMidYMid meet">
+<rect x="0" y="0" width="500" height="400" fill="#bde3f7"/>
+<rect x="0" y="330" width="500" height="70" fill="#6b7280"/>
+<g id="clouds">
+<g id="c1"><ellipse cx="0" cy="0" rx="34" ry="15" fill="#fff"/><ellipse cx="-24" cy="6" rx="20" ry="11" fill="#fff"/><ellipse cx="24" cy="6" rx="22" ry="12" fill="#fff"/></g>
+<g id="c2"><ellipse cx="0" cy="0" rx="28" ry="13" fill="#fff"/><ellipse cx="-20" cy="5" rx="17" ry="10" fill="#fff"/><ellipse cx="20" cy="5" rx="18" ry="10" fill="#fff"/></g>
+</g>
+<circle cx="62" cy="55" r="22" fill="#facc15"/>
+<line id="lane" x1="0" y1="365" x2="500" y2="365" stroke="#fff" stroke-width="4" stroke-dasharray="28 24"/>
+<g id="bike">
+<g id="rearWheel"><circle cx="165" cy="275" r="55" fill="none" stroke="#1f2937" stroke-width="8"/><circle cx="165" cy="275" r="49" fill="none" stroke="#9ca3af" stroke-width="3"/><g id="spokesR" stroke="#334155" stroke-width="2" stroke-linecap="round"></g><circle cx="165" cy="275" r="6" fill="#334155"/></g>
+<g id="frontWheel"><circle cx="345" cy="275" r="55" fill="none" stroke="#1f2937" stroke-width="8"/><circle cx="345" cy="275" r="49" fill="none" stroke="#9ca3af" stroke-width="3"/><g id="spokesF" stroke="#334155" stroke-width="2" stroke-linecap="round"></g><circle cx="345" cy="275" r="6" fill="#334155"/></g>
+<polyline id="legBack" points="0,0" stroke="#d97706" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+<rect id="pedalBack" x="0" y="0" width="16" height="6" rx="2" fill="#111827"/>
+<g stroke="#dc2626" stroke-width="5" stroke-linecap="round" fill="none">
+<line x1="208" y1="200" x2="238" y2="272"/>
+<line x1="208" y1="208" x2="308" y2="196"/>
+<line x1="238" y1="272" x2="308" y2="196"/>
+<line x1="308" y1="196" x2="345" y2="275"/>
+<line x1="208" y1="208" x2="165" y2="275"/>
+<line x1="165" y1="275" x2="238" y2="272"/>
+</g>
+<path d="M308,196 L322,180 Q330,172 326,194" fill="none" stroke="#111827" stroke-width="5" stroke-linecap="round"/>
+<circle cx="238" cy="272" r="16" fill="none" stroke="#334155" stroke-width="3"/>
+<circle cx="238" cy="272" r="5" fill="#334155"/>
+<line id="crank" x1="238" y1="272" x2="238" y2="272" stroke="#111827" stroke-width="5" stroke-linecap="round"/>
+<g id="pelican">
+<path d="M186,214 L150,196 L158,214 L146,216 Z" fill="#fff"/>
+<ellipse cx="206" cy="206" rx="42" ry="27" fill="#fff"/>
+<path d="M232,196 C246,186 244,166 236,150 C232,142 236,136 244,134" fill="none" stroke="#fff" stroke-width="14" stroke-linecap="round"/>
+<circle cx="246" cy="132" r="17" fill="#fff"/>
+<path d="M258,128 L322,140 L262,152 Z" fill="#f59e0b"/>
+<path d="M258,140 Q288,168 318,142 Q290,150 258,140 Z" fill="#fbbf24"/>
+<circle cx="252" cy="126" r="3.2" fill="#1f2937"/>
+<path d="M196,196 Q236,176 320,182 Q270,206 198,212 Z" fill="#fff"/>
+</g>
+<rect x="196" y="190" width="30" height="9" rx="4" fill="#111827"/>
+<polyline id="legFront" points="0,0" stroke="#f97316" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+<rect id="pedalFront" x="0" y="0" width="16" height="6" rx="2" fill="#111827"/>
+</g>
+</svg>
+<script>
+(function(){
+var lane=document.getElementById("lane"),c1=document.getElementById("c1"),c2=document.getElementById("c2"),
+pel=document.getElementById("pelican"),crank=document.getElementById("crank"),
+legF=document.getElementById("legFront"),legB=document.getElementById("legBack"),
+pedF=document.getElementById("pedalFront"),pedB=document.getElementById("pedalBack"),
+sr=document.getElementById("spokesR"),sf=document.getElementById("spokesF"),
+NS="http://www.w3.org/2000/svg",t0=null;
+for(var i=0;i<5;i++){
+var a=i*Math.PI/5,dx=49*Math.cos(a),dy=49*Math.sin(a);
+var l1=document.createElementNS(NS,"line");
+l1.setAttribute("x1",165-dx);l1.setAttribute("y1",275-dy);
+l1.setAttribute("x2",165+dx);l1.setAttribute("y2",275+dy);sr.appendChild(l1);
+var l2=document.createElementNS(NS,"line");
+l2.setAttribute("x1",345-dx);l2.setAttribute("y1",275-dy);
+l2.setAttribute("x2",345+dx);l2.setAttribute("y2",275+dy);sf.appendChild(l2);
+}
+function ik(hx,hy,px,py){
+var dx=px-hx,dy=py-hy,d=Math.sqrt(dx*dx+dy*dy)||0.001,L=56;
+var h=Math.sqrt(Math.max(0,L*L-d*d/4));
+var mx=hx+dx/2,my=hy+dy/2;
+return [mx+h*(dy/d),my-h*(dx/d)];
+}
+function frame(ts){
+if(t0===null)t0=ts;
+var t=(ts-t0)/1000;
+lane.setAttribute("stroke-dashoffset",((165*t)%52).toFixed(1));
+var x1=((((170-16*t+75)%635)+635)%635)-75;
+var x2=((((380-16*t+75)%635)+635)%635)-75;
+c1.setAttribute("transform","translate("+x1.toFixed(1)+",42)");
+c2.setAttribute("transform","translate("+x2.toFixed(1)+",64)");
+var deg=(t*3*180/Math.PI)%360;
+sr.setAttribute("transform","rotate("+deg.toFixed(2)+",165,275)");
+sf.setAttribute("transform","rotate("+deg.toFixed(2)+",345,275)");
+var a=t*3.2,bob=3*Math.sin(a*2);
+var p1x=238+24*Math.cos(a),p1y=272+24*Math.sin(a);
+var p2x=238-24*Math.cos(a),p2y=272-24*Math.sin(a);
+pel.setAttribute("transform","translate(0,"+bob.toFixed(2)+")");
+crank.setAttribute("x1",p1x.toFixed(1));crank.setAttribute("y1",p1y.toFixed(1));
+crank.setAttribute("x2",p2x.toFixed(1));crank.setAttribute("y2",p2y.toFixed(1));
+var kF=ik(214,212+bob,p1x,p1y),kB=ik(214,212+bob,p2x,p2y);
+legF.setAttribute("points","214,"+(212+bob).toFixed(1)+" "+kF[0].toFixed(1)+","+kF[1].toFixed(1)+" "+p1x.toFixed(1)+","+p1y.toFixed(1));
+legB.setAttribute("points","214,"+(212+bob).toFixed(1)+" "+kB[0].toFixed(1)+","+kB[1].toFixed(1)+" "+p2x.toFixed(1)+","+p2y.toFixed(1));
+pedF.setAttribute("x",(p1x-8).toFixed(1));pedF.setAttribute("y",(p1y-3).toFixed(1));
+pedB.setAttribute("x",(p2x-8).toFixed(1));pedB.setAttribute("y",(p2y-3).toFixed(1));
+requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

@@ -11,6 +11,7 @@
 </p>
 
 <p align="center">
+  <a href="#live-demos">실시간 데모</a> ·
   <a href="#최근-업데이트">업데이트</a> ·
   <a href="#빠른-시작">빠른 시작</a> ·
   <a href="#실측-벤치마크">벤치마크</a> ·
@@ -30,7 +31,38 @@
 - **4× P100 16GB · Qwen4-35B-A3B (`TP2x2`)**: Pascal `sm_60` 네이티브 `__hfma2` 커널 **`453.8 tok/s`** (`C=64`)
 - **장문 프리필 & 무손실 `T=0.7`**: 32K 콜드 프리필 **`6.90초`** (**2.09×** 가속), 32K 웜 프리픽스 캐시 **`62.4 ms`** (**115×**, 비트 일치), 무손실 `T=0.7` 투기 샘플링 **평균 `386.7` / 피크 `587.3 tok/s`** (비투기 대비 **2.88×**)
 
+<a id="live-demos"></a>
+## 1× 실시간 라이브 데모
+
+아래 녹화본은 모두 **2× Tesla V100 SXM2 32GB** (300W, 1012 MHz HBM2 OC)에서 **Qwen4-35B-A3B** (`FITQ 5.1bpw` + `DFlash2 B=16` + `LUCY_DF_SNAP_MAX=2048`)의 무편집 SSE 타임스탬프를 그대로 재생한 엄격 **1× 실시간** 데모이며, 출력물은 100% 모델 원문입니다.
+
+### 1. 24노드 GPU 클러스터 텔레메트리 로그 → 정형 JSON 추출 (`636.1 tok/s` · `1× 실시간`)
+
+`2,820 토큰` / `4.433초` · `TTFT 29.7 ms` (웜 `1,786`토큰 프롬프트, `DF_SNAP=2048`; 콜드 디코드 `626.1 tok/s`) · 무손실 `T=0.7, top_p=0.9` · **24/24 노드 (`240/240` 필드) 전수 일치** · [무편집 원문 JSON 보기](docs/demos/telemetry_generated.json)
+
+<p align="center">
+  <img src="docs/demos/lucy_demo_telemetry.gif" alt="Lucy Engine v1.5 — 2x Tesla V100 636.1 tok/s 1배속 실시간 24노드 텔레메트리 JSON 추출" width="100%">
+</p>
+
+### 2. 움직이는 자전거 펠리컨 (`SVG + 2-Bone IK rAF` · `280.5 tok/s` · `1× 실시간`)
+
+`2,687 토큰` / `9.58초` · `TTFT 47.9 ms` · 무손실 `T=0.7, top_p=0.9` · 점진적 SVG 렌더 + `</html>` 직후 `1×` 페달링 애니메이션 즉시 구동 · [무편집 원문 HTML 보기](docs/demos/pelican_generated.html)
+
+<p align="center">
+  <img src="docs/demos/lucy_demo_pelican.gif" alt="Lucy Engine v1.5 — 2x Tesla V100 280.5 tok/s 1배속 실시간 자전거 펠리컨 SVG+JS 생성" width="100%">
+</p>
+
+### 3. 회전 육각형 튕기는 공 (`HTML5 Canvas 물리` · `286.0 tok/s` · `1× 실시간`)
+
+`1,636 토큰` / `5.72초` · `TTFT 34.8 ms` · 무손실 `T=0.0` · `</html>` 직후 `1×` Canvas 물리 시뮬레이션 즉시 구동 · [무편집 원문 HTML 보기](docs/demos/hexagon_generated.html)
+
+<p align="center">
+  <img src="docs/demos/lucy_demo_hexagon.gif" alt="Lucy Engine v1.5 — 2x Tesla V100 286.0 tok/s 1배속 실시간 회전 육각형 물리 데모" width="100%">
+</p>
+
 ## 최근 업데이트
+
+- **2026-12-16** — 웜 프리픽스 캐시 히트 시 `DFlash2` 드래프터 컨텍스트를 최대 `2,048`토큰 전체까지 복원할 수 있는 **`LUCY_DF_SNAP_MAX`**(`1..=2048`, 기본 `512`) 옵션을 추가하고(`1K–2.4K` 웜 프롬프트 기준 단일 **+7.7%~+11.5%** · `C=8` **+19.9%** 향상, 추가 GPU VRAM `0 MiB`), 엄격 **1× 실시간 라이브 데모 3종**(`636.1 tok/s` 정형 JSON 추출, `280.5 tok/s` 애니메이션 SVG+JS, `286.0 tok/s` Canvas 물리)을 공개했습니다.
 
 - **2026-12-15** — **무손실 `T > 0` 기각 투기 샘플링**(`C=1` 및 `C=2..32` 배치·혼합 온도)과 **GPU 연속 패킹 KV 스냅샷 gather/scatter**(`32K` 웜 `62.4 ms` 복원)를 **35B TP2** 및 **125B TP4** 양쪽 모두에 적용하고, **32K 콜드 프리필 2.09× 가속** 커널(`GQA V4b/Split-K`, `FITQ V3`, `GDN WY V2`)을 반영했습니다.
 - **2026-12-15** — 레지스터 파이프라인 `sm_70` W8A16 WMMA, Zero-spill `FITQ 5.1bpw` MoE, 읽기 전용 GDN 검증, 4-버킷 `B=16` DFlash2 생존 컷오프를 추가했습니다(4× V100 **`C=1` 625.1 / `C=64` 2,737.0 tok/s**).
@@ -167,7 +199,7 @@ python3 cuda/tools/lucy_quant.py \
 | 하드웨어 | 프로필 | 모델 | 병렬 구성 | 권장 옵션 |
 | --- | --- | --- | --- | --- |
 | **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4` / `TP4x2` | `--serve-fn`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
-| **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2x2` / `TP2x4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1` |
+| **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2x2` / `TP2x4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1`, `LUCY_DF_SNAP_MAX=2048` |
 | **V100 PCIe 2×/4×32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
 | **P100 PCIe 2×/4×16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
 
@@ -194,7 +226,7 @@ LUCY_FITQ_GGUF_DIR=./models/qwen4-35b-fitq-5.1bpw \
 LUCY_DFLASH2_DIR=./models/qwen4-35b-dflash2-b16 \
 LUCY_BATCH_DFLASH2=1 LUCY_KV_POOL_GB=5.0 \
 LUCY_SERVE_MTP_K=15 LUCY_SUFFIX_MAX_K=15 \
-LUCY_DF_CONF_THRESH=0.0 LUCY_DF_SURV_THRESH=0.20 LUCY_DF_BUCKET=1 LUCY_DF_TRUNC_BLK=1 \
+LUCY_DF_CONF_THRESH=0.0 LUCY_DF_SURV_THRESH=0.20 LUCY_DF_BUCKET=1 LUCY_DF_TRUNC_BLK=1 LUCY_DF_SNAP_MAX=2048 \
   ./rust/target/release/lucy-engine --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18090 32 131072 lucy-qwen4-35b-a3b-tp2
 ```
 

@@ -11,6 +11,7 @@
 </p>
 
 <p align="center">
+  <a href="#live-demos">Live Demos</a> ·
   <a href="#latest-updates">Updates</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#live-benchmarks">Benchmarks</a> ·
@@ -30,7 +31,38 @@
 - **4× P100 16GB · Qwen4-35B-A3B (`TP2x2`)**: **`453.8 tok/s`** (`C=64`) using native Pascal `sm_60` `__hfma2` kernels
 - **Long Context & Lossless `T=0.7`**: **`6.90 s`** cold 32K prefill (**2.09×** speedup), **`62.4 ms`** warm 32K prefix cache hit (**115×**, bit-exact), and **`386.7 tok/s` avg / `587.3 tok/s` peak** lossless `T=0.7` speculation (**2.88×** over non-speculative decoding)
 
+<a id="live-demos"></a>
+## Live 1× Real-Time Demos
+
+All recordings below are strict **1× real-time** playback from unedited SSE timestamps on **2× Tesla V100 SXM2 32GB** (300W, 1012 MHz HBM2 OC) running **Qwen4-35B-A3B** (`FITQ 5.1bpw` + `DFlash2 B=16` + `LUCY_DF_SNAP_MAX=2048`) — 100% verbatim model output.
+
+### 1. 24-Node GPU Cluster Telemetry Log → Strict JSON (`636.1 tok/s` · `1× Real-Time`)
+
+`2,820 tokens` in `4.433 s` · `TTFT 29.7 ms` (warm `1,786`-tok prompt, `DF_SNAP=2048`; cold decode `626.1 tok/s`) · Lossless `T=0.7, top_p=0.9` · **24/24 nodes (`240/240` fields) exact match** · [Inspect Verbatim JSON](docs/demos/telemetry_generated.json)
+
+<p align="center">
+  <img src="docs/demos/lucy_demo_telemetry.gif" alt="Lucy Engine v1.5 — 636.1 tok/s 1x Real-Time 24-Node Telemetry JSON Extraction on 2x Tesla V100" width="100%">
+</p>
+
+### 2. Animated Pelican Riding a Bicycle (`SVG + 2-Bone IK rAF` · `280.5 tok/s` · `1× Real-Time`)
+
+`2,687 tokens` in `9.58 s` · `TTFT 47.9 ms` · Lossless `T=0.7, top_p=0.9` · Live progressive SVG + smooth `1×` pedaling kinematics immediately on `</html>` · [Inspect Verbatim HTML](docs/demos/pelican_generated.html)
+
+<p align="center">
+  <img src="docs/demos/lucy_demo_pelican.gif" alt="Lucy Engine v1.5 — 280.5 tok/s 1x Real-Time Animated Pelican SVG and JS Generation on 2x Tesla V100" width="100%">
+</p>
+
+### 3. Bouncing Ball in a Spinning Hexagon (`HTML5 Canvas Physics` · `286.0 tok/s` · `1× Real-Time`)
+
+`1,636 tokens` in `5.72 s` · `TTFT 34.8 ms` · Lossless `T=0.0` · Live `1×` Canvas physics simulation immediately on `</html>` · [Inspect Verbatim HTML](docs/demos/hexagon_generated.html)
+
+<p align="center">
+  <img src="docs/demos/lucy_demo_hexagon.gif" alt="Lucy Engine v1.5 — 286.0 tok/s 1x Real-Time Bouncing Ball in Spinning Hexagon on 2x Tesla V100" width="100%">
+</p>
+
 ## Latest Updates
+
+- **2026-12-16** — Added configurable **`LUCY_DF_SNAP_MAX`** (`1..=2048`, default `512`) so warm prefix-cache hits restore up to the full `2,048`-token `DFlash2` drafter context (**+7.7% to +11.5%** `C=1` and **+19.9%** `C=8` throughput on `1K–2.4K` warm prompts, `0 MiB` extra GPU VRAM), and added three strict **1× real-time live demos** (`636.1 tok/s` structured JSON extraction, `280.5 tok/s` animated SVG+JS, `286.0 tok/s` Canvas physics).
 
 - **2026-12-15** — Ported **lossless `T > 0` speculative rejection sampling** (`C=1` & `C=2..32` batched/mixed-temperature) and **GPU-packed contiguous KV snapshot gather/scatter** (`62.4 ms` warm 32K restore) to both **35B TP2** and **125B TP4**, alongside **2.09× faster 32K cold prefill** kernels (`GQA V4b/Split-K`, `FITQ V3`, `GDN WY V2`).
 - **2026-12-15** — Landed register-pipelined `sm_70` W8A16 WMMA, zero-spill `FITQ 5.1bpw` MoE, read-only GDN verification, and 4-bucket `B=16` DFlash2 survival cutoff (**`625.1 tok/s` `C=1`**, **`2,737.0 tok/s` `C=64`** on 4× V100).
@@ -167,7 +199,7 @@ Run `./rust/target/release/lucy-engine --help` to inspect all CLI modes and envi
 | Hardware Setup | Build Profile | Model | Parallelism | Key Environment Variables |
 | --- | --- | --- | --- | --- |
 | **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen3.8-Flash-Next 125B | `TP4` / `TP4x2` | `--serve-fn`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=7` |
-| **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2x2` / `TP2x4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1` |
+| **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2x2` / `TP2x4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1`, `LUCY_DF_SNAP_MAX=2048` |
 | **V100 PCIe 2×/4×32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
 | **P100 PCIe 2×/4×16GB** | `p100` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
 
@@ -194,7 +226,7 @@ LUCY_FITQ_GGUF_DIR=./models/qwen4-35b-fitq-5.1bpw \
 LUCY_DFLASH2_DIR=./models/qwen4-35b-dflash2-b16 \
 LUCY_BATCH_DFLASH2=1 LUCY_KV_POOL_GB=5.0 \
 LUCY_SERVE_MTP_K=15 LUCY_SUFFIX_MAX_K=15 \
-LUCY_DF_CONF_THRESH=0.0 LUCY_DF_SURV_THRESH=0.20 LUCY_DF_BUCKET=1 LUCY_DF_TRUNC_BLK=1 \
+LUCY_DF_CONF_THRESH=0.0 LUCY_DF_SURV_THRESH=0.20 LUCY_DF_BUCKET=1 LUCY_DF_TRUNC_BLK=1 LUCY_DF_SNAP_MAX=2048 \
   ./rust/target/release/lucy-engine --serve-q35-tp2 ./models/qwen4-35b-a3b-awq 0,1 0.0.0.0:18090 32 131072 lucy-qwen4-35b-a3b-tp2
 ```
 

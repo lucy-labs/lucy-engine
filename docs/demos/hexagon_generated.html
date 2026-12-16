@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Neon Hexagon Bounce</title>
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#0b1020}
+canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const canvas=document.getElementById('c');
+const ctx=canvas.getContext('2d');
+const TAU=Math.PI*2;
+const SIDES=6;
+const SPIN=0.9;
+const REST=0.93;
+const KICK=0.55;
+const GRAV=1500;
+const SUB=8;
+const TRAIL=24;
+const BALL_R=14;
+let W=0,H=0,DPR=1,cx=0,cy=0,R=0;
+let angle=0,last=0;
+const ball={x:0,y:0,vx:260,vy:-120};
+const trail=[];
+function resize(){
+  DPR=Math.min(window.devicePixelRatio||1,2);
+  W=window.innerWidth;H=window.innerHeight;
+  canvas.width=Math.floor(W*DPR);
+  canvas.height=Math.floor(H*DPR);
+  canvas.style.width=W+'px';
+  canvas.style.height=H+'px';
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  cx=W/2;cy=H/2;
+  R=Math.min(W,H)*0.38;
+}
+function verts(a){
+  const out=[];
+  for(let i=0;i<SIDES;i++){
+    const t=a+i*TAU/SIDES;
+    out.push({x:cx+Math.cos(t)*R,y:cy+Math.sin(t)*R});
+  }
+  return out;
+}
+function collide(){
+  const vs=verts(angle);
+  for(let i=0;i<SIDES;i++){
+    const a=vs[i],b=vs[(i+1)%SIDES];
+    const ex=b.x-a.x,ey=b.y-a.y;
+    const len=Math.hypot(ex,ey);
+    const nx=-ey/len,ny=ex/len;
+    const d=(ball.x-a.x)*nx+(ball.y-a.y)*ny;
+    if(d<BALL_R){
+      const rx=ball.x-cx,ry=ball.y-cy;
+      const wvx=-SPIN*ry,wvy=SPIN*rx;
+      let rvx=ball.vx-wvx,rvy=ball.vy-wvy;
+      const vn=rvx*nx+rvy*ny;
+      if(vn<0){
+        rvx-=(1+REST)*vn*nx;
+        rvy-=(1+REST)*vn*ny;
+        const tx=-ny,ty=nx;
+        const vt=rvx*tx+rvy*ty;
+        rvx+=vt*0.06*tx;
+        rvy+=vt*0.06*ty;
+        ball.vx=rvx+wvx*KICK;
+        ball.vy=rvy+wvy*KICK;
+      }
+      ball.x+=nx*(BALL_R-d);
+      ball.y+=ny*(BALL_R-d);
+    }
+  }
+}
+function step(dt){
+  const h=dt/SUB;
+  for(let s=0;s<SUB;s++){
+    ball.vy+=GRAV*h;
+    ball.x+=ball.vx*h;
+    ball.y+=ball.vy*h;
+    collide();
+  }
+  const sp=Math.hypot(ball.vx,ball.vy);
+  if(sp>1500){ball.vx*=1500/sp;ball.vy*=1500/sp;}
+  if(sp<260){const k=260/(sp||1);ball.vx*=k;ball.vy*=k;}
+  trail.push({x:ball.x,y:ball.y});
+  while(trail.length>TRAIL)trail.shift();
+}
+function drawHex(){
+  const vs=verts(angle);
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(vs[0].x,vs[0].y);
+  for(let i=1;i<SIDES;i++)ctx.lineTo(vs[i].x,vs[i].y);
+  ctx.closePath();
+  ctx.shadowColor='#22e6ff';
+  ctx.shadowBlur=26;
+  ctx.strokeStyle='#22e6ff';
+  ctx.lineWidth=3;
+  ctx.stroke();
+  ctx.shadowBlur=10;
+  ctx.strokeStyle='rgba(180,250,255,0.85)';
+  ctx.lineWidth=1.2;
+  ctx.stroke();
+  ctx.restore();
+}
+function drawTrail(){
+  ctx.save();
+  ctx.lineCap='round';
+  for(let i=1;i<trail.length;i++){
+    const p=trail[i-1],q=trail[i];
+    const f=i/trail.length;
+    ctx.beginPath();
+    ctx.moveTo(p.x,p.y);
+    ctx.lineTo(q.x,q.y);
+    ctx.strokeStyle='rgba(255,110,80,'+(f*0.55).toFixed(3)+')';
+    ctx.lineWidth=2+f*9;
+    ctx.shadowColor='#ff6a50';
+    ctx.shadowBlur=14*f;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawBall(){
+  ctx.save();
+  const g=ctx.createRadialGradient(ball.x-4,ball.y-5,2,ball.x,ball.y,BALL_R);
+  g.addColorStop(0,'#fff2e6');
+  g.addColorStop(0.45,'#ff8a63');
+  g.addColorStop(1,'#ff4f3a');
+  ctx.shadowColor='#ff5a3c';
+  ctx.shadowBlur=34;
+  ctx.beginPath();
+  ctx.arc(ball.x,ball.y,BALL_R,0,TAU);
+  ctx.fillStyle=g;
+  ctx.fill();
+  ctx.shadowBlur=0;
+  ctx.beginPath();
+  ctx.arc(ball.x-4,ball.y-5,4,0,TAU);
+  ctx.fillStyle='rgba(255,255,255,0.75)';
+  ctx.fill();
+  ctx.restore();
+}
+function frame(t){
+  if(!last)last=t;
+  let dt=(t-last)/1000;
+  last=t;
+  if(dt>0.05)dt=0.05;
+  angle+=SPIN*dt;
+  step(dt);
+  ctx.fillStyle='#0b1020';
+  ctx.fillRect(0,0,W,H);
+  drawHex();
+  drawTrail();
+  drawBall();
+  requestAnimationFrame(frame);
+}
+window.addEventListener('resize',resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
