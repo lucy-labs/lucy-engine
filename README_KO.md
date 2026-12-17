@@ -4,9 +4,11 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-Pure%20Rust%202021-orange?style=flat-square&logo=rust" alt="Pure Rust">
-  <img src="https://img.shields.io/badge/CUDA-sm__70%20Volta%20%7C%20sm__60%20Pascal-76B900?style=flat-square&logo=nvidia" alt="CUDA sm_70 sm_60">
+  <img src="https://img.shields.io/badge/CUDA-sm__60%20Pascal%20..%20sm__121%20Blackwell%20GB10-76B900?style=flat-square&logo=nvidia" alt="CUDA sm_60 to sm_121">
   <img src="https://img.shields.io/badge/Runtime-Zero%20Python%20%C2%B7%203%20MB%20Binary-0284C7?style=flat-square" alt="Zero Python 3 MB Binary">
   <img src="https://img.shields.io/badge/API-OpenAI%20HTTP%2FSSE-10B981?style=flat-square" alt="OpenAI API">
+  <a href="https://github.com/lucy-labs/lucy-engine/actions/workflows/ci.yml"><img src="https://github.com/lucy-labs/lucy-engine/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.1"><img src="https://img.shields.io/github/v/release/lucy-labs/lucy-engine?style=flat-square&color=0ea5e9" alt="Release"></a>
   <img src="https://img.shields.io/badge/License-MIT-slate?style=flat-square" alt="MIT License">
 </p>
 
@@ -80,7 +82,7 @@
 git clone https://github.com/lucy-labs/lucy-engine.git
 cd lucy-engine
 
-# 로컬 GPU 아키텍처와 NVLink/PCIe 토폴로지를 자동 감지해 빌드 (sm_60..sm_90):
+# 로컬 GPU 아키텍처와 NVLink/PCIe 토폴로지를 자동 감지해 빌드 (sm_60..sm_121):
 ./build.sh auto
 
 # 또는 휴대용 멀티아키텍처 fatbin / 하드웨어 명시 프로필:
@@ -89,6 +91,8 @@ cd lucy-engine
 # ./build.sh v100-nvlink   # Tesla V100 SXM2 / NVLink (sm_70)
 # ./build.sh v100-pcie     # Tesla V100 PCIe (NVLink 없음, sm_70 + PCIe DDIO)
 # ./build.sh p100          # Tesla P100 PCIe (sm_60 네이티브 __hfma2 + PCIe DDIO)
+# ./build.sh sm120         # Blackwell RTX 50 시리즈 (sm_120)
+# ./build.sh sm121         # Blackwell GB10 / DGX Spark (sm_121)
 ```
 
 CUDA 공유 라이브러리(`cuda/build/libv100_sm70.so`)와 `rpath`가 자동 연결된 단일 바이너리(`rust/target/release/lucy-engine`, 약 3 MB)가 한 번에 빌드됩니다.

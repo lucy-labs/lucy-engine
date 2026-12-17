@@ -4,9 +4,11 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-Pure%20Rust%202021-orange?style=flat-square&logo=rust" alt="Pure Rust">
-  <img src="https://img.shields.io/badge/CUDA-sm__70%20Volta%20%7C%20sm__60%20Pascal-76B900?style=flat-square&logo=nvidia" alt="CUDA sm_70 sm_60">
+  <img src="https://img.shields.io/badge/CUDA-sm__60%20Pascal%20..%20sm__121%20Blackwell%20GB10-76B900?style=flat-square&logo=nvidia" alt="CUDA sm_60 to sm_121">
   <img src="https://img.shields.io/badge/Runtime-Zero%20Python%20%C2%B7%203%20MB%20Binary-0284C7?style=flat-square" alt="Zero Python 3 MB Binary">
   <img src="https://img.shields.io/badge/API-OpenAI%20HTTP%2FSSE-10B981?style=flat-square" alt="OpenAI API">
+  <a href="https://github.com/lucy-labs/lucy-engine/actions/workflows/ci.yml"><img src="https://github.com/lucy-labs/lucy-engine/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.1"><img src="https://img.shields.io/github/v/release/lucy-labs/lucy-engine?style=flat-square&color=0ea5e9" alt="Release"></a>
   <img src="https://img.shields.io/badge/License-MIT-slate?style=flat-square" alt="MIT License">
 </p>
 
@@ -80,7 +82,7 @@ All recordings below are strict **1× real-time** playback from unedited SSE tim
 git clone https://github.com/lucy-labs/lucy-engine.git
 cd lucy-engine
 
-# Auto-detect local GPU architecture & NVLink/PCIe topology (sm_60..sm_90):
+# Auto-detect local GPU architecture & NVLink/PCIe topology (sm_60..sm_121):
 ./build.sh auto
 
 # Or build portable multi-arch fatbins / explicit hardware profiles:
@@ -89,6 +91,8 @@ cd lucy-engine
 # ./build.sh v100-nvlink   # Tesla V100 SXM2 / NVLink (sm_70)
 # ./build.sh v100-pcie     # Tesla V100 PCIe without NVLink (sm_70 + PCIe DDIO)
 # ./build.sh p100          # Tesla P100 PCIe (sm_60 native __hfma2 + PCIe DDIO)
+# ./build.sh sm120         # Blackwell RTX 50 series (sm_120)
+# ./build.sh sm121         # Blackwell GB10 / DGX Spark (sm_121)
 ```
 
 This compiles `cuda/build/libv100_sm70.so` and the standalone `rust/target/release/lucy-engine` binary (~3 MB) with `rpath` linked automatically.

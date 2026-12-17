@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-and-scripts:
+    name: Rust Unit Tests & Script Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell scripts syntax
+        run: bash -n build.sh cuda/build_arch.sh
+
+      - name: Check Python benchmark tools syntax
+        run: python3 -m py_compile benchmarks/lucy_bench.py benchmarks/render_charts.py
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo check & CPU unit tests
+        working-directory: rust
+        run: |
+          cargo check --all-targets
+          cargo test --lib

@@ -1,0 +1,26 @@
+name: Hardware Benchmark / Compatibility Report
+about: Share real-silicon results or request support for a GPU topology (V100, P100, RTX, GB10, etc.)
+title: "[Hardware] "
+labels: ["hardware"]
+body:
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU Model & Count
+      placeholder: "e.g. 2x Tesla P100 16GB PCIe / 1x NVIDIA GB10 (DGX Spark)"
+    validations:
+      required: true
+  - type: input
+    id: build_profile
+    attributes:
+      label: Build Profile & Model
+      placeholder: "e.g. ./build.sh sm121 · Qwen4-35B-A3B AWQ + B=16 DFlash2"
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Measured Results & Notes
+      description: Paste `benchmarks/lucy_bench.py` output, `/health` snapshot, or any build/runtime observations.
+    validations:
+      required: true

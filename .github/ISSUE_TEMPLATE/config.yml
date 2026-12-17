@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: GitHub Discussions (Setup, Benchmarks & Q&A)
+    url: https://github.com/lucy-labs/lucy-engine/discussions
+    about: Ask hardware setup questions, share tuning tips, or discuss new GPU architectures.
