@@ -1,8 +1,11 @@
 pub mod config;
+pub mod moe_cache;
+pub mod moe_cpu_simd;
 pub mod lucy_vq;
 pub mod engine;
 pub mod ffi;
 pub mod http_server;
+pub mod json_guided;
 pub mod serve_http;
 pub mod think_budget;
 pub mod smart_router;

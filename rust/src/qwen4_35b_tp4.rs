@@ -373,7 +373,7 @@ mod cuda_impl {
     use std::ffi::c_void;
     use std::sync::{Arc, Barrier};
     use std::time::Instant;
-    use crate::serve_http::{handle_openai_conn, sample_from_candidates, SamplingParams, ServeReq, TokEvent};
+    use crate::serve_http::{handle_openai_conn, sample_from_candidates, SamplingParams, ServeReq, SpecStats, TokEvent};
     use crate::think_budget::{ThinkBudget, ThinkMarkers};
     use crate::speculative::{verify_topk_sequence, RelaxConfig};
     #[derive(Clone)]
@@ -1473,10 +1473,12 @@ mod cuda_impl {
                 quant: quant_tag,
                 gpu_moe_layers: 40,
                 host_moe_layers: 0,
+                expert_cache_slots_per_layer: 0,
                 kv_pool_gb,
                 ram_prefix_gb: prefix_cfg.capacity_gb(),
                 drafter: drafter_tag,
                 mtp_k,
+                mtp_weights_loaded: mtp_k > 0,
                 max_slots,
                 max_seq,
             };
@@ -2389,6 +2391,7 @@ mod cuda_impl {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: SpecStats::default(),
                                                 });
                                                 kv_pool.free_slot(si, &mut pt);
                                                 pt_changed = true;
@@ -2517,6 +2520,7 @@ mod cuda_impl {
                                         completion_tokens: generated.len(),
                                         reasoning_tokens: think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(think_tokens),
                                         think_budget_forced: think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                        spec_stats: SpecStats::default(),
                                     });
                                     let mut pt = shared_page_table.lock().unwrap();
                                     kv_pool.free_slot(pf.slot, &mut pt);
@@ -2764,6 +2768,7 @@ mod cuda_impl {
                                             completion_tokens: generated.len(),
                                             reasoning_tokens: think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(think_tokens),
                                             think_budget_forced: think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                            spec_stats: SpecStats::default(),
                                         });
                                         let mut pt = shared_page_table.lock().unwrap();
                                         kv_pool.free_slot(pf.slot, &mut pt);
@@ -3097,6 +3102,7 @@ mod cuda_impl {
                                                 completion_tokens: st_s.generated.len(),
                                                 reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                 think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                spec_stats: SpecStats::default(),
                                             });
                                             remove_slot = true;
                                         } else {
@@ -3128,6 +3134,7 @@ mod cuda_impl {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: SpecStats::default(),
                                                 });
                                                 remove_slot = true;
                                             } else if !remove_slot && (st_s.generated.len() >= st_s.max_new || st_s.pos + 1 >= max_seq) {
@@ -3137,6 +3144,7 @@ mod cuda_impl {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: SpecStats::default(),
                                                 });
                                                 remove_slot = true;
                                             }
@@ -3650,6 +3658,7 @@ mod cuda_impl {
                                                 completion_tokens: st_s.generated.len(),
                                                 reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                 think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                spec_stats: SpecStats::default(),
                                             });
                                             remove_slot = true;
                                             break;
@@ -3683,6 +3692,7 @@ mod cuda_impl {
                                                 completion_tokens: st_s.generated.len(),
                                                 reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                 think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                spec_stats: SpecStats::default(),
                                             });
                                             remove_slot = true;
                                             break;
@@ -3694,6 +3704,7 @@ mod cuda_impl {
                                                 completion_tokens: st_s.generated.len(),
                                                 reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                 think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                spec_stats: SpecStats::default(),
                                             });
                                             remove_slot = true;
                                             break;

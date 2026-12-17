@@ -34,9 +34,13 @@ __device__ __forceinline__ int32_t fitq_dp4a_u8s8(uint32_t a_u8, int32_t b_s8, i
 #endif
 }
 __device__ __forceinline__ uint32_t fitq_ld_cs_u32(const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    return lucy_ld_w_u32(p);
+#else
     uint32_t v;
     asm("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
+#endif
 }
 
 struct alignas(16) sm70_fitq_act128_blk {
@@ -527,6 +531,29 @@ __device__ __forceinline__ int fitq_load_328_regs(
     const uint8_t* __restrict__ src, int nbytes, int lane,
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r_lead, uint32_t& r_tail
 ) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    uintptr_t addr = reinterpret_cast<uintptr_t>(src);
+    int lead = (int)(addr & 15u);
+    uintptr_t a0 = (addr + 15u) & ~uintptr_t(15);
+    uintptr_t end = addr + (uintptr_t)nbytes;
+    uintptr_t a1 = end & ~uintptr_t(15);
+    int n_u4 = (a1 > a0) ? (int)((a1 - a0) >> 4) : 0;
+    int n_pre16 = (int)((a0 - addr) >> 1);
+    int n_suf16 = (int)((end - a1) >> 1);
+    if (lane < n_u4) {
+        uint4 v4 = lucy_ld_w_u4(reinterpret_cast<const uint4*>(a0) + lane);
+        r0 = v4.x; r1 = v4.y; r2 = v4.z; r_lead = v4.w;
+    }
+    uint32_t pre_v = 0u, suf_v = 0u;
+    if (lane < n_pre16) {
+        pre_v = (uint32_t)lucy_ld_w_u16(reinterpret_cast<const uint16_t*>(addr) + lane);
+    }
+    if (lane < n_suf16) {
+        suf_v = (uint32_t)lucy_ld_w_u16(reinterpret_cast<const uint16_t*>(a1) + lane);
+    }
+    r_tail = pre_v | (suf_v << 16);
+    return lead;
+#else
     uintptr_t addr = reinterpret_cast<uintptr_t>(src);
     int lead = (int)(addr & 3u);
     const uint32_t* s4 = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3));
@@ -540,12 +567,33 @@ __device__ __forceinline__ int fitq_load_328_regs(
     if (i0 + 64 < nw_full) r2 = fitq_ld_cs_u32(s4 + i0 + 64);
     if ((total & 2) != 0 && lane == 0) r_tail = (uint32_t)(__ldg(reinterpret_cast<const uint16_t*>(s4 + nw_full)));
     return lead;
+#endif
 }
 
 __device__ __forceinline__ void fitq_store_328_smem(
     int lead, int nbytes, int lane, uint32_t* sm_u32,
     uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r_lead, uint32_t r_tail
 ) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    int first_u4 = (lead != 0) ? 1 : 0;
+    int off_a0 = first_u4 << 4;
+    int end_off = lead + nbytes;
+    int off_a1 = end_off & ~15;
+    int n_u4 = (off_a1 > off_a0) ? ((off_a1 - off_a0) >> 4) : 0;
+    int n_pre16 = (off_a0 - lead) >> 1;
+    int n_suf16 = (end_off - off_a1) >> 1;
+    if (lane < n_u4) {
+        uint4 v4 = make_uint4(r0, r1, r2, r_lead);
+        reinterpret_cast<uint4*>(sm_u32)[first_u4 + lane] = v4;
+    }
+    uint16_t* sm16 = reinterpret_cast<uint16_t*>(sm_u32);
+    if (lane < n_pre16) {
+        sm16[(lead >> 1) + lane] = (uint16_t)(r_tail & 0xFFFFu);
+    }
+    if (lane < n_suf16) {
+        sm16[(off_a1 >> 1) + lane] = (uint16_t)(r_tail >> 16);
+    }
+#else
     int total = lead + nbytes;
     int nw_full = total >> 2;
     int first_full = lead ? 1 : 0;
@@ -555,6 +603,7 @@ __device__ __forceinline__ void fitq_store_328_smem(
     if (i0 + 32 < nw_full) sm_u32[i0 + 32] = r1;
     if (i0 + 64 < nw_full) sm_u32[i0 + 64] = r2;
     if ((total & 2) != 0 && lane == 0) sm_u32[nw_full] = r_tail;
+#endif
 }
 
 template<int CMAX>
@@ -635,6 +684,141 @@ __device__ __forceinline__ void fitq_t5_dot_2rows_pf(
     }
 }
 
+/* Blackwell M<=3 dual-row prefetched Gate+Up+SwiGLU with 128-bit streaming loads */
+__global__ void __launch_bounds__(256, 4)
+sm121_fitq_t5_moe_m1_gate_up_kernel(
+    const sm70_fitq_act128_blk* __restrict__ x_fitq,
+    const uint8_t* __restrict__ gate_t5, const uint8_t* __restrict__ up_t5,
+    const sm70_moe_grp_unit* __restrict__ groups, const int32_t* __restrict__ d_num_groups,
+    __half* __restrict__ mid_f16, int32_t K, int32_t N
+) {
+    constexpr int kSmWords = 92;
+    alignas(16) __shared__ uint32_t sm_g[8][kSmWords];
+    alignas(16) __shared__ uint32_t sm_u[8][kSmWords];
+    const int32_t num_groups = *d_num_groups;
+    const int lane = threadIdx.x, wid = threadIdx.y;
+    const int32_t n = blockIdx.x * 8 + wid;
+    if (n >= N) return;
+    const int32_t nb = K >> 7;
+    const size_t row_bytes = (size_t)nb * kFitqT5BlockBytes;
+    const size_t exp_bytes = (size_t)N * row_bytes;
+    for (int32_t gidx = blockIdx.y; gidx < num_groups; gidx += gridDim.y) {
+        const sm70_moe_grp_unit grp = groups[gidx];
+        const uint8_t* grow = gate_t5 + (size_t)grp.le * exp_bytes + (size_t)n * row_bytes;
+        const uint8_t* urow = up_t5   + (size_t)grp.le * exp_bytes + (size_t)n * row_bytes;
+        if (grp.count == 1) {
+            float ga[1], ua[1];
+            fitq_t5_dot_2rows_pf<1>(grow, urow, x_fitq, nb, grp.tok, 1, lane, sm_g[wid], sm_u[wid], ga, ua);
+            if (lane == 0) {
+                float gv = ga[0];
+                mid_f16[(size_t)grp.slot[0] * N + n] = __float2half((gv / (1.0f + __expf(-gv))) * ua[0]);
+            }
+        } else {
+            float ga[4], ua[4];
+            fitq_t5_dot_2rows_pf<4>(grow, urow, x_fitq, nb, grp.tok, grp.count, lane, sm_g[wid], sm_u[wid], ga, ua);
+            if (lane == 0) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    if (c < grp.count) {
+                        float gv = ga[c];
+                        mid_f16[(size_t)grp.slot[c] * N + n] = __float2half((gv / (1.0f + __expf(-gv))) * ua[c]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Blackwell M<=3 2-row-per-warp next-expert-prefetched direct FP16 MoE Down (nb==4, zero atomics) */
+template <int TM>
+__global__ void __launch_bounds__(256, 4)
+sm121_fitq_t5_moe_m1_down2_direct_f16_kernel(
+    const sm70_fitq_act128_blk* __restrict__ mid_fitq,
+    const uint8_t* __restrict__ down_t5,
+    const sm70_moe_grp_unit* __restrict__ groups, const int32_t* __restrict__ d_num_groups,
+    __half* __restrict__ y_f16, int32_t K, int32_t N
+) {
+    constexpr int kSmWords = 92;
+    alignas(16) __shared__ uint32_t sm0[8][kSmWords];
+    alignas(16) __shared__ uint32_t sm1[8][kSmWords];
+    const int32_t num_groups = *d_num_groups;
+    const int lane = threadIdx.x, wid = threadIdx.y;
+    const int32_t n0 = (blockIdx.x * 8 + wid) * 2;
+    if (n0 >= N) return;
+    const size_t row_bytes = (size_t)4 * kFitqT5BlockBytes;
+    const size_t exp_bytes = (size_t)N * row_bytes;
+    const int bi = lane >> 3, sub = lane & 7;
+    const int nbytes = 4 * kFitqT5BlockBytes;
+    float out0[TM], out1[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) { out0[m] = 0.0f; out1[m] = 0.0f; }
+    if (num_groups > 0) {
+        sm70_moe_grp_unit grp = groups[0];
+        const uint8_t* r0 = down_t5 + (size_t)grp.le * exp_bytes + (size_t)n0 * row_bytes;
+        uint32_t g0=0,g1=0,g2=0,gl=0,gt=0, u0=0,u1=0,u2=0,ul=0,ut=0;
+        int lead0 = fitq_load_328_regs(r0, nbytes, lane, g0, g1, g2, gl, gt);
+        int lead1 = fitq_load_328_regs(r0 + row_bytes, nbytes, lane, u0, u1, u2, ul, ut);
+        for (int32_t gidx = 0; gidx < num_groups; ++gidx) {
+            fitq_store_328_smem(lead0, nbytes, lane, sm0[wid], g0, g1, g2, gl, gt);
+            fitq_store_328_smem(lead1, nbytes, lane, sm1[wid], u0, u1, u2, ul, ut);
+            __syncwarp();
+            int o0 = lead0 + bi * kFitqT5BlockBytes;
+            float sc0 = fitq_t5_smem_d(sm0[wid], o0 >> 2, (o0 & 2) != 0);
+            uint32_t q0[4];
+            fitq_decode_4steps_t5(sm0[wid], o0 >> 2, (o0 & 2) != 0, sub, q0);
+            int o1 = lead1 + bi * kFitqT5BlockBytes;
+            float sc1 = fitq_t5_smem_d(sm1[wid], o1 >> 2, (o1 & 2) != 0);
+            uint32_t q1[4];
+            fitq_decode_4steps_t5(sm1[wid], o1 >> 2, (o1 & 2) != 0, sub, q1);
+            sm70_moe_grp_unit nxt_grp;
+            int nlead0 = 0, nlead1 = 0;
+            if (gidx + 1 < num_groups) {
+                nxt_grp = groups[gidx + 1];
+                const uint8_t* nr0 = down_t5 + (size_t)nxt_grp.le * exp_bytes + (size_t)n0 * row_bytes;
+                nlead0 = fitq_load_328_regs(nr0, nbytes, lane, g0, g1, g2, gl, gt);
+                nlead1 = fitq_load_328_regs(nr0 + row_bytes, nbytes, lane, u0, u1, u2, ul, ut);
+            }
+            const int cnt = grp.count;
+            #pragma unroll
+            for (int c = 0; c < TM; ++c) {
+                if (c < cnt) {
+                    const sm70_fitq_act128_blk* ax = mid_fitq + (size_t)grp.slot[c] * 4 + bi;
+                    int4 xq4 = __ldg(reinterpret_cast<const int4*>(ax->qs) + sub);
+                    int32_t s0 = 0, s1 = 0;
+                    s0 = fitq_dp4a_u8s8(q0[0], xq4.x, s0); s0 = fitq_dp4a_u8s8(q0[1], xq4.y, s0);
+                    s0 = fitq_dp4a_u8s8(q0[2], xq4.z, s0); s0 = fitq_dp4a_u8s8(q0[3], xq4.w, s0);
+                    s1 = fitq_dp4a_u8s8(q1[0], xq4.x, s1); s1 = fitq_dp4a_u8s8(q1[1], xq4.y, s1);
+                    s1 = fitq_dp4a_u8s8(q1[2], xq4.z, s1); s1 = fitq_dp4a_u8s8(q1[3], xq4.w, s1);
+                    s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 1); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 2); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 4);
+                    s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 1); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 2); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 4);
+                    float v0 = 0.0f, v1 = 0.0f;
+                    if (sub == 0) {
+                        float sum_a = __ldg(&ax->sum_a);
+                        float xsc = __ldg(&ax->scale);
+                        v0 = __fmaf_rn(-kFitqT5Centre, sum_a, (float)s0) * (sc0 * xsc);
+                        v1 = __fmaf_rn(-kFitqT5Centre, sum_a, (float)s1) * (sc1 * xsc);
+                    }
+                    v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, 8); v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, 16);
+                    v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, 8); v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, 16);
+                    if (lane == 0) {
+                        float w = grp.w[c]; int tok = grp.tok[c];
+                        out0[tok] += v0 * w;
+                        out1[tok] += v1 * w;
+                    }
+                }
+            }
+            grp = nxt_grp; lead0 = nlead0; lead1 = nlead1;
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            y_f16[(size_t)m * N + n0]     = __float2half(out0[m]);
+            y_f16[(size_t)m * N + n0 + 1] = __float2half(out1[m]);
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256, 4)
 sm70_fitq_t5_moe_g8pf_gate_up_kernel(
     const sm70_fitq_act128_blk* __restrict__ x_fitq,
@@ -642,9 +826,9 @@ sm70_fitq_t5_moe_g8pf_gate_up_kernel(
     const sm70_moe_grp8_t* __restrict__ groups, const int32_t* __restrict__ d_num_groups,
     __half* __restrict__ mid_f16, int32_t K, int32_t N
 ) {
-    constexpr int kSmWords = (4 * kFitqT5BlockBytes + 7) / 4;
-    __shared__ uint32_t sm_g[8][kSmWords];
-    __shared__ uint32_t sm_u[8][kSmWords];
+    constexpr int kSmWords = 92;
+    alignas(16) __shared__ uint32_t sm_g[8][kSmWords];
+    alignas(16) __shared__ uint32_t sm_u[8][kSmWords];
     __shared__ float sm_ga[8][8];
     __shared__ float sm_ua[8][8];
     __shared__ sm70_moe_grp8_t sh_grp;
@@ -717,6 +901,7 @@ sm70_fitq_t5_moe_g8pf_gate_up_kernel(
                 }
                 rem = next_rem; nbytes = next_nb; lead0 = nlead0; lead1 = nlead1;
             }
+            __syncwarp();
             if (lane < cnt) {
                 float gv = sm_ga[wid][lane];
                 mid_f16[(size_t)sh_grp.slot[lane] * N + n] = __float2half((gv / (1.0f + __expf(-gv))) * sm_ua[wid][lane]);
@@ -733,9 +918,9 @@ sm70_fitq_t5_moe_g8pf_down2_nb4_kernel(
     const sm70_moe_grp8_t* __restrict__ groups, const int32_t* __restrict__ d_num_groups,
     float* __restrict__ y_f32, int32_t K, int32_t N
 ) {
-    constexpr int kSmWords = (4 * kFitqT5BlockBytes + 7) / 4;
-    __shared__ uint32_t sm0[8][kSmWords];
-    __shared__ uint32_t sm1[8][kSmWords];
+    constexpr int kSmWords = 92;
+    alignas(16) __shared__ uint32_t sm0[8][kSmWords];
+    alignas(16) __shared__ uint32_t sm1[8][kSmWords];
     __shared__ sm70_moe_grp8_t sh_grp;
     const int32_t num_groups = *d_num_groups;
     const int lane = threadIdx.x, wid = threadIdx.y;
@@ -802,9 +987,9 @@ sm70_fitq_t5_moe_g8pf_down2_kernel(
     const sm70_moe_grp8_t* __restrict__ groups, const int32_t* __restrict__ d_num_groups,
     float* __restrict__ y_f32, int32_t K, int32_t N
 ) {
-    constexpr int kSmWords = (4 * kFitqT5BlockBytes + 7) / 4;
-    __shared__ uint32_t sm0[8][kSmWords];
-    __shared__ uint32_t sm1[8][kSmWords];
+    constexpr int kSmWords = 92;
+    alignas(16) __shared__ uint32_t sm0[8][kSmWords];
+    alignas(16) __shared__ uint32_t sm1[8][kSmWords];
     __shared__ sm70_moe_grp8_t sh_grp;
     const int32_t num_groups = *d_num_groups;
     const int lane = threadIdx.x, wid = threadIdx.y;
@@ -848,9 +1033,604 @@ sm70_fitq_t5_moe_g8pf_down2_kernel(
     }
 }
 
+#ifdef LUCY_TARGET_SM60
+static __device__ __forceinline__ void sm60_fitq_u8x4_to_h2x2_div16(
+    uint32_t qv, __half2& w01, __half2& w23
+) {
+    const __half2 bias = __float2half2_rn(-39.15625f);
+    uint32_t u01 = 0x50005000u | ((qv & 0x000000FFu) << 1) | ((qv & 0x0000FF00u) << 9);
+    uint32_t u23 = 0x50005000u | ((qv >> 15) & 0x000001FEu) | ((qv >> 7) & 0x01FE0000u);
+    w01 = __hadd2(*reinterpret_cast<const __half2*>(&u01), bias);
+    w23 = __hadd2(*reinterpret_cast<const __half2*>(&u23), bias);
+}
+
+__global__ void __launch_bounds__(256)
+sm60_fitq_fwht128_f16_rows_kernel(const __half* __restrict__ x, __half* __restrict__ dst, int32_t M, int32_t K) {
+    int32_t nb = K >> 7;
+    int32_t idx = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (idx >= M * nb) return;
+    int32_t r = idx / nb, b = idx - r * nb;
+    int lane = threadIdx.x & 31;
+    size_t off = (size_t)r * K + b * 128 + lane * 4;
+    const __half2* xh = reinterpret_cast<const __half2*>(x + off);
+    float2 f01 = __half22float2(xh[0]);
+    float2 f23 = __half22float2(xh[1]);
+    float v0 = f01.x, v1 = f01.y, v2 = f23.x, v3 = f23.y;
+    fitq_fwht128_sign_in_reg(v0, v1, v2, v3, lane);
+    __half2* dh = reinterpret_cast<__half2*>(dst + off);
+    dh[0] = __floats2half2_rn(v0, v1);
+    dh[1] = __floats2half2_rn(v2, v3);
+}
+
+static __device__ __forceinline__ float sm60_fitq_hfma2_16(
+    const __half2 w[8], const __half* __restrict__ xp_h
+) {
+    const uint4* xp = reinterpret_cast<const uint4*>(xp_h);
+    uint4 xv0 = __ldg(xp + 0);
+    uint4 xv1 = __ldg(xp + 1);
+    const __half2* xh0 = reinterpret_cast<const __half2*>(&xv0);
+    const __half2* xh1 = reinterpret_cast<const __half2*>(&xv1);
+    __half2 acc = __hmul2(w[0], xh0[0]);
+    acc = __hfma2(w[1], xh0[1], acc);
+    acc = __hfma2(w[2], xh0[2], acc);
+    acc = __hfma2(w[3], xh0[3], acc);
+    acc = __hfma2(w[4], xh1[0], acc);
+    acc = __hfma2(w[5], xh1[1], acc);
+    acc = __hfma2(w[6], xh1[2], acc);
+    acc = __hfma2(w[7], xh1[3], acc);
+    float2 f2 = __half22float2(acc);
+    return f2.x + f2.y;
+}
+
+__device__ __forceinline__ void sm60_fitq_t5_dot_row_grp_hfma2(
+    const uint8_t* __restrict__ wrow,
+    const __half* __restrict__ x_rot,
+    int32_t nb,
+    const int32_t* __restrict__ idx_arr,
+    int32_t cnt, int lane, uint32_t* sm_warp, float acc[4]
+) {
+    const int bi = lane >> 3;
+    const int sub = lane & 7;
+    const int32_t K = nb << 7;
+    acc[0] = 0.0f; acc[1] = 0.0f; acc[2] = 0.0f; acc[3] = 0.0f;
+    int rem = min(4, nb);
+    int nbytes = rem * kFitqT5BlockBytes;
+    uint32_t r0 = 0, r1 = 0, r2 = 0, rl = 0, rt = 0;
+    int lead = fitq_load_328_regs(wrow, nbytes, lane, r0, r1, r2, rl, rt);
+    for (int b0 = 0; b0 < nb; b0 += 4) {
+        fitq_store_328_smem(lead, nbytes, lane, sm_warp, r0, r1, r2, rl, rt);
+        __syncwarp();
+        float sc = 0.0f;
+        __half2 wh[8];
+        if (bi < rem) {
+            int boff = lead + bi * kFitqT5BlockBytes;
+            int bw = boff >> 2; bool odd = (boff & 2) != 0;
+            sc = fitq_t5_smem_d(sm_warp, bw, odd) * 16.0f;
+            uint32_t q[4];
+            fitq_decode_4steps_t5(sm_warp, bw, odd, sub, q);
+            sm60_fitq_u8x4_to_h2x2_div16(q[0], wh[0], wh[1]);
+            sm60_fitq_u8x4_to_h2x2_div16(q[1], wh[2], wh[3]);
+            sm60_fitq_u8x4_to_h2x2_div16(q[2], wh[4], wh[5]);
+            sm60_fitq_u8x4_to_h2x2_div16(q[3], wh[6], wh[7]);
+        }
+        __syncwarp();
+        int next_b0 = b0 + 4;
+        int next_rem = 0, next_nb = 0, nlead = 0;
+        if (next_b0 < nb) {
+            next_rem = min(4, nb - next_b0);
+            next_nb = next_rem * kFitqT5BlockBytes;
+            nlead = fitq_load_328_regs(wrow + (size_t)next_b0 * kFitqT5BlockBytes, next_nb, lane, r0, r1, r2, rl, rt);
+        }
+        const int32_t boff_elem = (b0 + bi) * 128 + sub * 16;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (c < cnt) {
+                float s = (bi < rem) ? sm60_fitq_hfma2_16(wh, x_rot + (size_t)idx_arr[c] * K + boff_elem) : 0.0f;
+                s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+                s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+                if (bi < rem && sub == 0) acc[c] += s * sc;
+            }
+        }
+        rem = next_rem; nbytes = next_nb; lead = nlead;
+    }
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (c < cnt) {
+            float v = (sub == 0) ? acc[c] : 0.0f;
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+            acc[c] = v;
+        }
+    }
+}
+
+template<int CMAX>
+__device__ __forceinline__ void sm60_fitq_t5_dot_2rows_pf_hfma2(
+    const uint8_t* __restrict__ row0,
+    const uint8_t* __restrict__ row1,
+    const __half* __restrict__ x_rot,
+    int32_t nb,
+    const int32_t* __restrict__ sh_idx,
+    int32_t cnt, int lane, uint32_t* sm0, uint32_t* sm1,
+    float a0[CMAX], float a1[CMAX]
+) {
+    const int bi = lane >> 3;
+    const int sub = lane & 7;
+    const int32_t K = nb << 7;
+    #pragma unroll
+    for (int c = 0; c < CMAX; ++c) { a0[c] = 0.0f; a1[c] = 0.0f; }
+    int rem = min(4, nb);
+    int nbytes = rem * kFitqT5BlockBytes;
+    uint32_t g0 = 0, g1 = 0, g2 = 0, gl = 0, gt = 0, u0 = 0, u1 = 0, u2 = 0, ul = 0, ut = 0;
+    int lead0 = fitq_load_328_regs(row0, nbytes, lane, g0, g1, g2, gl, gt);
+    int lead1 = fitq_load_328_regs(row1, nbytes, lane, u0, u1, u2, ul, ut);
+    for (int b0 = 0; b0 < nb; b0 += 4) {
+        fitq_store_328_smem(lead0, nbytes, lane, sm0, g0, g1, g2, gl, gt);
+        fitq_store_328_smem(lead1, nbytes, lane, sm1, u0, u1, u2, ul, ut);
+        __syncwarp();
+        float sc0 = 0.0f, sc1 = 0.0f;
+        __half2 w0[8], w1[8];
+        if (bi < rem) {
+            int o0 = lead0 + bi * kFitqT5BlockBytes;
+            sc0 = fitq_t5_smem_d(sm0, o0 >> 2, (o0 & 2) != 0) * 16.0f;
+            uint32_t q0[4];
+            fitq_decode_4steps_t5(sm0, o0 >> 2, (o0 & 2) != 0, sub, q0);
+            sm60_fitq_u8x4_to_h2x2_div16(q0[0], w0[0], w0[1]);
+            sm60_fitq_u8x4_to_h2x2_div16(q0[1], w0[2], w0[3]);
+            sm60_fitq_u8x4_to_h2x2_div16(q0[2], w0[4], w0[5]);
+            sm60_fitq_u8x4_to_h2x2_div16(q0[3], w0[6], w0[7]);
+            int o1 = lead1 + bi * kFitqT5BlockBytes;
+            sc1 = fitq_t5_smem_d(sm1, o1 >> 2, (o1 & 2) != 0) * 16.0f;
+            uint32_t q1[4];
+            fitq_decode_4steps_t5(sm1, o1 >> 2, (o1 & 2) != 0, sub, q1);
+            sm60_fitq_u8x4_to_h2x2_div16(q1[0], w1[0], w1[1]);
+            sm60_fitq_u8x4_to_h2x2_div16(q1[1], w1[2], w1[3]);
+            sm60_fitq_u8x4_to_h2x2_div16(q1[2], w1[4], w1[5]);
+            sm60_fitq_u8x4_to_h2x2_div16(q1[3], w1[6], w1[7]);
+        }
+        __syncwarp();
+        int next_b0 = b0 + 4;
+        int next_rem = 0, next_nb = 0, nlead0 = 0, nlead1 = 0;
+        if (next_b0 < nb) {
+            next_rem = min(4, nb - next_b0);
+            next_nb = next_rem * kFitqT5BlockBytes;
+            nlead0 = fitq_load_328_regs(row0 + (size_t)next_b0 * kFitqT5BlockBytes, next_nb, lane, g0, g1, g2, gl, gt);
+            nlead1 = fitq_load_328_regs(row1 + (size_t)next_b0 * kFitqT5BlockBytes, next_nb, lane, u0, u1, u2, ul, ut);
+        }
+        const int32_t boff_elem = (b0 + bi) * 128 + sub * 16;
+        #pragma unroll
+        for (int c = 0; c < CMAX; ++c) {
+            if (c < cnt) {
+                float s0 = 0.0f, s1 = 0.0f;
+                if (bi < rem) {
+                    const uint4* xp = reinterpret_cast<const uint4*>(x_rot + (size_t)sh_idx[c] * K + boff_elem);
+                    uint4 xv0 = __ldg(xp + 0);
+                    uint4 xv1 = __ldg(xp + 1);
+                    const __half2* xh0 = reinterpret_cast<const __half2*>(&xv0);
+                    const __half2* xh1 = reinterpret_cast<const __half2*>(&xv1);
+                    __half2 h0 = __hmul2(w0[0], xh0[0]);
+                    __half2 h1 = __hmul2(w1[0], xh0[0]);
+                    h0 = __hfma2(w0[1], xh0[1], h0); h1 = __hfma2(w1[1], xh0[1], h1);
+                    h0 = __hfma2(w0[2], xh0[2], h0); h1 = __hfma2(w1[2], xh0[2], h1);
+                    h0 = __hfma2(w0[3], xh0[3], h0); h1 = __hfma2(w1[3], xh0[3], h1);
+                    h0 = __hfma2(w0[4], xh1[0], h0); h1 = __hfma2(w1[4], xh1[0], h1);
+                    h0 = __hfma2(w0[5], xh1[1], h0); h1 = __hfma2(w1[5], xh1[1], h1);
+                    h0 = __hfma2(w0[6], xh1[2], h0); h1 = __hfma2(w1[6], xh1[2], h1);
+                    h0 = __hfma2(w0[7], xh1[3], h0); h1 = __hfma2(w1[7], xh1[3], h1);
+                    float2 f0 = __half22float2(h0);
+                    float2 f1 = __half22float2(h1);
+                    s0 = f0.x + f0.y;
+                    s1 = f1.x + f1.y;
+                }
+                s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 1); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 2); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 4);
+                s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 1); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 2); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 4);
+                if (bi < rem && sub == 0) {
+                    a0[c] += s0 * sc0;
+                    a1[c] += s1 * sc1;
+                }
+            }
+        }
+        rem = next_rem; nbytes = next_nb; lead0 = nlead0; lead1 = nlead1;
+    }
+    #pragma unroll
+    for (int c = 0; c < CMAX; ++c) {
+        if (c < cnt) {
+            float v0 = (sub == 0) ? a0[c] : 0.0f;
+            float v1 = (sub == 0) ? a1[c] : 0.0f;
+            v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, 8); v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, 16);
+            v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, 8); v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, 16);
+            a0[c] = v0; a1[c] = v1;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 3)
+sm60_fitq_t5_moe_gate_up_swiglu_hfma2_kernel(
+    const __half* __restrict__ x_rot,
+    const uint8_t* __restrict__ gate_t5, const uint8_t* __restrict__ up_t5,
+    const sm70_moe_grp_unit* __restrict__ groups, const int32_t* __restrict__ d_num_groups,
+    __half* __restrict__ mid_f16, int32_t K, int32_t N
+) {
+    constexpr int kSmWords = (4 * kFitqT5BlockBytes + 7) / 4;
+    __shared__ uint32_t sm_g[8][kSmWords];
+    __shared__ uint32_t sm_u[8][kSmWords];
+    __shared__ sm70_moe_grp_unit sh_grp;
+    const int32_t num_groups = *d_num_groups;
+    const int lane = threadIdx.x, wid = threadIdx.y;
+    const int tid = wid * 32 + lane;
+    const int32_t n = blockIdx.x * 8 + wid;
+    const int32_t nb = K >> 7;
+    const size_t row_bytes = (size_t)nb * kFitqT5BlockBytes;
+    const size_t exp_bytes = (size_t)N * row_bytes;
+    for (int32_t gidx = blockIdx.y; gidx < num_groups; gidx += gridDim.y) {
+        if (tid == 0) sh_grp = groups[gidx];
+        __syncthreads();
+        if (n < N) {
+            const uint8_t* grow = gate_t5 + (size_t)sh_grp.le * exp_bytes + (size_t)n * row_bytes;
+            const uint8_t* urow = up_t5   + (size_t)sh_grp.le * exp_bytes + (size_t)n * row_bytes;
+            float ga[4], ua[4];
+            sm60_fitq_t5_dot_2rows_pf_hfma2<4>(grow, urow, x_rot, nb, sh_grp.tok, sh_grp.count, lane, sm_g[wid], sm_u[wid], ga, ua);
+            if (lane == 0) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) if (c < sh_grp.count) {
+                    float gv = ga[c];
+                    mid_f16[(size_t)sh_grp.slot[c] * N + n] = __float2half((gv / (1.0f + __expf(-gv))) * ua[c]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int TM>
+__global__ void __launch_bounds__(256, 3)
+sm60_fitq_t5_moe_down_direct_f16_hfma2_kernel(
+    const __half* __restrict__ mid_rot,
+    const uint8_t* __restrict__ down_t5,
+    const sm70_moe_grp_unit* __restrict__ groups, const int32_t* __restrict__ d_num_groups,
+    __half* __restrict__ y_f16, int32_t K, int32_t N
+) {
+    constexpr int kSmWords = (4 * kFitqT5BlockBytes + 7) / 4;
+    __shared__ uint32_t sm_w[8][kSmWords];
+    const int32_t num_groups = *d_num_groups;
+    const int lane = threadIdx.x, wid = threadIdx.y;
+    const int32_t n = blockIdx.x * 8 + wid;
+    if (n >= N) return;
+    const int32_t nb = K >> 7;
+    const size_t row_bytes = (size_t)nb * kFitqT5BlockBytes;
+    const size_t exp_bytes = (size_t)N * row_bytes;
+    float out_acc[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) out_acc[m] = 0.0f;
+    for (int32_t gidx = 0; gidx < num_groups; ++gidx) {
+        const sm70_moe_grp_unit grp = groups[gidx];
+        const uint8_t* drow = down_t5 + (size_t)grp.le * exp_bytes + (size_t)n * row_bytes;
+        float acc[4];
+        sm60_fitq_t5_dot_row_grp_hfma2(drow, mid_rot, nb, grp.slot, grp.count, lane, sm_w[wid], acc);
+        if (lane == 0) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) if (c < grp.count) {
+                out_acc[grp.tok[c]] += acc[c] * grp.w[c];
+            }
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) y_f16[(size_t)m * N + n] = __float2half(out_acc[m]);
+    }
+}
+
+__global__ void __launch_bounds__(256, 4)
+sm60_fitq_t5_moe_g8pf_gate_up_hfma2_kernel(
+    const __half* __restrict__ x_rot,
+    const uint8_t* __restrict__ gate_t5, const uint8_t* __restrict__ up_t5,
+    const sm70_moe_grp8_t* __restrict__ groups, const int32_t* __restrict__ d_num_groups,
+    __half* __restrict__ mid_f16, int32_t K, int32_t N
+) {
+    constexpr int kSmWords = (4 * kFitqT5BlockBytes + 7) / 4;
+    __shared__ uint32_t sm_g[8][kSmWords];
+    __shared__ uint32_t sm_u[8][kSmWords];
+    __shared__ float sm_acc[8][2][8];
+    __shared__ sm70_moe_grp8_t sh_grp;
+    const int32_t num_groups = *d_num_groups;
+    const int lane = threadIdx.x, wid = threadIdx.y;
+    const int tid = wid * 32 + lane;
+    const int bi = lane >> 3, sub = lane & 7;
+    const int32_t n = blockIdx.x * 8 + wid;
+    const int32_t nb = K >> 7;
+    const size_t row_bytes = (size_t)nb * kFitqT5BlockBytes;
+    const size_t exp_bytes = (size_t)N * row_bytes;
+    for (int32_t gidx = blockIdx.y; gidx < num_groups; gidx += gridDim.y) {
+        if (tid == 0) sh_grp = groups[gidx];
+        __syncthreads();
+        if (n < N) {
+            const int cnt = sh_grp.count;
+            if (lane < cnt) {
+                sm_acc[wid][0][lane] = 0.0f;
+                sm_acc[wid][1][lane] = 0.0f;
+            }
+            __syncwarp();
+            const uint8_t* grow = gate_t5 + (size_t)sh_grp.le * exp_bytes + (size_t)n * row_bytes;
+            const uint8_t* urow = up_t5   + (size_t)sh_grp.le * exp_bytes + (size_t)n * row_bytes;
+            for (int b0 = 0; b0 < nb; b0 += 4) {
+                const int rem = min(4, nb - b0);
+                const int nbytes = rem * kFitqT5BlockBytes;
+                uint32_t r0, r1, r2, rl, rt;
+                int lead0 = fitq_load_328_regs(grow + (size_t)b0 * kFitqT5BlockBytes, nbytes, lane, r0, r1, r2, rl, rt);
+                fitq_store_328_smem(lead0, nbytes, lane, sm_g[wid], r0, r1, r2, rl, rt);
+                int lead1 = fitq_load_328_regs(urow + (size_t)b0 * kFitqT5BlockBytes, nbytes, lane, r0, r1, r2, rl, rt);
+                fitq_store_328_smem(lead1, nbytes, lane, sm_u[wid], r0, r1, r2, rl, rt);
+                __syncwarp();
+                float sc0 = 0.0f, sc1 = 0.0f;
+                __half2 w0[8], w1[8];
+                if (bi < rem) {
+                    int o0 = lead0 + bi * kFitqT5BlockBytes;
+                    sc0 = fitq_t5_smem_d(sm_g[wid], o0 >> 2, (o0 & 2) != 0) * 16.0f;
+                    uint32_t q0[4];
+                    fitq_decode_4steps_t5(sm_g[wid], o0 >> 2, (o0 & 2) != 0, sub, q0);
+                    sm60_fitq_u8x4_to_h2x2_div16(q0[0], w0[0], w0[1]);
+                    sm60_fitq_u8x4_to_h2x2_div16(q0[1], w0[2], w0[3]);
+                    sm60_fitq_u8x4_to_h2x2_div16(q0[2], w0[4], w0[5]);
+                    sm60_fitq_u8x4_to_h2x2_div16(q0[3], w0[6], w0[7]);
+                    int o1 = lead1 + bi * kFitqT5BlockBytes;
+                    sc1 = fitq_t5_smem_d(sm_u[wid], o1 >> 2, (o1 & 2) != 0) * 16.0f;
+                    uint32_t q1[4];
+                    fitq_decode_4steps_t5(sm_u[wid], o1 >> 2, (o1 & 2) != 0, sub, q1);
+                    sm60_fitq_u8x4_to_h2x2_div16(q1[0], w1[0], w1[1]);
+                    sm60_fitq_u8x4_to_h2x2_div16(q1[1], w1[2], w1[3]);
+                    sm60_fitq_u8x4_to_h2x2_div16(q1[2], w1[4], w1[5]);
+                    sm60_fitq_u8x4_to_h2x2_div16(q1[3], w1[6], w1[7]);
+                }
+                const int32_t boff_elem = (b0 + bi) * 128 + sub * 16;
+                for (int c = 0; c < cnt; ++c) {
+                    float s0 = 0.0f, s1 = 0.0f;
+                    if (bi < rem) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(x_rot + (size_t)sh_grp.tok[c] * K + boff_elem);
+                        uint4 xv0 = __ldg(xp + 0);
+                        uint4 xv1 = __ldg(xp + 1);
+                        const __half2* xh0 = reinterpret_cast<const __half2*>(&xv0);
+                        const __half2* xh1 = reinterpret_cast<const __half2*>(&xv1);
+                        __half2 h0 = __hmul2(w0[0], xh0[0]);
+                        __half2 h1 = __hmul2(w1[0], xh0[0]);
+                        h0 = __hfma2(w0[1], xh0[1], h0); h1 = __hfma2(w1[1], xh0[1], h1);
+                        h0 = __hfma2(w0[2], xh0[2], h0); h1 = __hfma2(w1[2], xh0[2], h1);
+                        h0 = __hfma2(w0[3], xh0[3], h0); h1 = __hfma2(w1[3], xh0[3], h1);
+                        h0 = __hfma2(w0[4], xh1[0], h0); h1 = __hfma2(w1[4], xh1[0], h1);
+                        h0 = __hfma2(w0[5], xh1[1], h0); h1 = __hfma2(w1[5], xh1[1], h1);
+                        h0 = __hfma2(w0[6], xh1[2], h0); h1 = __hfma2(w1[6], xh1[2], h1);
+                        h0 = __hfma2(w0[7], xh1[3], h0); h1 = __hfma2(w1[7], xh1[3], h1);
+                        float2 f0 = __half22float2(h0);
+                        float2 f1 = __half22float2(h1);
+                        s0 = f0.x + f0.y;
+                        s1 = f1.x + f1.y;
+                    }
+                    s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 1); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 2); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 4);
+                    s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 1); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 2); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 4);
+                    float v0 = (bi < rem && sub == 0) ? (s0 * sc0) : 0.0f;
+                    float v1 = (bi < rem && sub == 0) ? (s1 * sc1) : 0.0f;
+                    v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, 8); v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, 16);
+                    v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, 8); v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, 16);
+                    if (lane == 0) {
+                        sm_acc[wid][0][c] += v0;
+                        sm_acc[wid][1][c] += v1;
+                    }
+                }
+                __syncwarp();
+            }
+            __syncwarp();
+            if (lane < cnt) {
+                float gv = sm_acc[wid][0][lane];
+                float uv = sm_acc[wid][1][lane];
+                mid_f16[(size_t)sh_grp.slot[lane] * N + n] = __float2half((gv / (1.0f + __expf(-gv))) * uv);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256, 4)
+sm60_fitq_t5_moe_g8pf_down2_nb4_hfma2_kernel(
+    const __half* __restrict__ mid_rot,
+    const uint8_t* __restrict__ down_t5,
+    const sm70_moe_grp8_t* __restrict__ groups, const int32_t* __restrict__ d_num_groups,
+    float* __restrict__ y_f32, int32_t N
+) {
+    constexpr int kSmWords = (4 * kFitqT5BlockBytes + 7) / 4;
+    constexpr int nbytes = 4 * kFitqT5BlockBytes;
+    __shared__ uint32_t sm0[8][kSmWords];
+    __shared__ uint32_t sm1[8][kSmWords];
+    __shared__ sm70_moe_grp8_t sh_grp;
+    const int32_t num_groups = *d_num_groups;
+    const int lane = threadIdx.x, wid = threadIdx.y;
+    const int tid = wid * 32 + lane;
+    const int bi = lane >> 3, sub = lane & 7;
+    const int32_t n0 = (blockIdx.x * 8 + wid) * 2;
+    const size_t row_bytes = (size_t)nbytes;
+    const size_t exp_bytes = (size_t)N * row_bytes;
+    const int32_t boff_elem = bi * 128 + sub * 16;
+    for (int32_t gidx = blockIdx.y; gidx < num_groups; gidx += gridDim.y) {
+        if (tid == 0) sh_grp = groups[gidx];
+        __syncthreads();
+        if (n0 + 1 < N) {
+            const int cnt = sh_grp.count;
+            const uint8_t* row0 = down_t5 + (size_t)sh_grp.le * exp_bytes + (size_t)n0 * row_bytes;
+            const uint8_t* row1 = row0 + row_bytes;
+            uint32_t r0, r1, r2, rl, rt;
+            int lead0 = fitq_load_328_regs(row0, nbytes, lane, r0, r1, r2, rl, rt);
+            fitq_store_328_smem(lead0, nbytes, lane, sm0[wid], r0, r1, r2, rl, rt);
+            int lead1 = fitq_load_328_regs(row1, nbytes, lane, r0, r1, r2, rl, rt);
+            fitq_store_328_smem(lead1, nbytes, lane, sm1[wid], r0, r1, r2, rl, rt);
+            __syncwarp();
+            int o0 = lead0 + bi * kFitqT5BlockBytes;
+            float sc0 = fitq_t5_smem_d(sm0[wid], o0 >> 2, (o0 & 2) != 0) * 16.0f;
+            uint32_t q0[4];
+            fitq_decode_4steps_t5(sm0[wid], o0 >> 2, (o0 & 2) != 0, sub, q0);
+            __half2 w0[8], w1[8];
+            sm60_fitq_u8x4_to_h2x2_div16(q0[0], w0[0], w0[1]);
+            sm60_fitq_u8x4_to_h2x2_div16(q0[1], w0[2], w0[3]);
+            sm60_fitq_u8x4_to_h2x2_div16(q0[2], w0[4], w0[5]);
+            sm60_fitq_u8x4_to_h2x2_div16(q0[3], w0[6], w0[7]);
+            int o1 = lead1 + bi * kFitqT5BlockBytes;
+            float sc1 = fitq_t5_smem_d(sm1[wid], o1 >> 2, (o1 & 2) != 0) * 16.0f;
+            uint32_t q1[4];
+            fitq_decode_4steps_t5(sm1[wid], o1 >> 2, (o1 & 2) != 0, sub, q1);
+            sm60_fitq_u8x4_to_h2x2_div16(q1[0], w1[0], w1[1]);
+            sm60_fitq_u8x4_to_h2x2_div16(q1[1], w1[2], w1[3]);
+            sm60_fitq_u8x4_to_h2x2_div16(q1[2], w1[4], w1[5]);
+            sm60_fitq_u8x4_to_h2x2_div16(q1[3], w1[6], w1[7]);
+            for (int c = 0; c < cnt; ++c) {
+                const uint4* xp = reinterpret_cast<const uint4*>(mid_rot + (size_t)sh_grp.slot[c] * 512 + boff_elem);
+                uint4 xv0 = __ldg(xp + 0);
+                uint4 xv1 = __ldg(xp + 1);
+                const __half2* xh0 = reinterpret_cast<const __half2*>(&xv0);
+                const __half2* xh1 = reinterpret_cast<const __half2*>(&xv1);
+                __half2 h0 = __hmul2(w0[0], xh0[0]);
+                __half2 h1 = __hmul2(w1[0], xh0[0]);
+                h0 = __hfma2(w0[1], xh0[1], h0); h1 = __hfma2(w1[1], xh0[1], h1);
+                h0 = __hfma2(w0[2], xh0[2], h0); h1 = __hfma2(w1[2], xh0[2], h1);
+                h0 = __hfma2(w0[3], xh0[3], h0); h1 = __hfma2(w1[3], xh0[3], h1);
+                h0 = __hfma2(w0[4], xh1[0], h0); h1 = __hfma2(w1[4], xh1[0], h1);
+                h0 = __hfma2(w0[5], xh1[1], h0); h1 = __hfma2(w1[5], xh1[1], h1);
+                h0 = __hfma2(w0[6], xh1[2], h0); h1 = __hfma2(w1[6], xh1[2], h1);
+                h0 = __hfma2(w0[7], xh1[3], h0); h1 = __hfma2(w1[7], xh1[3], h1);
+                float2 f0 = __half22float2(h0);
+                float2 f1 = __half22float2(h1);
+                float s0 = f0.x + f0.y;
+                float s1 = f1.x + f1.y;
+                s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 1); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 2); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 4);
+                s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 1); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 2); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 4);
+                float v0 = (sub == 0) ? (s0 * sc0) : 0.0f;
+                float v1 = (sub == 0) ? (s1 * sc1) : 0.0f;
+                v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, 8); v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, 16);
+                v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, 8); v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, 16);
+                if (lane == 0) {
+                    float w = sh_grp.w[c]; int tok = sh_grp.tok[c];
+                    atomicAdd(&y_f32[(size_t)tok * N + n0], v0 * w);
+                    atomicAdd(&y_f32[(size_t)tok * N + n0 + 1], v1 * w);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256, 4)
+sm60_fitq_t5_moe_g8pf_down2_hfma2_kernel(
+    const __half* __restrict__ mid_rot,
+    const uint8_t* __restrict__ down_t5,
+    const sm70_moe_grp8_t* __restrict__ groups, const int32_t* __restrict__ d_num_groups,
+    float* __restrict__ y_f32, int32_t K, int32_t N
+) {
+    constexpr int kSmWords = (4 * kFitqT5BlockBytes + 7) / 4;
+    __shared__ uint32_t sm0[8][kSmWords];
+    __shared__ uint32_t sm1[8][kSmWords];
+    __shared__ float sm_acc[8][2][8];
+    __shared__ sm70_moe_grp8_t sh_grp;
+    const int32_t num_groups = *d_num_groups;
+    const int lane = threadIdx.x, wid = threadIdx.y;
+    const int tid = wid * 32 + lane;
+    const int bi = lane >> 3, sub = lane & 7;
+    const int32_t n0 = (blockIdx.x * 8 + wid) * 2;
+    const int32_t nb = K >> 7;
+    const size_t row_bytes = (size_t)nb * kFitqT5BlockBytes;
+    const size_t exp_bytes = (size_t)N * row_bytes;
+    for (int32_t gidx = blockIdx.y; gidx < num_groups; gidx += gridDim.y) {
+        if (tid == 0) sh_grp = groups[gidx];
+        __syncthreads();
+        if (n0 + 1 < N) {
+            const int cnt = sh_grp.count;
+            const uint8_t* row0 = down_t5 + (size_t)sh_grp.le * exp_bytes + (size_t)n0 * row_bytes;
+            const uint8_t* row1 = row0 + row_bytes;
+            if (lane < cnt) {
+                sm_acc[wid][0][lane] = 0.0f;
+                sm_acc[wid][1][lane] = 0.0f;
+            }
+            __syncwarp();
+            for (int b0 = 0; b0 < nb; b0 += 4) {
+                const int rem = min(4, nb - b0);
+                const int nbytes = rem * kFitqT5BlockBytes;
+                uint32_t r0, r1, r2, rl, rt;
+                int lead0 = fitq_load_328_regs(row0 + (size_t)b0 * kFitqT5BlockBytes, nbytes, lane, r0, r1, r2, rl, rt);
+                fitq_store_328_smem(lead0, nbytes, lane, sm0[wid], r0, r1, r2, rl, rt);
+                int lead1 = fitq_load_328_regs(row1 + (size_t)b0 * kFitqT5BlockBytes, nbytes, lane, r0, r1, r2, rl, rt);
+                fitq_store_328_smem(lead1, nbytes, lane, sm1[wid], r0, r1, r2, rl, rt);
+                __syncwarp();
+                float sc0 = 0.0f, sc1 = 0.0f;
+                __half2 w0[8], w1[8];
+                if (bi < rem) {
+                    int o0 = lead0 + bi * kFitqT5BlockBytes;
+                    sc0 = fitq_t5_smem_d(sm0[wid], o0 >> 2, (o0 & 2) != 0) * 16.0f;
+                    uint32_t q0[4];
+                    fitq_decode_4steps_t5(sm0[wid], o0 >> 2, (o0 & 2) != 0, sub, q0);
+                    sm60_fitq_u8x4_to_h2x2_div16(q0[0], w0[0], w0[1]);
+                    sm60_fitq_u8x4_to_h2x2_div16(q0[1], w0[2], w0[3]);
+                    sm60_fitq_u8x4_to_h2x2_div16(q0[2], w0[4], w0[5]);
+                    sm60_fitq_u8x4_to_h2x2_div16(q0[3], w0[6], w0[7]);
+                    int o1 = lead1 + bi * kFitqT5BlockBytes;
+                    sc1 = fitq_t5_smem_d(sm1[wid], o1 >> 2, (o1 & 2) != 0) * 16.0f;
+                    uint32_t q1[4];
+                    fitq_decode_4steps_t5(sm1[wid], o1 >> 2, (o1 & 2) != 0, sub, q1);
+                    sm60_fitq_u8x4_to_h2x2_div16(q1[0], w1[0], w1[1]);
+                    sm60_fitq_u8x4_to_h2x2_div16(q1[1], w1[2], w1[3]);
+                    sm60_fitq_u8x4_to_h2x2_div16(q1[2], w1[4], w1[5]);
+                    sm60_fitq_u8x4_to_h2x2_div16(q1[3], w1[6], w1[7]);
+                }
+                const int32_t boff_elem = (b0 + bi) * 128 + sub * 16;
+                for (int c = 0; c < cnt; ++c) {
+                    float s0 = 0.0f, s1 = 0.0f;
+                    if (bi < rem) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(mid_rot + (size_t)sh_grp.slot[c] * K + boff_elem);
+                        uint4 xv0 = __ldg(xp + 0);
+                        uint4 xv1 = __ldg(xp + 1);
+                        const __half2* xh0 = reinterpret_cast<const __half2*>(&xv0);
+                        const __half2* xh1 = reinterpret_cast<const __half2*>(&xv1);
+                        __half2 h0 = __hmul2(w0[0], xh0[0]);
+                        __half2 h1 = __hmul2(w1[0], xh0[0]);
+                        h0 = __hfma2(w0[1], xh0[1], h0); h1 = __hfma2(w1[1], xh0[1], h1);
+                        h0 = __hfma2(w0[2], xh0[2], h0); h1 = __hfma2(w1[2], xh0[2], h1);
+                        h0 = __hfma2(w0[3], xh0[3], h0); h1 = __hfma2(w1[3], xh0[3], h1);
+                        h0 = __hfma2(w0[4], xh1[0], h0); h1 = __hfma2(w1[4], xh1[0], h1);
+                        h0 = __hfma2(w0[5], xh1[1], h0); h1 = __hfma2(w1[5], xh1[1], h1);
+                        h0 = __hfma2(w0[6], xh1[2], h0); h1 = __hfma2(w1[6], xh1[2], h1);
+                        h0 = __hfma2(w0[7], xh1[3], h0); h1 = __hfma2(w1[7], xh1[3], h1);
+                        float2 f0 = __half22float2(h0);
+                        float2 f1 = __half22float2(h1);
+                        s0 = f0.x + f0.y;
+                        s1 = f1.x + f1.y;
+                    }
+                    s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 1); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 2); s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 4);
+                    s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 1); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 2); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 4);
+                    float v0 = (bi < rem && sub == 0) ? (s0 * sc0) : 0.0f;
+                    float v1 = (bi < rem && sub == 0) ? (s1 * sc1) : 0.0f;
+                    v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, 8); v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, 16);
+                    v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, 8); v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, 16);
+                    if (lane == 0) {
+                        sm_acc[wid][0][c] += v0;
+                        sm_acc[wid][1][c] += v1;
+                    }
+                }
+                __syncwarp();
+            }
+            __syncwarp();
+            if (lane < cnt) {
+                float w = sh_grp.w[lane]; int tok = sh_grp.tok[lane];
+                atomicAdd(&y_f32[(size_t)tok * N + n0], sm_acc[wid][0][lane] * w);
+                atomicAdd(&y_f32[(size_t)tok * N + n0 + 1], sm_acc[wid][1][lane] * w);
+            }
+        }
+        __syncthreads();
+    }
+}
+#endif
+
 struct sm70_fitq_ws {
     sm70_fitq_act128_blk* x_fitq;
     sm70_fitq_act128_blk* mid_fitq;
+#ifdef LUCY_TARGET_SM60
+    __half* x_rot_f16;
+    __half* mid_rot_f16;
+#endif
     sm70_moe_grp8_t* groups8;
     int32_t* d_num_groups8;
     int32_t cap_m, cap_slots, cap_h, cap_inter;
@@ -871,6 +1651,10 @@ static bool sm70_ensure_fitq_ws(sm70_fitq_ws& ws, int32_t M, int32_t top_k, int3
     int32_t ci = inter > 640 ? inter : 640;
     if (cudaMalloc(&ws.x_fitq, (size_t)cm * (ch >> 7) * sizeof(sm70_fitq_act128_blk)) != cudaSuccess) return false;
     if (cudaMalloc(&ws.mid_fitq, (size_t)cs * (ci >> 7) * sizeof(sm70_fitq_act128_blk)) != cudaSuccess) return false;
+#ifdef LUCY_TARGET_SM60
+    if (cudaMalloc(&ws.x_rot_f16, (size_t)cm * (size_t)ch * sizeof(__half)) != cudaSuccess) return false;
+    if (cudaMalloc(&ws.mid_rot_f16, (size_t)cs * (size_t)ci * sizeof(__half)) != cudaSuccess) return false;
+#endif
     if (cudaMalloc(&ws.groups8, (size_t)(256 + (cs >> 3) + 256) * sizeof(sm70_moe_grp8_t)) != cudaSuccess) return false;
     if (cudaMalloc(&ws.d_num_groups8, sizeof(int32_t)) != cudaSuccess) return false;
     ws.cap_m = cm; ws.cap_slots = cs; ws.cap_h = ch; ws.cap_inter = ci;
@@ -1866,6 +2650,64 @@ static v100_status_t fitq_t5_moe_ep4_impl(
 
     int32_t nb_h = H >> 7;
     int32_t nb_i = inter >> 7;
+#ifdef LUCY_TARGET_SM60
+    static int sm60_no_hfma2 = -1;
+    if (sm60_no_hfma2 < 0) {
+        const char* env = getenv("LUCY_SM60_NO_HFMA2");
+        sm60_no_hfma2 = (env && env[0] == '1') ? 1 : 0;
+    }
+    if (!sm60_no_hfma2 && (H & 127) == 0 && (inter & 127) == 0 && (H & 1) == 0 && e_local <= 256) {
+        sm60_fitq_fwht128_f16_rows_kernel<<<(M * nb_h + 7) / 8, 256, 0, cst>>>((const __half*)x_f16, fws.x_rot_f16, M, H);
+        if (!y_f32_ext && M <= 3) {
+            sm70_moe_ep4_build_groups_kernel<<<1, 256, 0, cst>>>(topk_ids, topk_weights, ws.groups, ws.d_num_groups, M, top_k, e_start, e_local);
+            int32_t max_g = M * top_k;
+            int32_t gy = max_g < 64 ? max_g : 64;
+            dim3 b(32, 8);
+            dim3 g_gu((inter + 7) / 8, gy);
+            sm60_fitq_t5_moe_gate_up_swiglu_hfma2_kernel<<<g_gu, b, 0, cst>>>(
+                fws.x_rot_f16, gate_t5, up_t5, ws.groups, ws.d_num_groups, ws.mid_f16, H, inter);
+            sm60_fitq_fwht128_f16_rows_kernel<<<(M * top_k * nb_i + 7) / 8, 256, 0, cst>>>(ws.mid_f16, fws.mid_rot_f16, M * top_k, inter);
+            dim3 g_dn((H + 7) / 8, 1);
+            switch (M) {
+                case 1: sm60_fitq_t5_moe_down_direct_f16_hfma2_kernel<1><<<g_dn, b, 0, cst>>>(fws.mid_rot_f16, down_t5, ws.groups, ws.d_num_groups, (__half*)y_f16, inter, H); break;
+                case 2: sm60_fitq_t5_moe_down_direct_f16_hfma2_kernel<2><<<g_dn, b, 0, cst>>>(fws.mid_rot_f16, down_t5, ws.groups, ws.d_num_groups, (__half*)y_f16, inter, H); break;
+                case 3: sm60_fitq_t5_moe_down_direct_f16_hfma2_kernel<3><<<g_dn, b, 0, cst>>>(fws.mid_rot_f16, down_t5, ws.groups, ws.d_num_groups, (__half*)y_f16, inter, H); break;
+                case 4: sm60_fitq_t5_moe_down_direct_f16_hfma2_kernel<4><<<g_dn, b, 0, cst>>>(fws.mid_rot_f16, down_t5, ws.groups, ws.d_num_groups, (__half*)y_f16, inter, H); break;
+                case 5: sm60_fitq_t5_moe_down_direct_f16_hfma2_kernel<5><<<g_dn, b, 0, cst>>>(fws.mid_rot_f16, down_t5, ws.groups, ws.d_num_groups, (__half*)y_f16, inter, H); break;
+                case 6: sm60_fitq_t5_moe_down_direct_f16_hfma2_kernel<6><<<g_dn, b, 0, cst>>>(fws.mid_rot_f16, down_t5, ws.groups, ws.d_num_groups, (__half*)y_f16, inter, H); break;
+                case 7: sm60_fitq_t5_moe_down_direct_f16_hfma2_kernel<7><<<g_dn, b, 0, cst>>>(fws.mid_rot_f16, down_t5, ws.groups, ws.d_num_groups, (__half*)y_f16, inter, H); break;
+                case 8: sm60_fitq_t5_moe_down_direct_f16_hfma2_kernel<8><<<g_dn, b, 0, cst>>>(fws.mid_rot_f16, down_t5, ws.groups, ws.d_num_groups, (__half*)y_f16, inter, H); break;
+            }
+            return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+        }
+        float* out_f32 = y_f32_ext ? y_f32_ext : ws.y_f32;
+        sm70_moe_build_groups8_kernel<<<1, 256, 0, cst>>>(topk_ids, topk_weights, fws.groups8, fws.d_num_groups8, M, top_k, e_start, e_local);
+        int32_t gy;
+        if (M <= 8) gy = (e_local < 48) ? e_local : 48;
+        else if (M <= 16) gy = (e_local < 48) ? e_local : 48;
+        else if (M <= 64) gy = (e_local < 64) ? e_local : 64;
+        else gy = e_local + ((M * top_k) >> 3);
+        if (gy > 256) gy = 256;
+        if (gy < 1) gy = 1;
+        dim3 b(32, 8);
+        sm60_fitq_t5_moe_g8pf_gate_up_hfma2_kernel<<<dim3((inter + 7) / 8, gy), b, 0, cst>>>(
+            fws.x_rot_f16, gate_t5, up_t5, fws.groups8, fws.d_num_groups8, ws.mid_f16, H, inter);
+        sm60_fitq_fwht128_f16_rows_kernel<<<(M * top_k * nb_i + 7) / 8, 256, 0, cst>>>(ws.mid_f16, fws.mid_rot_f16, M * top_k, inter);
+        if (!y_f32_ext || zero_y) cudaMemsetAsync(out_f32, 0, (size_t)M * H * sizeof(float), cst);
+        if (inter == 512) {
+            sm60_fitq_t5_moe_g8pf_down2_nb4_hfma2_kernel<<<dim3((H / 2 + 7) / 8, gy), b, 0, cst>>>(
+                fws.mid_rot_f16, down_t5, fws.groups8, fws.d_num_groups8, out_f32, H);
+        } else {
+            sm60_fitq_t5_moe_g8pf_down2_hfma2_kernel<<<dim3((H / 2 + 7) / 8, gy), b, 0, cst>>>(
+                fws.mid_rot_f16, down_t5, fws.groups8, fws.d_num_groups8, out_f32, inter, H);
+        }
+        if (!y_f32_ext) {
+            int32_t n_tot = M * H;
+            sm70_f32_to_f16_kernel<<<(n_tot + 255) / 256, 256, 0, cst>>>(out_f32, (__half*)y_f16, n_tot);
+        }
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
+#endif
     sm70_fitq_fwht128_q8_rows_kernel<<<(M * nb_h + 7) / 8, 256, 0, cst>>>((const __half*)x_f16, fws.x_fitq, M, H);
     const bool can_g8pf = ((H & 127) == 0 && (inter & 127) == 0 && (H & 1) == 0 && e_local <= 256);
     const int32_t direct_max_m = can_g8pf ? 3 : 8;
@@ -1878,9 +2720,23 @@ static v100_status_t fitq_t5_moe_ep4_impl(
         int32_t gy = max_g < 64 ? max_g : 64;
         dim3 b(32, 8);
         dim3 g_gu((inter + 7) / 8, gy);
-        sm70_fitq_t5_moe_gate_up_swiglu_kernel<<<g_gu, b, 0, cst>>>(
-            fws.x_fitq, gate_t5, up_t5, ws.groups, ws.d_num_groups, ws.mid_f16, H, inter);
+        if (lucy_is_sm100_plus()) {
+            sm121_fitq_t5_moe_m1_gate_up_kernel<<<g_gu, b, 0, cst>>>(
+                fws.x_fitq, gate_t5, up_t5, ws.groups, ws.d_num_groups, ws.mid_f16, H, inter);
+        } else {
+            sm70_fitq_t5_moe_gate_up_swiglu_kernel<<<g_gu, b, 0, cst>>>(
+                fws.x_fitq, gate_t5, up_t5, ws.groups, ws.d_num_groups, ws.mid_f16, H, inter);
+        }
         sm70_fitq_fwht128_q8_rows_kernel<<<(M * top_k * nb_i + 7) / 8, 256, 0, cst>>>(ws.mid_f16, fws.mid_fitq, M * top_k, inter);
+        if (lucy_is_sm100_plus() && nb_i == 4 && (H & 1) == 0 && M <= 3) {
+            dim3 g_dn2(((H >> 1) + 7) / 8, 1);
+            switch (M) {
+                case 1: sm121_fitq_t5_moe_m1_down2_direct_f16_kernel<1><<<g_dn2, b, 0, cst>>>(fws.mid_fitq, down_t5, ws.groups, ws.d_num_groups, (__half*)y_f16, inter, H); break;
+                case 2: sm121_fitq_t5_moe_m1_down2_direct_f16_kernel<2><<<g_dn2, b, 0, cst>>>(fws.mid_fitq, down_t5, ws.groups, ws.d_num_groups, (__half*)y_f16, inter, H); break;
+                case 3: sm121_fitq_t5_moe_m1_down2_direct_f16_kernel<3><<<g_dn2, b, 0, cst>>>(fws.mid_fitq, down_t5, ws.groups, ws.d_num_groups, (__half*)y_f16, inter, H); break;
+            }
+            return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+        }
         dim3 g_dn((H + 7) / 8, 1);
         switch (M) {
             case 1: sm70_fitq_t5_moe_down_direct_f16_kernel<1><<<g_dn, b, 0, cst>>>(fws.mid_fitq, down_t5, ws.groups, ws.d_num_groups, (__half*)y_f16, inter, H); break;

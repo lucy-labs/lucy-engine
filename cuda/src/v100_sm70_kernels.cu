@@ -10,6 +10,7 @@
 #include <mma.h>
 #endif
 #include "sm60_p100_compat.cuh"
+#include "sm121_blackwell.cuh"
 #include <cublas_v2.h>
 #include <math.h>
 
@@ -1245,6 +1246,13 @@ v100_status_t v100_sm70_event_destroy(void* event) {
     if (!event) return V100_OK;
     return (cudaEventDestroy(static_cast<cudaEvent_t>(event)) == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
+int32_t v100_sm70_event_query(void* event) {
+    if (!event) return 0;
+    cudaError_t e = cudaEventQuery(static_cast<cudaEvent_t>(event));
+    if (e == cudaSuccess) return 0;
+    if (e == cudaErrorNotReady) return 1;
+    return -1;
+}
 
 }
 
@@ -1626,7 +1634,7 @@ __global__ void sm70_dequant_nvfp4_f8scale_to_f16_kernel(
     const int32_t u4_col = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= N || u4_col >= k_u4) return;
     const size_t lin = (size_t)row * k_u4 + u4_col;
-    const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_u32) + lin);
+    const uint4 wv = lucy_ld_w_u4(reinterpret_cast<const uint4*>(w_u32) + lin);
     const uint16_t sp = __ldg(reinterpret_cast<const uint16_t*>(w_scale_f8) + lin);
     const float sc0 = reg_fp8_e4m3(sp & 0xFFu) * w_scale_2;
     const float sc1 = reg_fp8_e4m3((sp >> 8) & 0xFFu) * w_scale_2;
@@ -1637,12 +1645,20 @@ __global__ void sm70_dequant_nvfp4_f8scale_to_f16_kernel(
         float sc = (u < 2) ? sc0 : sc1;
         uint32_t p = gs[u];
         __half2 h[4];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+        __half2 hsc = __float2half2_rn(sc);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            h[j] = __hmul2(lucy_sm121_e2m1x2_to_h2(p >> (j * 8)), hsc);
+        }
+#else
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             h[j] = __floats2half2_rn(
                 reg_fp4_e2m1((p >> (j * 8)) & 0xFu) * sc,
                 reg_fp4_e2m1((p >> (j * 8 + 4)) & 0xFu) * sc);
         }
+#endif
         dst[u] = *reinterpret_cast<const uint4*>(h);
     }
 }
@@ -1743,7 +1759,7 @@ __global__ void sm70_nvfp4_f8scale_gemm8_kernel(
 
     float acc[8] = {0,0,0,0,0,0,0,0};
     for (int32_t i = lane; i < k32; i += 32) {
-        uint4 wv = __ldg(&w16[i]);
+        uint4 wv = lucy_ld_w_u4(&w16[i]);
         uint16_t sc_pair = __ldg(&s2_ptr[i]);
         float sc0 = reg_fp8_e4m3(sc_pair & 0xFFu);
         float sc1 = reg_fp8_e4m3((sc_pair >> 8) & 0xFFu);
@@ -1752,6 +1768,14 @@ __global__ void sm70_nvfp4_f8scale_gemm8_kernel(
         for (int u = 0; u < 4; ++u) {
             float sc = (u < 2) ? sc0 : sc1;
             uint32_t p = gs[u];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+            float2 f01 = __half22float2(lucy_sm121_e2m1x2_to_h2(p));
+            float2 f23 = __half22float2(lucy_sm121_e2m1x2_to_h2(p >> 8));
+            float2 f45 = __half22float2(lucy_sm121_e2m1x2_to_h2(p >> 16));
+            float2 f67 = __half22float2(lucy_sm121_e2m1x2_to_h2(p >> 24));
+            float w0 = f01.x * sc, w1 = f01.y * sc, w2 = f23.x * sc, w3 = f23.y * sc;
+            float w4 = f45.x * sc, w5 = f45.y * sc, w6 = f67.x * sc, w7 = f67.y * sc;
+#else
             float w0 = reg_fp4_e2m1(p & 0xFu) * sc;
             float w1 = reg_fp4_e2m1((p >> 4) & 0xFu) * sc;
             float w2 = reg_fp4_e2m1((p >> 8) & 0xFu) * sc;
@@ -1760,6 +1784,7 @@ __global__ void sm70_nvfp4_f8scale_gemm8_kernel(
             float w5 = reg_fp4_e2m1((p >> 20) & 0xFu) * sc;
             float w6 = reg_fp4_e2m1((p >> 24) & 0xFu) * sc;
             float w7 = reg_fp4_e2m1((p >> 28) & 0xFu) * sc;
+#endif
             const int32_t k_off = (i << 5) + (u << 3);
             #pragma unroll
             for (int t = 0; t < 8; ++t) {
@@ -1943,7 +1968,7 @@ __global__ void sm70_nvfp4_f8scale_wmma_tc_kernel(
                 const uint4* w_ptr = reinterpret_cast<const uint4*>(w_u32) + (size_t)(n_base + r) * k_u4;
                 const uint16_t* s_ptr = reinterpret_cast<const uint16_t*>(w_scale_f8) + (size_t)(n_base + r) * n_s2;
                 int32_t u4_idx = (k_base >> 5) + half_row;
-                uint4 wv = __ldg(&w_ptr[u4_idx]);
+                uint4 wv = lucy_ld_w_u4(&w_ptr[u4_idx]);
                 uint16_t sp = __ldg(&s_ptr[u4_idx]);
                 float sc0 = reg_fp8_e4m3(sp & 0xFFu) * w_scale_2;
                 float sc1 = reg_fp8_e4m3((sp >> 8) & 0xFFu) * w_scale_2;
@@ -1953,12 +1978,20 @@ __global__ void sm70_nvfp4_f8scale_wmma_tc_kernel(
                     float sc = (u < 2) ? sc0 : sc1;
                     uint32_t p = gs[u];
                     __half2 h[4];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+                    __half2 hsc = __float2half2_rn(sc);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        h[j] = __hmul2(lucy_sm121_e2m1x2_to_h2(p >> (j * 8)), hsc);
+                    }
+#else
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         h[j] = __floats2half2_rn(
                             reg_fp4_e2m1((p >> (j * 8)) & 0xFu) * sc,
                             reg_fp4_e2m1((p >> (j * 8 + 4)) & 0xFu) * sc);
                     }
+#endif
                     dst[u] = *reinterpret_cast<const uint4*>(h);
                 }
             } else {
@@ -3460,10 +3493,19 @@ v100_status_t v100_sm70_nvlink_allreduce_p2p128_f16(
         }
         return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
     }
-    (void)local_src_f16;
     int32_t num_u4 = num_elems >> 3;
-    const __half* const* srcs = reinterpret_cast<const __half* const*>(bank == 0 ? peer_srcs_bank0 : peer_srcs_bank1);
+    void* const* srcs_raw = (bank == 0 ? peer_srcs_bank0 : peer_srcs_bank1);
+    const __half* const* srcs = reinterpret_cast<const __half* const*>(srcs_raw);
     if (g_lucy_ddio_mode) {
+        void* ps_host[4] = {nullptr, nullptr, nullptr, nullptr};
+        sm60_lookup_peer_void_ptrs(srcs_raw, world_size, ps_host);
+        const bool staged = (local_src_f16 != nullptr && ps_host[rank] != nullptr && local_src_f16 != ps_host[rank]);
+        if (staged && num_u4 > 0) {
+            int st_blocks = (num_u4 + 255) >> 8;
+            if (st_blocks > 32) st_blocks = 32;
+            sm60_ddio_stage_u4_kernel<<<st_blocks, 256, 0, st>>>(
+                (const __half*)local_src_f16, (__half*)ps_host[rank], num_u4);
+        }
         const bool use_memops = lucy_can_use_stream_memops();
         CUdeviceptr pf[4] = {0}, pdf[4] = {0};
         if (use_memops) {
@@ -3480,7 +3522,12 @@ v100_status_t v100_sm70_nvlink_allreduce_p2p128_f16(
         int blocks = (num_u4 <= 4096) ? 1 : ((num_u4 + 1023) / 1024);
         if (blocks > 32) blocks = 32;
         if (num_u4 > 4096 && blocks < 8) blocks = 8;
-        sm60_ddio_reduce_hibw_u4_kernel<<<blocks, 256, 0, st>>>(srcs, (__half*)local_dst_f16, num_u4, world_size);
+        if (staged) {
+            sm60_ddio_reduce_localvram_u4_kernel<<<blocks, 256, 0, st>>>(
+                (const __half*)local_src_f16, srcs, (__half*)local_dst_f16, num_u4, rank, world_size);
+        } else {
+            sm60_ddio_reduce_hibw_u4_kernel<<<blocks, 256, 0, st>>>(srcs, (__half*)local_dst_f16, num_u4, world_size);
+        }
         if (use_memops) {
             cuStreamWriteValue32((CUstream)st, (CUdeviceptr)(local_flags + 2 + bank), step_seq, CU_STREAM_WRITE_VALUE_DEFAULT);
             for (int p = 0; p < world_size; ++p) {

@@ -21,6 +21,22 @@ __global__ void sm70_v15_w8a16_hc_down_silu_inj_kernel(
         float acc[TM];
         #pragma unroll
         for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+#ifdef LUCY_TARGET_SM60
+        for (int32_t i = lane; i < k16; i += 32) {
+            int4 wi = __ldg(&w16[i]);
+            __half2 wh[8];
+            sm60_i8x4_to_h2x2_div16((uint32_t)wi.x, wh[0], wh[1]);
+            sm60_i8x4_to_h2x2_div16((uint32_t)wi.y, wh[2], wh[3]);
+            sm60_i8x4_to_h2x2_div16((uint32_t)wi.z, wh[4], wh[5]);
+            sm60_i8x4_to_h2x2_div16((uint32_t)wi.w, wh[6], wh[7]);
+            #pragma unroll
+            for (int m = 0; m < TM; ++m) {
+                const uint4* xptr = reinterpret_cast<const uint4*>(x + (size_t)m * K) + (i << 1);
+                acc[m] += sm60_hfma2_dot16(wh, xptr);
+            }
+        }
+        const float sc = __half2float(__ldg(&down_sc[n])) * inv_hc * 16.0f;
+#else
         for (int32_t i = lane; i < k16; i += 32) {
             int4 wi = __ldg(&w16[i]);
             const int8_t* wb = reinterpret_cast<const int8_t*>(&wi);
@@ -47,6 +63,7 @@ __global__ void sm70_v15_w8a16_hc_down_silu_inj_kernel(
             }
         }
         const float sc = __half2float(__ldg(&down_sc[n])) * inv_hc;
+#endif
         #pragma unroll
         for (int m = 0; m < TM; ++m) {
             float v = warp_reduce_sum(acc[m]) * sc;
@@ -62,6 +79,22 @@ __global__ void sm70_v15_w8a16_hc_down_silu_inj_kernel(
         float acc[TM];
         #pragma unroll
         for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+#ifdef LUCY_TARGET_SM60
+        for (int32_t i = lane; i < k16; i += 32) {
+            int4 wi = __ldg(&w16[i]);
+            __half2 wh[8];
+            sm60_i8x4_to_h2x2_div16((uint32_t)wi.x, wh[0], wh[1]);
+            sm60_i8x4_to_h2x2_div16((uint32_t)wi.y, wh[2], wh[3]);
+            sm60_i8x4_to_h2x2_div16((uint32_t)wi.z, wh[4], wh[5]);
+            sm60_i8x4_to_h2x2_div16((uint32_t)wi.w, wh[6], wh[7]);
+            #pragma unroll
+            for (int m = 0; m < TM; ++m) {
+                const uint4* xptr = reinterpret_cast<const uint4*>(x + (size_t)m * K) + (i << 1);
+                acc[m] += sm60_hfma2_dot16(wh, xptr);
+            }
+        }
+        const float sc = __half2float(__ldg(&inj_sc[n])) * 16.0f;
+#else
         for (int32_t i = lane; i < k16; i += 32) {
             int4 wi = __ldg(&w16[i]);
             const int8_t* wb = reinterpret_cast<const int8_t*>(&wi);
@@ -88,6 +121,7 @@ __global__ void sm70_v15_w8a16_hc_down_silu_inj_kernel(
             }
         }
         const float sc = __half2float(__ldg(&inj_sc[n]));
+#endif
         #pragma unroll
         for (int m = 0; m < TM; ++m) {
             float v = warp_reduce_sum(acc[m]) * sc;
@@ -118,6 +152,22 @@ __global__ void sm70_v15_w8a16_dual_gemv_kernel(
     float acc[TM];
     #pragma unroll
     for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+#ifdef LUCY_TARGET_SM60
+    for (int32_t i = lane; i < k16; i += 32) {
+        int4 wi = __ldg(&w16[i]);
+        __half2 wh[8];
+        sm60_i8x4_to_h2x2_div16((uint32_t)wi.x, wh[0], wh[1]);
+        sm60_i8x4_to_h2x2_div16((uint32_t)wi.y, wh[2], wh[3]);
+        sm60_i8x4_to_h2x2_div16((uint32_t)wi.z, wh[4], wh[5]);
+        sm60_i8x4_to_h2x2_div16((uint32_t)wi.w, wh[6], wh[7]);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const uint4* xptr = reinterpret_cast<const uint4*>(x + (size_t)m * K) + (i << 1);
+            acc[m] += sm60_hfma2_dot16(wh, xptr);
+        }
+    }
+    const float sc = __half2float(__ldg(&scp[n])) * 16.0f;
+#else
     for (int32_t i = lane; i < k16; i += 32) {
         int4 wi = __ldg(&w16[i]);
         const int8_t* wb = reinterpret_cast<const int8_t*>(&wi);
@@ -137,6 +187,7 @@ __global__ void sm70_v15_w8a16_dual_gemv_kernel(
         }
     }
     const float sc = __half2float(__ldg(&scp[n]));
+#endif
     #pragma unroll
     for (int m = 0; m < TM; ++m) {
         float v = warp_reduce_sum(acc[m]) * sc;
@@ -170,6 +221,22 @@ __global__ void sm70_v15_w8a16_triple_gemv_kernel(
     float acc[TM];
     #pragma unroll
     for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+#ifdef LUCY_TARGET_SM60
+    for (int32_t i = lane; i < k16; i += 32) {
+        int4 wi = __ldg(&w16[i]);
+        __half2 wh[8];
+        sm60_i8x4_to_h2x2_div16((uint32_t)wi.x, wh[0], wh[1]);
+        sm60_i8x4_to_h2x2_div16((uint32_t)wi.y, wh[2], wh[3]);
+        sm60_i8x4_to_h2x2_div16((uint32_t)wi.z, wh[4], wh[5]);
+        sm60_i8x4_to_h2x2_div16((uint32_t)wi.w, wh[6], wh[7]);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const uint4* xptr = reinterpret_cast<const uint4*>(x + (size_t)m * K) + (i << 1);
+            acc[m] += sm60_hfma2_dot16(wh, xptr);
+        }
+    }
+    const float sc = __half2float(__ldg(&scp[n])) * 16.0f;
+#else
     for (int32_t i = lane; i < k16; i += 32) {
         int4 wi = __ldg(&w16[i]);
         const int8_t* wb = reinterpret_cast<const int8_t*>(&wi);
@@ -189,6 +256,7 @@ __global__ void sm70_v15_w8a16_triple_gemv_kernel(
         }
     }
     const float sc = __half2float(__ldg(&scp[n]));
+#endif
     #pragma unroll
     for (int m = 0; m < TM; ++m) {
         float v = warp_reduce_sum(acc[m]) * sc;
@@ -213,6 +281,22 @@ __global__ void sm70_v15_w8a16_sh_down_gate_add_kernel(
     float acc[TM];
     #pragma unroll
     for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+#ifdef LUCY_TARGET_SM60
+    for (int32_t i = lane; i < k16; i += 32) {
+        int4 wi = __ldg(&w16[i]);
+        __half2 wh[8];
+        sm60_i8x4_to_h2x2_div16((uint32_t)wi.x, wh[0], wh[1]);
+        sm60_i8x4_to_h2x2_div16((uint32_t)wi.y, wh[2], wh[3]);
+        sm60_i8x4_to_h2x2_div16((uint32_t)wi.z, wh[4], wh[5]);
+        sm60_i8x4_to_h2x2_div16((uint32_t)wi.w, wh[6], wh[7]);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const uint4* xptr = reinterpret_cast<const uint4*>(sh_g + (size_t)m * K) + (i << 1);
+            acc[m] += sm60_hfma2_dot16(wh, xptr);
+        }
+    }
+    const float sc = __half2float(__ldg(&w_sc[n])) * 16.0f;
+#else
     for (int32_t i = lane; i < k16; i += 32) {
         int4 wi = __ldg(&w16[i]);
         const int8_t* wb = reinterpret_cast<const int8_t*>(&wi);
@@ -232,6 +316,7 @@ __global__ void sm70_v15_w8a16_sh_down_gate_add_kernel(
         }
     }
     const float sc = __half2float(__ldg(&w_sc[n]));
+#endif
     #pragma unroll
     for (int m = 0; m < TM; ++m) {
         float v = warp_reduce_sum(acc[m]) * sc;
@@ -278,6 +363,26 @@ __global__ void sm70_v15_w8a16_hc_down_silu_inj_sk_kernel(
     float acc[TM];
     #pragma unroll
     for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+#ifdef LUCY_TARGET_SM60
+    for (int32_t i = k0 + lane; i < k1; i += 32) {
+        uint4 wi = __ldg(&w16[i]);
+        __half2 wh[8];
+        sm60_i8x4_to_h2x2_div16(wi.x, wh[0], wh[1]);
+        sm60_i8x4_to_h2x2_div16(wi.y, wh[2], wh[3]);
+        sm60_i8x4_to_h2x2_div16(wi.z, wh[4], wh[5]);
+        sm60_i8x4_to_h2x2_div16(wi.w, wh[6], wh[7]);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const uint4* xptr = reinterpret_cast<const uint4*>(x + (size_t)m * K) + (i << 1);
+            acc[m] += sm60_hfma2_dot16(wh, xptr);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        float v = warp_reduce_sum(acc[m]) * 16.0f;
+        if (lane == 0) partial[((size_t)sk * TM + m) * stride_n + out_n] = v;
+    }
+#else
     for (int32_t i = k0 + lane; i < k1; i += 32) {
         uint4 wi = __ldg(&w16[i]);
         uint32_t ws[4] = {wi.x, wi.y, wi.z, wi.w};
@@ -311,6 +416,7 @@ __global__ void sm70_v15_w8a16_hc_down_silu_inj_sk_kernel(
         float v = warp_reduce_sum(acc[m]);
         if (lane == 0) partial[((size_t)sk * TM + m) * stride_n + out_n] = v;
     }
+#endif
 }
 
 template <int SK>
@@ -350,6 +456,331 @@ static float* get_hc_sk_scratch(cudaStream_t cst) {
     }
     return s_hc_sk_buf[dev];
 }
+
+#ifdef LUCY_TARGET_SM60
+template <int BM>
+__global__ void __launch_bounds__(128, 8)
+sm60_v15_w8a16_dual_sx_bn32_rn2_kernel(
+    const __half* __restrict__ X,
+    const int8_t* __restrict__ w0, const __half* __restrict__ sc0, __half* __restrict__ y0, int32_t N0,
+    const int8_t* __restrict__ w1, const __half* __restrict__ sc1, __half* __restrict__ y1, int32_t N1,
+    int32_t M, int32_t K
+) {
+    __shared__ uint4 sX[BM][16];
+    const int32_t b0 = (N0 + 31) >> 5;
+    const int tk = threadIdx.x, tn = threadIdx.y;
+    const int tid = tn * 8 + tk;
+    const int m0 = blockIdx.y * BM;
+    const int m_lim = min(BM, M - m0);
+    const int8_t* wp; const __half* scp; __half* yp; int32_t n0, N;
+    if (blockIdx.x < b0) {
+        n0 = blockIdx.x * 32 + tn; N = N0; wp = w0; scp = sc0; yp = y0;
+    } else {
+        n0 = (blockIdx.x - b0) * 32 + tn; N = N1; wp = w1; scp = sc1; yp = y1;
+    }
+    const int32_t n1 = n0 + 16;
+    const bool v0 = (n0 < N), v1 = (n1 < N);
+    float acc0[BM], acc1[BM];
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+    const int load_total = BM * 16;
+    for (int k0 = 0; k0 < K; k0 += 128) {
+        for (int idx = tid; idx < load_total; idx += 128) {
+            int lm = idx >> 4, lk = idx & 15;
+            sX[lm][lk] = (lm < m_lim)
+                ? __ldg(reinterpret_cast<const uint4*>(X + (size_t)(m0 + lm) * K + k0) + lk)
+                : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+        const int k_u4 = (k0 >> 4) + tk;
+        uint4 wi0 = v0 ? __ldg(reinterpret_cast<const uint4*>(wp + (size_t)n0 * K) + k_u4) : make_uint4(0, 0, 0, 0);
+        uint4 wi1 = v1 ? __ldg(reinterpret_cast<const uint4*>(wp + (size_t)n1 * K) + k_u4) : make_uint4(0, 0, 0, 0);
+        __half2 wh0[8], wh1[8];
+        sm60_i8x4_to_h2x2_div16(wi0.x, wh0[0], wh0[1]); sm60_i8x4_to_h2x2_div16(wi0.y, wh0[2], wh0[3]);
+        sm60_i8x4_to_h2x2_div16(wi0.z, wh0[4], wh0[5]); sm60_i8x4_to_h2x2_div16(wi0.w, wh0[6], wh0[7]);
+        sm60_i8x4_to_h2x2_div16(wi1.x, wh1[0], wh1[1]); sm60_i8x4_to_h2x2_div16(wi1.y, wh1[2], wh1[3]);
+        sm60_i8x4_to_h2x2_div16(wi1.z, wh1[4], wh1[5]); sm60_i8x4_to_h2x2_div16(wi1.w, wh1[6], wh1[7]);
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            uint4 xv0 = sX[m][tk * 2 + 0], xv1 = sX[m][tk * 2 + 1];
+            const __half2* xh0 = reinterpret_cast<const __half2*>(&xv0);
+            const __half2* xh1 = reinterpret_cast<const __half2*>(&xv1);
+            __half2 h0 = __hmul2(wh0[0], xh0[0]), h1 = __hmul2(wh1[0], xh0[0]);
+            h0 = __hfma2(wh0[1], xh0[1], h0); h1 = __hfma2(wh1[1], xh0[1], h1);
+            h0 = __hfma2(wh0[2], xh0[2], h0); h1 = __hfma2(wh1[2], xh0[2], h1);
+            h0 = __hfma2(wh0[3], xh0[3], h0); h1 = __hfma2(wh1[3], xh0[3], h1);
+            h0 = __hfma2(wh0[4], xh1[0], h0); h1 = __hfma2(wh1[4], xh1[0], h1);
+            h0 = __hfma2(wh0[5], xh1[1], h0); h1 = __hfma2(wh1[5], xh1[1], h1);
+            h0 = __hfma2(wh0[6], xh1[2], h0); h1 = __hfma2(wh1[6], xh1[2], h1);
+            h0 = __hfma2(wh0[7], xh1[3], h0); h1 = __hfma2(wh1[7], xh1[3], h1);
+            float2 f0 = __half22float2(h0); float2 f1 = __half22float2(h1);
+            acc0[m] += f0.x + f0.y; acc1[m] += f1.x + f1.y;
+        }
+        __syncthreads();
+    }
+    if (v0) {
+        float sc = __half2float(__ldg(&scp[n0])) * 16.0f;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            float v = acc0[m];
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 1); v += __shfl_xor_sync(0xFFFFFFFFu, v, 2); v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+            if (tk == 0 && m < m_lim) yp[(size_t)(m0 + m) * N + n0] = __float2half(v * sc);
+        }
+    }
+    if (v1) {
+        float sc = __half2float(__ldg(&scp[n1])) * 16.0f;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            float v = acc1[m];
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 1); v += __shfl_xor_sync(0xFFFFFFFFu, v, 2); v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+            if (tk == 0 && m < m_lim) yp[(size_t)(m0 + m) * N + n1] = __float2half(v * sc);
+        }
+    }
+}
+
+template <int BM>
+__global__ void __launch_bounds__(128, (BM <= 4) ? 8 : 6)
+sm60_v15_w8a16_triple_sx_bn32_rn2_kernel(
+    const __half* __restrict__ X,
+    const int8_t* __restrict__ w0, const __half* __restrict__ sc0, __half* __restrict__ y0, int32_t N0,
+    const int8_t* __restrict__ w1, const __half* __restrict__ sc1, __half* __restrict__ y1, int32_t N1,
+    const int8_t* __restrict__ w2, const __half* __restrict__ sc2, __half* __restrict__ y2, int32_t N2,
+    int32_t M, int32_t K
+) {
+    __shared__ uint4 sX[BM][16];
+    const int32_t b0 = (N0 + 31) >> 5;
+    const int32_t b1 = (N1 + 31) >> 5;
+    const int tk = threadIdx.x, tn = threadIdx.y;
+    const int tid = tn * 8 + tk;
+    const int m0 = blockIdx.y * BM;
+    const int m_lim = min(BM, M - m0);
+    const int8_t* wp; int32_t n0, N;
+    if (blockIdx.x < b0) {
+        n0 = blockIdx.x * 32 + tn; N = N0; wp = w0;
+    } else if (blockIdx.x < b0 + b1) {
+        n0 = (blockIdx.x - b0) * 32 + tn; N = N1; wp = w1;
+    } else {
+        n0 = (blockIdx.x - b0 - b1) * 32 + tn; N = N2; wp = w2;
+    }
+    const int32_t n1 = n0 + 16;
+    const bool v0 = (n0 < N), v1 = (n1 < N);
+    float acc0[BM], acc1[BM];
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+    const int load_total = BM * 16;
+    for (int k0 = 0; k0 < K; k0 += 128) {
+        for (int idx = tid; idx < load_total; idx += 128) {
+            int lm = idx >> 4, lk = idx & 15;
+            sX[lm][lk] = (lm < m_lim)
+                ? __ldg(reinterpret_cast<const uint4*>(X + (size_t)(m0 + lm) * K + k0) + lk)
+                : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+        const int k_u4 = (k0 >> 4) + tk;
+        uint4 wi0 = v0 ? __ldg(reinterpret_cast<const uint4*>(wp + (size_t)n0 * K) + k_u4) : make_uint4(0, 0, 0, 0);
+        uint4 wi1 = v1 ? __ldg(reinterpret_cast<const uint4*>(wp + (size_t)n1 * K) + k_u4) : make_uint4(0, 0, 0, 0);
+        __half2 wh0[8], wh1[8];
+        sm60_i8x4_to_h2x2_div16(wi0.x, wh0[0], wh0[1]); sm60_i8x4_to_h2x2_div16(wi0.y, wh0[2], wh0[3]);
+        sm60_i8x4_to_h2x2_div16(wi0.z, wh0[4], wh0[5]); sm60_i8x4_to_h2x2_div16(wi0.w, wh0[6], wh0[7]);
+        sm60_i8x4_to_h2x2_div16(wi1.x, wh1[0], wh1[1]); sm60_i8x4_to_h2x2_div16(wi1.y, wh1[2], wh1[3]);
+        sm60_i8x4_to_h2x2_div16(wi1.z, wh1[4], wh1[5]); sm60_i8x4_to_h2x2_div16(wi1.w, wh1[6], wh1[7]);
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            uint4 xv0 = sX[m][tk * 2 + 0], xv1 = sX[m][tk * 2 + 1];
+            const __half2* xh0 = reinterpret_cast<const __half2*>(&xv0);
+            const __half2* xh1 = reinterpret_cast<const __half2*>(&xv1);
+            __half2 h0 = __hmul2(wh0[0], xh0[0]), h1 = __hmul2(wh1[0], xh0[0]);
+            h0 = __hfma2(wh0[1], xh0[1], h0); h1 = __hfma2(wh1[1], xh0[1], h1);
+            h0 = __hfma2(wh0[2], xh0[2], h0); h1 = __hfma2(wh1[2], xh0[2], h1);
+            h0 = __hfma2(wh0[3], xh0[3], h0); h1 = __hfma2(wh1[3], xh0[3], h1);
+            h0 = __hfma2(wh0[4], xh1[0], h0); h1 = __hfma2(wh1[4], xh1[0], h1);
+            h0 = __hfma2(wh0[5], xh1[1], h0); h1 = __hfma2(wh1[5], xh1[1], h1);
+            h0 = __hfma2(wh0[6], xh1[2], h0); h1 = __hfma2(wh1[6], xh1[2], h1);
+            h0 = __hfma2(wh0[7], xh1[3], h0); h1 = __hfma2(wh1[7], xh1[3], h1);
+            float2 f0 = __half22float2(h0); float2 f1 = __half22float2(h1);
+            acc0[m] += f0.x + f0.y; acc1[m] += f1.x + f1.y;
+        }
+        __syncthreads();
+    }
+    const __half* scp = (blockIdx.x < b0) ? sc0 : ((blockIdx.x < b0 + b1) ? sc1 : sc2);
+    __half* yp = (blockIdx.x < b0) ? y0 : ((blockIdx.x < b0 + b1) ? y1 : y2);
+    if (v0) {
+        float sc = __half2float(__ldg(&scp[n0])) * 16.0f;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            float v = acc0[m];
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 1); v += __shfl_xor_sync(0xFFFFFFFFu, v, 2); v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+            if (tk == 0 && m < m_lim) yp[(size_t)(m0 + m) * N + n0] = __float2half(v * sc);
+        }
+    }
+    if (v1) {
+        float sc = __half2float(__ldg(&scp[n1])) * 16.0f;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            float v = acc1[m];
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 1); v += __shfl_xor_sync(0xFFFFFFFFu, v, 2); v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+            if (tk == 0 && m < m_lim) yp[(size_t)(m0 + m) * N + n1] = __float2half(v * sc);
+        }
+    }
+}
+
+template <int BM>
+__global__ void __launch_bounds__(128, 8)
+sm60_v15_w8a16_sh_down_gate_add_sx_bn32_rn2_kernel(
+    const __half* __restrict__ sh_g,
+    const int8_t* __restrict__ w_i8, const __half* __restrict__ w_sc,
+    const __half* __restrict__ sh_gs,
+    __half* __restrict__ moe_io,
+    int32_t M, int32_t N, int32_t K
+) {
+    __shared__ uint4 sX[BM][16];
+    __shared__ float sSig[BM];
+    const int tk = threadIdx.x, tn = threadIdx.y;
+    const int tid = tn * 8 + tk;
+    const int m0 = blockIdx.y * BM;
+    const int n0 = blockIdx.x * 32 + tn;
+    const int n1 = n0 + 16;
+    const int m_lim = min(BM, M - m0);
+    if (tid < BM) {
+        float gs = (tid < m_lim) ? __half2float(__ldg(&sh_gs[m0 + tid])) : 0.0f;
+        sSig[tid] = 1.0f / (1.0f + __expf(-gs));
+    }
+    float acc0[BM], acc1[BM];
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+    const int load_total = BM * 16;
+    const bool v0 = (n0 < N), v1 = (n1 < N);
+    for (int k0 = 0; k0 < K; k0 += 128) {
+        for (int idx = tid; idx < load_total; idx += 128) {
+            int lm = idx >> 4, lk = idx & 15;
+            sX[lm][lk] = (lm < m_lim)
+                ? __ldg(reinterpret_cast<const uint4*>(sh_g + (size_t)(m0 + lm) * K + k0) + lk)
+                : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+        const int k_u4 = (k0 >> 4) + tk;
+        uint4 wi0 = v0 ? __ldg(reinterpret_cast<const uint4*>(w_i8 + (size_t)n0 * K) + k_u4) : make_uint4(0, 0, 0, 0);
+        uint4 wi1 = v1 ? __ldg(reinterpret_cast<const uint4*>(w_i8 + (size_t)n1 * K) + k_u4) : make_uint4(0, 0, 0, 0);
+        __half2 wh0[8], wh1[8];
+        sm60_i8x4_to_h2x2_div16(wi0.x, wh0[0], wh0[1]); sm60_i8x4_to_h2x2_div16(wi0.y, wh0[2], wh0[3]);
+        sm60_i8x4_to_h2x2_div16(wi0.z, wh0[4], wh0[5]); sm60_i8x4_to_h2x2_div16(wi0.w, wh0[6], wh0[7]);
+        sm60_i8x4_to_h2x2_div16(wi1.x, wh1[0], wh1[1]); sm60_i8x4_to_h2x2_div16(wi1.y, wh1[2], wh1[3]);
+        sm60_i8x4_to_h2x2_div16(wi1.z, wh1[4], wh1[5]); sm60_i8x4_to_h2x2_div16(wi1.w, wh1[6], wh1[7]);
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            uint4 xv0 = sX[m][tk * 2 + 0], xv1 = sX[m][tk * 2 + 1];
+            const __half2* xh0 = reinterpret_cast<const __half2*>(&xv0);
+            const __half2* xh1 = reinterpret_cast<const __half2*>(&xv1);
+            __half2 h0 = __hmul2(wh0[0], xh0[0]), h1 = __hmul2(wh1[0], xh0[0]);
+            h0 = __hfma2(wh0[1], xh0[1], h0); h1 = __hfma2(wh1[1], xh0[1], h1);
+            h0 = __hfma2(wh0[2], xh0[2], h0); h1 = __hfma2(wh1[2], xh0[2], h1);
+            h0 = __hfma2(wh0[3], xh0[3], h0); h1 = __hfma2(wh1[3], xh0[3], h1);
+            h0 = __hfma2(wh0[4], xh1[0], h0); h1 = __hfma2(wh1[4], xh1[0], h1);
+            h0 = __hfma2(wh0[5], xh1[1], h0); h1 = __hfma2(wh1[5], xh1[1], h1);
+            h0 = __hfma2(wh0[6], xh1[2], h0); h1 = __hfma2(wh1[6], xh1[2], h1);
+            h0 = __hfma2(wh0[7], xh1[3], h0); h1 = __hfma2(wh1[7], xh1[3], h1);
+            float2 f0 = __half22float2(h0); float2 f1 = __half22float2(h1);
+            acc0[m] += f0.x + f0.y; acc1[m] += f1.x + f1.y;
+        }
+        __syncthreads();
+    }
+    if (v0) {
+        float sc = __half2float(__ldg(&w_sc[n0])) * 16.0f;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            float v = acc0[m];
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 1); v += __shfl_xor_sync(0xFFFFFFFFu, v, 2); v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+            if (tk == 0 && m < m_lim) {
+                float cur = __half2float(moe_io[(size_t)(m0 + m) * N + n0]);
+                moe_io[(size_t)(m0 + m) * N + n0] = __float2half(fmaf(v * sc, sSig[m], cur));
+            }
+        }
+    }
+    if (v1) {
+        float sc = __half2float(__ldg(&w_sc[n1])) * 16.0f;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            float v = acc1[m];
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 1); v += __shfl_xor_sync(0xFFFFFFFFu, v, 2); v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+            if (tk == 0 && m < m_lim) {
+                float cur = __half2float(moe_io[(size_t)(m0 + m) * N + n1]);
+                moe_io[(size_t)(m0 + m) * N + n1] = __float2half(fmaf(v * sc, sSig[m], cur));
+            }
+        }
+    }
+}
+
+template <int BM, int SK>
+__global__ void __launch_bounds__(128, 8)
+sm60_v15_w8a16_hc_down_silu_inj_sx_sk_kernel(
+    const __half* __restrict__ X,
+    const int8_t* __restrict__ down_i8, const int8_t* __restrict__ inj_i8,
+    float* __restrict__ partial,
+    int32_t M, int32_t hc_lr, int32_t hc, int32_t K, int32_t stride_n
+) {
+    __shared__ uint4 sX[BM][16];
+    const int32_t down_blocks = (hc_lr + 15) >> 4;
+    const int tk = threadIdx.x, tn = threadIdx.y;
+    const int tid = tn * 8 + tk;
+    const int sk = blockIdx.y;
+    const int m0 = blockIdx.z * BM;
+    const int m_lim = min(BM, M - m0);
+    const int32_t k_per = K / SK;
+    const int32_t k_start = sk * k_per;
+    const int32_t k_end = k_start + k_per;
+    const int8_t* wp = nullptr;
+    int32_t out_n = -1;
+    if (blockIdx.x < down_blocks) {
+        int32_t n = blockIdx.x * 16 + tn;
+        if (n < hc_lr) { wp = down_i8 + (size_t)n * K; out_n = n; }
+    } else if (inj_i8 != nullptr) {
+        int32_t n = tn;
+        if (n < hc) { wp = inj_i8 + (size_t)n * K; out_n = hc_lr + n; }
+    }
+    const bool valid = (wp != nullptr);
+    float acc[BM];
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+    const int load_total = BM * 16;
+    for (int32_t k0 = k_start; k0 < k_end; k0 += 128) {
+        for (int idx = tid; idx < load_total; idx += 128) {
+            int lm = idx >> 4, lk = idx & 15;
+            sX[lm][lk] = (lm < m_lim)
+                ? __ldg(reinterpret_cast<const uint4*>(X + (size_t)(m0 + lm) * K + k0) + lk)
+                : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+        if (valid) {
+            uint4 wi = __ldg(reinterpret_cast<const uint4*>(wp + k0) + tk);
+            __half2 wh[8];
+            sm60_i8x4_to_h2x2_div16(wi.x, wh[0], wh[1]); sm60_i8x4_to_h2x2_div16(wi.y, wh[2], wh[3]);
+            sm60_i8x4_to_h2x2_div16(wi.z, wh[4], wh[5]); sm60_i8x4_to_h2x2_div16(wi.w, wh[6], wh[7]);
+            #pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                uint4 xv0 = sX[m][tk * 2 + 0], xv1 = sX[m][tk * 2 + 1];
+                const __half2* xh0 = reinterpret_cast<const __half2*>(&xv0);
+                const __half2* xh1 = reinterpret_cast<const __half2*>(&xv1);
+                __half2 h = __hmul2(wh[0], xh0[0]);
+                h = __hfma2(wh[1], xh0[1], h); h = __hfma2(wh[2], xh0[2], h); h = __hfma2(wh[3], xh0[3], h);
+                h = __hfma2(wh[4], xh1[0], h); h = __hfma2(wh[5], xh1[1], h); h = __hfma2(wh[6], xh1[2], h); h = __hfma2(wh[7], xh1[3], h);
+                float2 f = __half22float2(h);
+                acc[m] += f.x + f.y;
+            }
+        }
+        __syncthreads();
+    }
+    if (valid) {
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            float v = acc[m];
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 1); v += __shfl_xor_sync(0xFFFFFFFFu, v, 2); v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+            if (tk == 0 && m < m_lim) {
+                partial[((size_t)sk * M + (m0 + m)) * stride_n + out_n] = v * 16.0f;
+            }
+        }
+    }
+}
+#endif
 
 
 #ifndef LUCY_NO_WMMA
@@ -471,7 +902,7 @@ sm70_v15_w8a16_dual_wmma16_pipe_kernel(
     const bool b_valid = (n0 + b_r) < N;
     const int8_t* w_row = W + (size_t)(n0 + b_r) * K + b_c;
     uint4 xv = (a_m < M) ? __ldg(reinterpret_cast<const uint4*>(X + (size_t)a_m * K + a_c)) : make_uint4(0, 0, 0, 0);
-    uint4 wv = b_valid ? __ldg(reinterpret_cast<const uint4*>(w_row)) : make_uint4(0, 0, 0, 0);
+    uint4 wv = b_valid ? lucy_ld_w_u4(reinterpret_cast<const uint4*>(w_row)) : make_uint4(0, 0, 0, 0);
     for (int kt = 0; kt < k_tiles; ++kt) {
         *reinterpret_cast<uint4*>(&sm.ab.A[a_m][a_c]) = xv;
         __half2 h[8];
@@ -489,7 +920,7 @@ sm70_v15_w8a16_dual_wmma16_pipe_kernel(
         if (kt + 1 < k_tiles) {
             const int nk0 = (kt + 1) << 6;
             if (a_m < M) xv = __ldg(reinterpret_cast<const uint4*>(X + (size_t)a_m * K + nk0 + a_c));
-            if (b_valid) wv = __ldg(reinterpret_cast<const uint4*>(w_row + nk0));
+            if (b_valid) wv = lucy_ld_w_u4(reinterpret_cast<const uint4*>(w_row + nk0));
         }
         #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
@@ -549,7 +980,7 @@ sm70_v15_w8a16_triple_wmma16_pipe_kernel(
     const bool b_valid = (n0 + b_r) < N;
     const int8_t* w_row = W + (size_t)(n0 + b_r) * K + b_c;
     uint4 xv = (a_m < M) ? __ldg(reinterpret_cast<const uint4*>(X + (size_t)a_m * K + a_c)) : make_uint4(0, 0, 0, 0);
-    uint4 wv = b_valid ? __ldg(reinterpret_cast<const uint4*>(w_row)) : make_uint4(0, 0, 0, 0);
+    uint4 wv = b_valid ? lucy_ld_w_u4(reinterpret_cast<const uint4*>(w_row)) : make_uint4(0, 0, 0, 0);
     for (int kt = 0; kt < k_tiles; ++kt) {
         *reinterpret_cast<uint4*>(&sm.ab.A[a_m][a_c]) = xv;
         __half2 h[8];
@@ -567,7 +998,7 @@ sm70_v15_w8a16_triple_wmma16_pipe_kernel(
         if (kt + 1 < k_tiles) {
             const int nk0 = (kt + 1) << 6;
             if (a_m < M) xv = __ldg(reinterpret_cast<const uint4*>(X + (size_t)a_m * K + nk0 + a_c));
-            if (b_valid) wv = __ldg(reinterpret_cast<const uint4*>(w_row + nk0));
+            if (b_valid) wv = lucy_ld_w_u4(reinterpret_cast<const uint4*>(w_row + nk0));
         }
         #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
@@ -623,7 +1054,7 @@ sm70_v15_w8a16_sh_down_gate_add_wmma16_kernel(
     const __half* x_row = sh_g + (size_t)(m0 + a_m) * K + a_c;
     if (k_tiles > 0) {
         uint4 xv = a_valid ? __ldg(reinterpret_cast<const uint4*>(x_row)) : make_uint4(0, 0, 0, 0);
-        uint4 wv = b_valid ? __ldg(reinterpret_cast<const uint4*>(w_row)) : make_uint4(0, 0, 0, 0);
+        uint4 wv = b_valid ? lucy_ld_w_u4(reinterpret_cast<const uint4*>(w_row)) : make_uint4(0, 0, 0, 0);
         for (int kt = 0; kt < k_tiles; ++kt) {
             *reinterpret_cast<uint4*>(&sm.ab.A[a_m][a_c]) = xv;
             __half2 h[8];
@@ -641,7 +1072,7 @@ sm70_v15_w8a16_sh_down_gate_add_wmma16_kernel(
             if (kt + 1 < k_tiles) {
                 const int nk0 = (kt + 1) << 6;
                 if (a_valid) xv = __ldg(reinterpret_cast<const uint4*>(x_row + nk0));
-                if (b_valid) wv = __ldg(reinterpret_cast<const uint4*>(w_row + nk0));
+                if (b_valid) wv = lucy_ld_w_u4(reinterpret_cast<const uint4*>(w_row + nk0));
             }
             #pragma unroll
             for (int ks = 0; ks < 32; ks += 16) {
@@ -702,7 +1133,33 @@ v100_status_t v100_sm70_w8a16_hc_down_silu_inj_f16(
         }
     }
 #endif
+#ifdef LUCY_TARGET_SM60
+    {
+        cudaStream_t cst = static_cast<cudaStream_t>(st);
+        const int32_t stride_n = hc_lr + (inj_i8 ? hc : 0);
+        if (M >= 4 && M <= 64 && K >= 4096 && (K & 1023) == 0 && stride_n <= 512) {
+            float* sk_buf = get_hc_sk_scratch(cst);
+            if (sk_buf) {
+                float inv_hc = 1.0f / (float)hc;
+                int32_t gx = ((hc_lr + 15) >> 4) + (inj_i8 ? 1 : 0);
+                if (M == 4) {
+                    sm60_v15_w8a16_hc_down_silu_inj_sx_sk_kernel<4, 8><<<dim3(gx, 8, 1), dim3(8, 16), 0, cst>>>(
+                        (const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, M, hc_lr, hc, K, stride_n);
+                } else {
+                    sm60_v15_w8a16_hc_down_silu_inj_sx_sk_kernel<8, 8><<<dim3(gx, 8, (M + 7) >> 3), dim3(8, 16), 0, cst>>>(
+                        (const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, M, hc_lr, hc, K, stride_n);
+                }
+                int rthr = ((stride_n + 31) >> 5) << 5;
+                sm70_v15_hc_down_silu_inj_reduce_kernel<8><<<M, rthr, 0, cst>>>(
+                    sk_buf, (const __half*)down_sc, (__half*)lr_out, (const __half*)inj_sc, (__half*)inj_out, M, hc_lr, hc, stride_n, inv_hc);
+                return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+            }
+        }
+    }
+    if (M <= 0 || M > 16 || (K & 15) != 0) {
+#else
     if (M <= 0 || M > 8 || (K & 15) != 0) {
+#endif
         v100_sm70_w8a16_linear_f16(x, down_i8, down_sc, lr_out, M, hc_lr, K, st);
         v100_sm70_scale_silu_inplace_f16(lr_out, 1.0f / (float)hc, M * hc_lr, st);
         if (inj_i8) v100_sm70_w8a16_linear_f16(x, inj_i8, inj_sc, inj_out, M, hc, K, st);
@@ -724,6 +1181,16 @@ v100_status_t v100_sm70_w8a16_hc_down_silu_inj_f16(
             case 6: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<6, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
             case 7: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<7, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
             case 8: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<8, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+#ifdef LUCY_TARGET_SM60
+            case 9: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<9, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+            case 10: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<10, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+            case 11: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<11, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+            case 12: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<12, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+            case 13: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<13, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+            case 14: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<14, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+            case 15: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<15, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+            case 16: sm70_v15_w8a16_hc_down_silu_inj_sk_kernel<16, 8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const int8_t*)inj_i8, sk_buf, hc_lr, hc, K, stride_n); break;
+#endif
         }
         int rthr = ((stride_n + 31) >> 5) << 5;
         sm70_v15_hc_down_silu_inj_reduce_kernel<8><<<M, rthr, 0, cst>>>(
@@ -740,6 +1207,16 @@ v100_status_t v100_sm70_w8a16_hc_down_silu_inj_f16(
             case 6: sm70_v15_w8a16_hc_down_silu_inj_kernel<6><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
             case 7: sm70_v15_w8a16_hc_down_silu_inj_kernel<7><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
             case 8: sm70_v15_w8a16_hc_down_silu_inj_kernel<8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+#ifdef LUCY_TARGET_SM60
+            case 9: sm70_v15_w8a16_hc_down_silu_inj_kernel<9><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+            case 10: sm70_v15_w8a16_hc_down_silu_inj_kernel<10><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+            case 11: sm70_v15_w8a16_hc_down_silu_inj_kernel<11><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+            case 12: sm70_v15_w8a16_hc_down_silu_inj_kernel<12><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+            case 13: sm70_v15_w8a16_hc_down_silu_inj_kernel<13><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+            case 14: sm70_v15_w8a16_hc_down_silu_inj_kernel<14><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+            case 15: sm70_v15_w8a16_hc_down_silu_inj_kernel<15><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+            case 16: sm70_v15_w8a16_hc_down_silu_inj_kernel<16><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)down_i8, (const __half*)down_sc, (__half*)lr_out, (const int8_t*)inj_i8, (const __half*)inj_sc, (__half*)inj_out, hc_lr, hc, K, inv_hc); break;
+#endif
         }
     }
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
@@ -749,6 +1226,28 @@ v100_status_t v100_sm70_w8a16_dual_linear_f16(
     const void* x, const void* w0, const void* sc0, void* y0, int32_t N0,
     const void* w1, const void* sc1, void* y1, int32_t N1, int32_t M, int32_t K, void* st
 ) {
+    if (lucy_is_sm100_plus() && M == 1 && (K & 1023) == 0 && ((reinterpret_cast<uintptr_t>(w0) & 31u) == 0) && ((reinterpret_cast<uintptr_t>(w1) & 31u) == 0)) {
+        cudaStream_t cst = static_cast<cudaStream_t>(st);
+        dim3 b(32, 4); dim3 g(((N0 + 15) >> 4) + ((N1 + 15) >> 4), 1);
+        sm121_v15_w8a16_dual_gemv_256b_m1_r4_kernel<<<g, b, 0, cst>>>(
+            (const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0,
+            (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K);
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
+    if (lucy_is_sm100_plus() && M >= 2 && M <= 8 && (K & 1023) == 0 && ((reinterpret_cast<uintptr_t>(w0) & 31u) == 0) && ((reinterpret_cast<uintptr_t>(w1) & 31u) == 0) && (M < 8 || lucy_sm121_m8_use_gemv())) {
+        cudaStream_t cst = static_cast<cudaStream_t>(st);
+        dim3 b(32, 4); dim3 g(((N0 + 3) >> 2) + ((N1 + 3) >> 2), 1);
+        switch (M) {
+            case 2: sm121_v15_w8a16_dual_gemv_256b_multim_kernel<2><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+            case 3: sm121_v15_w8a16_dual_gemv_256b_multim_kernel<3><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+            case 4: sm121_v15_w8a16_dual_gemv_256b_multim_kernel<4><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+            case 5: sm121_v15_w8a16_dual_gemv_256b_multim_kernel<5><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+            case 6: sm121_v15_w8a16_dual_gemv_256b_multim_kernel<6><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+            case 7: sm121_v15_w8a16_dual_gemv_256b_multim_kernel<7><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+            case 8: sm121_v15_w8a16_dual_gemv_256b_multim_kernel<8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+        }
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
 #ifndef LUCY_NO_WMMA
     if (M >= 8 && M <= 16 && (K & 63) == 0 && (N0 + N1) >= 1024) {
         cudaStream_t cst = static_cast<cudaStream_t>(st);
@@ -759,7 +1258,29 @@ v100_status_t v100_sm70_w8a16_dual_linear_f16(
         return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
     }
 #endif
+#ifdef LUCY_TARGET_SM60
+    if (M >= 4 && M <= 48 && (K & 127) == 0) {
+        cudaStream_t cst = static_cast<cudaStream_t>(st);
+        int32_t gx = ((N0 + 31) >> 5) + ((N1 + 31) >> 5);
+        if (M == 4) {
+            sm60_v15_w8a16_dual_sx_bn32_rn2_kernel<4><<<dim3(gx, 1), dim3(8, 16), 0, cst>>>(
+                (const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0,
+                (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, M, K);
+        } else if (M <= 24) {
+            sm60_v15_w8a16_dual_sx_bn32_rn2_kernel<8><<<dim3(gx, (M + 7) >> 3), dim3(8, 16), 0, cst>>>(
+                (const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0,
+                (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, M, K);
+        } else {
+            sm60_v15_w8a16_dual_sx_bn32_rn2_kernel<16><<<dim3(gx, (M + 15) >> 4), dim3(8, 16), 0, cst>>>(
+                (const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0,
+                (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, M, K);
+        }
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
+    if (M <= 0 || M > 16 || (K & 15) != 0) {
+#else
     if (M <= 0 || M > 8 || (K & 15) != 0) {
+#endif
         v100_sm70_w8a16_linear_f16(x, w0, sc0, y0, M, N0, K, st);
         return v100_sm70_w8a16_linear_f16(x, w1, sc1, y1, M, N1, K, st);
     }
@@ -774,6 +1295,16 @@ v100_status_t v100_sm70_w8a16_dual_linear_f16(
         case 6: sm70_v15_w8a16_dual_gemv_kernel<6><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
         case 7: sm70_v15_w8a16_dual_gemv_kernel<7><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
         case 8: sm70_v15_w8a16_dual_gemv_kernel<8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+#ifdef LUCY_TARGET_SM60
+        case 9: sm70_v15_w8a16_dual_gemv_kernel<9><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+        case 10: sm70_v15_w8a16_dual_gemv_kernel<10><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+        case 11: sm70_v15_w8a16_dual_gemv_kernel<11><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+        case 12: sm70_v15_w8a16_dual_gemv_kernel<12><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+        case 13: sm70_v15_w8a16_dual_gemv_kernel<13><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+        case 14: sm70_v15_w8a16_dual_gemv_kernel<14><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+        case 15: sm70_v15_w8a16_dual_gemv_kernel<15><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+        case 16: sm70_v15_w8a16_dual_gemv_kernel<16><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, K); break;
+#endif
     }
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
@@ -783,6 +1314,29 @@ v100_status_t v100_sm70_w8a16_triple_linear_f16(
     const void* w1, const void* sc1, void* y1, int32_t N1,
     const void* w2, const void* sc2, void* y2, int32_t N2, int32_t M, int32_t K, void* st
 ) {
+    if (lucy_is_sm100_plus() && M == 1 && (K & 1023) == 0 && ((reinterpret_cast<uintptr_t>(w0) & 31u) == 0) && ((reinterpret_cast<uintptr_t>(w1) & 31u) == 0) && ((reinterpret_cast<uintptr_t>(w2) & 31u) == 0)) {
+        cudaStream_t cst = static_cast<cudaStream_t>(st);
+        dim3 b(32, 4); dim3 g(((N0 + 15) >> 4) + ((N1 + 15) >> 4) + ((N2 + 15) >> 4), 1);
+        sm121_v15_w8a16_triple_gemv_256b_m1_r4_kernel<<<g, b, 0, cst>>>(
+            (const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0,
+            (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1,
+            (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K);
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
+    if (lucy_is_sm100_plus() && M >= 2 && M <= 8 && (K & 1023) == 0 && ((reinterpret_cast<uintptr_t>(w0) & 31u) == 0) && ((reinterpret_cast<uintptr_t>(w1) & 31u) == 0) && ((reinterpret_cast<uintptr_t>(w2) & 31u) == 0) && (M < 8 || lucy_sm121_m8_use_gemv())) {
+        cudaStream_t cst = static_cast<cudaStream_t>(st);
+        dim3 b(32, 4); dim3 g(((N0 + 3) >> 2) + ((N1 + 3) >> 2) + ((N2 + 3) >> 2), 1);
+        switch (M) {
+            case 2: sm121_v15_w8a16_triple_gemv_256b_multim_kernel<2><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+            case 3: sm121_v15_w8a16_triple_gemv_256b_multim_kernel<3><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+            case 4: sm121_v15_w8a16_triple_gemv_256b_multim_kernel<4><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+            case 5: sm121_v15_w8a16_triple_gemv_256b_multim_kernel<5><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+            case 6: sm121_v15_w8a16_triple_gemv_256b_multim_kernel<6><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+            case 7: sm121_v15_w8a16_triple_gemv_256b_multim_kernel<7><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+            case 8: sm121_v15_w8a16_triple_gemv_256b_multim_kernel<8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+        }
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
 #ifndef LUCY_NO_WMMA
     if (M >= 8 && M <= 16 && (K & 63) == 0 && (N0 + N1 + N2) >= 1024) {
         cudaStream_t cst = static_cast<cudaStream_t>(st);
@@ -794,7 +1348,32 @@ v100_status_t v100_sm70_w8a16_triple_linear_f16(
         return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
     }
 #endif
+#ifdef LUCY_TARGET_SM60
+    if (M >= 4 && M <= 48 && (K & 127) == 0) {
+        cudaStream_t cst = static_cast<cudaStream_t>(st);
+        int32_t gx = ((N0 + 31) >> 5) + ((N1 + 31) >> 5) + ((N2 + 31) >> 5);
+        if (M == 4) {
+            sm60_v15_w8a16_triple_sx_bn32_rn2_kernel<4><<<dim3(gx, 1), dim3(8, 16), 0, cst>>>(
+                (const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0,
+                (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1,
+                (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, M, K);
+        } else if (M <= 24) {
+            sm60_v15_w8a16_triple_sx_bn32_rn2_kernel<8><<<dim3(gx, (M + 7) >> 3), dim3(8, 16), 0, cst>>>(
+                (const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0,
+                (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1,
+                (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, M, K);
+        } else {
+            sm60_v15_w8a16_triple_sx_bn32_rn2_kernel<16><<<dim3(gx, (M + 15) >> 4), dim3(8, 16), 0, cst>>>(
+                (const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0,
+                (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1,
+                (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, M, K);
+        }
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
+    if (M <= 0 || M > 16 || (K & 15) != 0) {
+#else
     if (M <= 0 || M > 8 || (K & 15) != 0) {
+#endif
         v100_sm70_w8a16_linear_f16(x, w0, sc0, y0, M, N0, K, st);
         v100_sm70_w8a16_linear_f16(x, w1, sc1, y1, M, N1, K, st);
         return v100_sm70_w8a16_linear_f16(x, w2, sc2, y2, M, N2, K, st);
@@ -810,6 +1389,16 @@ v100_status_t v100_sm70_w8a16_triple_linear_f16(
         case 6: sm70_v15_w8a16_triple_gemv_kernel<6><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
         case 7: sm70_v15_w8a16_triple_gemv_kernel<7><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
         case 8: sm70_v15_w8a16_triple_gemv_kernel<8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+#ifdef LUCY_TARGET_SM60
+        case 9: sm70_v15_w8a16_triple_gemv_kernel<9><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+        case 10: sm70_v15_w8a16_triple_gemv_kernel<10><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+        case 11: sm70_v15_w8a16_triple_gemv_kernel<11><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+        case 12: sm70_v15_w8a16_triple_gemv_kernel<12><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+        case 13: sm70_v15_w8a16_triple_gemv_kernel<13><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+        case 14: sm70_v15_w8a16_triple_gemv_kernel<14><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+        case 15: sm70_v15_w8a16_triple_gemv_kernel<15><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+        case 16: sm70_v15_w8a16_triple_gemv_kernel<16><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w0, (const __half*)sc0, (__half*)y0, N0, (const int8_t*)w1, (const __half*)sc1, (__half*)y1, N1, (const int8_t*)w2, (const __half*)sc2, (__half*)y2, N2, K); break;
+#endif
     }
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
@@ -820,6 +1409,12 @@ v100_status_t v100_sm70_w8a16_sh_down_gate_add_f16(
 ) {
     if (M <= 0 || (K & 15) != 0) return V100_ERR_CUDA;
     cudaStream_t cst = static_cast<cudaStream_t>(st);
+    if (lucy_is_sm100_plus() && M == 1 && (K & 511) == 0 && ((reinterpret_cast<uintptr_t>(w_i8) & 15u) == 0)) {
+        dim3 b(32, 4); dim3 g((N + 15) >> 4, 1);
+        sm121_v15_w8a16_sh_down_gate_add_128b_m1_r4_kernel<<<g, b, 0, cst>>>(
+            (const __half*)sh_g, (const int8_t*)w_i8, (const __half*)w_sc, (const __half*)sh_gs, (__half*)moe_io, N, K);
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
 #ifndef LUCY_NO_WMMA
     if (M >= 6 && M <= 64 && (K & 63) == 0) {
         dim3 gw((N + 31) >> 5, (M + 15) >> 4);
@@ -830,6 +1425,42 @@ v100_status_t v100_sm70_w8a16_sh_down_gate_add_f16(
     }
 #endif
     dim3 b(32, 4); dim3 g((N + 3) >> 2, 1);
+#ifdef LUCY_TARGET_SM60
+    if (M >= 4 && (K & 127) == 0) {
+        if (M == 4) {
+            sm60_v15_w8a16_sh_down_gate_add_sx_bn32_rn2_kernel<4><<<dim3((N + 31) >> 5, 1), dim3(8, 16), 0, cst>>>(
+                (const __half*)sh_g, (const int8_t*)w_i8, (const __half*)w_sc, (const __half*)sh_gs, (__half*)moe_io, M, N, K);
+        } else {
+            sm60_v15_w8a16_sh_down_gate_add_sx_bn32_rn2_kernel<8><<<dim3((N + 31) >> 5, (M + 7) >> 3), dim3(8, 16), 0, cst>>>(
+                (const __half*)sh_g, (const int8_t*)w_i8, (const __half*)w_sc, (const __half*)sh_gs, (__half*)moe_io, M, N, K);
+        }
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
+    for (int32_t off = 0; off < M; off += 16) {
+        int32_t sub = (M - off) > 16 ? 16 : (M - off);
+        const __half* p_shg = (const __half*)sh_g + (size_t)off * K;
+        const __half* p_gs  = (const __half*)sh_gs + (size_t)off;
+        __half* p_io        = (__half*)moe_io + (size_t)off * N;
+        switch (sub) {
+            case 1: sm70_v15_w8a16_sh_down_gate_add_kernel<1><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 2: sm70_v15_w8a16_sh_down_gate_add_kernel<2><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 3: sm70_v15_w8a16_sh_down_gate_add_kernel<3><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 4: sm70_v15_w8a16_sh_down_gate_add_kernel<4><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 5: sm70_v15_w8a16_sh_down_gate_add_kernel<5><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 6: sm70_v15_w8a16_sh_down_gate_add_kernel<6><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 7: sm70_v15_w8a16_sh_down_gate_add_kernel<7><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 8: sm70_v15_w8a16_sh_down_gate_add_kernel<8><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 9: sm70_v15_w8a16_sh_down_gate_add_kernel<9><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 10: sm70_v15_w8a16_sh_down_gate_add_kernel<10><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 11: sm70_v15_w8a16_sh_down_gate_add_kernel<11><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 12: sm70_v15_w8a16_sh_down_gate_add_kernel<12><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 13: sm70_v15_w8a16_sh_down_gate_add_kernel<13><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 14: sm70_v15_w8a16_sh_down_gate_add_kernel<14><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 15: sm70_v15_w8a16_sh_down_gate_add_kernel<15><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+            case 16: sm70_v15_w8a16_sh_down_gate_add_kernel<16><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
+        }
+    }
+#else
     for (int32_t off = 0; off < M; off += 8) {
         int32_t sub = (M - off) > 8 ? 8 : (M - off);
         const __half* p_shg = (const __half*)sh_g + (size_t)off * K;
@@ -846,6 +1477,7 @@ v100_status_t v100_sm70_w8a16_sh_down_gate_add_f16(
             case 8: sm70_v15_w8a16_sh_down_gate_add_kernel<8><<<g, b, 0, cst>>>(p_shg, (const int8_t*)w_i8, (const __half*)w_sc, p_gs, p_io, N, K); break;
         }
     }
+#endif
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
 

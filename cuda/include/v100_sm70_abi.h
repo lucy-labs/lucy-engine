@@ -175,6 +175,9 @@ v100_status_t v100_sm70_event_create(void** out_event);
 v100_status_t v100_sm70_event_record(void* event, void* cuda_stream);
 v100_status_t v100_sm70_stream_wait_event(void* cuda_stream, void* event);
 v100_status_t v100_sm70_event_destroy(void* event);
+int32_t v100_sm70_event_query(void* event);
+v100_status_t v100_sm70_add_f32_to_f16(void* dst_f16_inout, const float* add_f32, int32_t n, void* st);
+v100_status_t v100_sm70_add_f32_pair_to_f16(const float* a_f32, const float* b_f32, void* dst_f16, int32_t n, void* st);
 
 
 /* 11-A. Volta 전용 센티널 내장 volatile 8B LL NVLink 올리듀스 (4B half2 + 4B step_seq, st.cg/ld.cv 금지) */

@@ -59,10 +59,12 @@ pub struct RuntimeHealthSnapshot<'a> {
     pub quant: &'a str,
     pub gpu_moe_layers: usize,
     pub host_moe_layers: usize,
+    pub expert_cache_slots_per_layer: usize,
     pub kv_pool_gb: f64,
     pub ram_prefix_gb: u64,
     pub drafter: &'a str,
     pub mtp_k: usize,
+    pub mtp_weights_loaded: bool,
     pub max_slots: usize,
     pub max_seq: usize,
 }
@@ -92,7 +94,7 @@ pub fn build_runtime_health_json(s: &RuntimeHealthSnapshot<'_>) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"model_family\":\"{}\",\"profile\":\"{}\",\"source\":\"{}\",\"tp_size\":{},\"devices\":[{}],\"cc\":\"{}.{}\",\"vram_gb\":{:.1},\"interconnect\":\"{}\",\"quant\":\"{}\",\"gpu_moe_layers\":{},\"host_moe_layers\":{},\"kv_pool_gb\":{:.1},\"ram_prefix_gb\":{},\"drafter\":\"{}\",\"mtp_k\":{},\"max_slots\":{},\"max_seq\":{}}}",
+        "{{\"model_family\":\"{}\",\"profile\":\"{}\",\"source\":\"{}\",\"tp_size\":{},\"devices\":[{}],\"cc\":\"{}.{}\",\"vram_gb\":{:.1},\"interconnect\":\"{}\",\"quant\":\"{}\",\"gpu_moe_layers\":{},\"host_moe_layers\":{},\"expert_cache_slots_per_layer\":{},\"kv_pool_gb\":{:.1},\"ram_prefix_gb\":{},\"drafter\":\"{}\",\"mtp_k\":{},\"mtp_weights_loaded\":{},\"max_slots\":{},\"max_seq\":{}}}",
         json_escape_str(s.model_family),
         json_escape_str(&profile),
         json_escape_str(&source),
@@ -105,10 +107,12 @@ pub fn build_runtime_health_json(s: &RuntimeHealthSnapshot<'_>) -> String {
         json_escape_str(s.quant),
         s.gpu_moe_layers,
         s.host_moe_layers,
+        s.expert_cache_slots_per_layer,
         s.kv_pool_gb,
         s.ram_prefix_gb,
         json_escape_str(s.drafter),
         s.mtp_k,
+        s.mtp_weights_loaded,
         s.max_slots,
         s.max_seq
     )
@@ -136,6 +140,16 @@ pub const KNOWN_LUCY_ENV_VARS: &[KnownEnvVar] = &[
     KnownEnvVar { name: "LUCY_FORCE_DDIO", category: "interconnect", desc: "Force PCIe DDIO Zero-Copy AllReduce (1=on, 0=auto)" },
     KnownEnvVar { name: "LUCY_DDIO_NO_MEMOPS", category: "interconnect", desc: "Disable cuStreamWriteValue/WaitValue memops in DDIO path" },
     KnownEnvVar { name: "LUCY_GPU_MOE_LAYERS", category: "memory", desc: "GPU-resident MoE layers (auto or 0..40; overflow streams from Pinned Host RAM)" },
+    KnownEnvVar { name: "LUCY_MOE_EXPERT_CACHE", category: "memory", desc: "Per-expert LRU VRAM cache mode during MoE offload (auto, on, off)" },
+    KnownEnvVar { name: "LUCY_MOE_CACHE_SLOTS", category: "memory", desc: "Per-layer VRAM expert LRU cache slot count override (0..255)" },
+    KnownEnvVar { name: "LUCY_MOE_CACHE_GB", category: "memory", desc: "Total VRAM budget in GiB for per-expert LRU cache across offloaded layers" },
+    KnownEnvVar { name: "LUCY_MOE_CACHE_TRACE", category: "debug", desc: "Verbose per-step MoE LRU cache hit-rate logging (1=on)" },
+    KnownEnvVar { name: "LUCY_CPU_COLD_MOE", category: "memory", desc: "Stage 2 CPU SIMD cold-expert execution during FITQ MoE offload (auto, on/1, off/0)" },
+    KnownEnvVar { name: "LUCY_CPU_MOE_THREADS", category: "memory", desc: "CPU spin-pool worker thread count for cold-expert MoE (auto or 1..64)" },
+    KnownEnvVar { name: "LUCY_CPU_MOE_MIN_COLD", category: "memory", desc: "Minimum cold experts per layer to dispatch to CPU SIMD path (auto or >=1)" },
+    KnownEnvVar { name: "LUCY_CPU_PROMOTE_HITS", category: "memory", desc: "Frequency-filter hit threshold for async copy_stream cache promotion (default 2, 0=off)" },
+    KnownEnvVar { name: "LUCY_OFFLOAD_DF_MIN_K", category: "speculation", desc: "Minimum adaptive DFlash2 draft K in MoE offload mode (default 3 -> B=4)" },
+    KnownEnvVar { name: "LUCY_OFFLOAD_DF_MAX_K", category: "speculation", desc: "Maximum adaptive DFlash2 draft K in MoE offload mode (default 7 -> B=8)" },
     KnownEnvVar { name: "LUCY_KV_POOL_GB", category: "memory", desc: "Paged-Q8 KV pool size per rank in GiB (auto-sized from VRAM if unset)" },
     KnownEnvVar { name: "LUCY_RAM_PREFIX_GB", category: "memory", desc: "Host RAM Prefix Cache cap in GiB (auto-sized from /proc/meminfo if unset)" },
     KnownEnvVar { name: "LUCY_RAM_PREFIX_MIN_TOKENS", category: "memory", desc: "Minimum prompt tokens to cache in Host RAM Prefix Cache" },
@@ -155,7 +169,9 @@ pub const KNOWN_LUCY_ENV_VARS: &[KnownEnvVar] = &[
     KnownEnvVar { name: "LUCY_DBG_CUDA", category: "debug", desc: "Enable synchronous CUDA error checking after kernel launches" },
     KnownEnvVar { name: "LUCY_PROF", category: "debug", desc: "Enable per-stage kernel latency profiling logs" },
     KnownEnvVar { name: "LUCY_PROMPT", category: "cli", desc: "Prompt override for CLI generation commands" },
-    KnownEnvVar { name: "LUCY_SERVE_MTP_K", category: "speculation", desc: "MTP draft token count (0..5)" },
+    KnownEnvVar { name: "LUCY_SERVE_MTP_K", category: "speculation", desc: "MTP/speculative draft token count (0..15)" },
+    KnownEnvVar { name: "LUCY_SM121_M8_GEMV", category: "gpu", desc: "Force SM121 256-bit GEMV at M=8 instead of WMMA Tensor Core (0=off, 1=on)" },
+    KnownEnvVar { name: "LUCY_SM60_NO_HFMA2", category: "gpu", desc: "Disable native SM60 FP16x2 hfma2 FITQ51 MoE kernels (0=on, 1=off)" },
     KnownEnvVar { name: "LUCY_SERVE_MTP_RELAX", category: "speculation", desc: "MTP verification relaxation threshold" },
     KnownEnvVar { name: "LUCY_SERVE_ADAPTIVE_K", category: "speculation", desc: "Enable adaptive speculative K scheduling" },
     KnownEnvVar { name: "LUCY_BATCH_MTP", category: "speculation", desc: "Enable batched MTP speculative decoding" },
@@ -173,6 +189,7 @@ pub const KNOWN_LUCY_ENV_VARS: &[KnownEnvVar] = &[
     KnownEnvVar { name: "LUCY_DF_SNAP_MAX", category: "speculation", desc: "DFlash2 KV snapshot pool capacity" },
     KnownEnvVar { name: "LUCY_DF_SURV_THRESH", category: "speculation", desc: "DFlash2 survival probability cutoff threshold" },
     KnownEnvVar { name: "LUCY_DF_TRUNC_BLK", category: "speculation", desc: "DFlash2 block truncation length" },
+    KnownEnvVar { name: "LUCY_DF_C1_MAX_K", category: "speculation", desc: "DFlash2 C=1 maximum draft token count (default 7 on sm_60 B>=16, else block_size-1)" },
     KnownEnvVar { name: "LUCY_DF_VOCAB", category: "speculation", desc: "DFlash2 active vocab size override" },
     KnownEnvVar { name: "LUCY_HYBRID_DFLASH2", category: "speculation", desc: "Hybrid DFlash2 + MTP toggle" },
     KnownEnvVar { name: "LUCY_HYBRID_KMTP", category: "speculation", desc: "Hybrid MTP draft count" },
@@ -180,6 +197,8 @@ pub const KNOWN_LUCY_ENV_VARS: &[KnownEnvVar] = &[
     KnownEnvVar { name: "LUCY_SUFFIX_DRAFT", category: "speculation", desc: "Enable suffix/n-gram prompt lookup drafting" },
     KnownEnvVar { name: "LUCY_SUFFIX_MAX_K", category: "speculation", desc: "Maximum suffix draft tokens" },
     KnownEnvVar { name: "LUCY_DEFAULT_MAX_TOKENS", category: "serving", desc: "Default max_tokens when omitted in OpenAI requests" },
+    KnownEnvVar { name: "LUCY_JSON_GUIDED", category: "serving", desc: "Enable token-masked JSON Schema guided decoding for response_format (1=on default, 0=prompt-only)" },
+    KnownEnvVar { name: "LUCY_LEGACY_TP4", category: "serving", desc: "Use legacy qwen4_35b_tp4 backend for --serve-q35 (0=default unified TP1/TP2/TP4 engine)" },
     KnownEnvVar { name: "LUCY_EFFORT_MINIMAL_BUDGET", category: "thinking", desc: "Thinking token budget for reasoning_effort=minimal" },
     KnownEnvVar { name: "LUCY_EFFORT_LOW_BUDGET", category: "thinking", desc: "Thinking token budget for reasoning_effort=low" },
     KnownEnvVar { name: "LUCY_EFFORT_MEDIUM_BUDGET", category: "thinking", desc: "Thinking token budget for reasoning_effort=medium" },
@@ -870,6 +889,8 @@ pub struct ServeLayer {
     pub max_seq: Option<usize>,
     pub interconnect: Option<InterconnectMode>,
     pub gpu_moe_layers: Option<AutoOrUsize>,
+    pub moe_cache: Option<crate::moe_cache::MoeCacheMode>,
+    pub moe_cache_slots: Option<AutoOrUsize>,
     pub kv_pool_gb: Option<AutoOrF64>,
     pub ram_prefix_gb: Option<AutoOrU64>,
     pub prefix_disk_dir: Option<String>,
@@ -901,6 +922,12 @@ impl ServeLayer {
                 }
                 "LUCY_GPU_MOE_LAYERS" => {
                     layer.gpu_moe_layers = Some(AutoOrUsize::parse(vt)?);
+                }
+                "LUCY_MOE_EXPERT_CACHE" => {
+                    layer.moe_cache = Some(crate::moe_cache::MoeCacheMode::parse(vt)?);
+                }
+                "LUCY_MOE_CACHE_SLOTS" => {
+                    layer.moe_cache_slots = Some(AutoOrUsize::parse(vt)?);
                 }
                 "LUCY_KV_POOL_GB" => {
                     layer.kv_pool_gb = Some(AutoOrF64::parse(vt)?);
@@ -952,7 +979,7 @@ impl ServeLayer {
             "tp_size", "bind", "max_slots", "max_seq", "interconnect", "no_graph",
         ];
         const VALID_MEMORY_KEYS: &[&str] = &[
-            "gpu_moe_layers", "kv_pool_gb", "ram_prefix_gb", "prefix_disk_dir",
+            "gpu_moe_layers", "moe_cache", "moe_cache_slots", "kv_pool_gb", "ram_prefix_gb", "prefix_disk_dir",
         ];
         const VALID_SPEC_KEYS: &[&str] = &["drafter", "mtp_k", "batch_dflash2"];
         const VALID_QUANT_KEYS: &[&str] = &["fitq_dir", "lvq_file"];
@@ -1046,6 +1073,14 @@ impl ServeLayer {
                     let s = parse_toml_scalar_as_string(val).map_err(|e| format!("TOML line {}: {}", line_no, e))?;
                     layer.gpu_moe_layers = Some(AutoOrUsize::parse(&s).map_err(|e| format!("TOML line {}: {}", line_no, e))?);
                 }
+                ("memory", "moe_cache") => {
+                    let s = parse_toml_string(val).map_err(|e| format!("TOML line {}: {}", line_no, e))?;
+                    layer.moe_cache = Some(crate::moe_cache::MoeCacheMode::parse(&s).map_err(|e| format!("TOML line {}: {}", line_no, e))?);
+                }
+                ("memory", "moe_cache_slots") => {
+                    let s = parse_toml_scalar_as_string(val).map_err(|e| format!("TOML line {}: {}", line_no, e))?;
+                    layer.moe_cache_slots = Some(AutoOrUsize::parse(&s).map_err(|e| format!("TOML line {}: {}", line_no, e))?);
+                }
                 ("memory", "kv_pool_gb") => {
                     let s = parse_toml_scalar_as_string(val).map_err(|e| format!("TOML line {}: {}", line_no, e))?;
                     layer.kv_pool_gb = Some(AutoOrF64::parse(&s).map_err(|e| format!("TOML line {}: {}", line_no, e))?);
@@ -1121,6 +1156,8 @@ impl ServeLayer {
             max_seq: high.max_seq.or(low.max_seq),
             interconnect: high.interconnect.or(low.interconnect),
             gpu_moe_layers: high.gpu_moe_layers.or(low.gpu_moe_layers),
+            moe_cache: high.moe_cache.or(low.moe_cache),
+            moe_cache_slots: high.moe_cache_slots.or(low.moe_cache_slots),
             kv_pool_gb: high.kv_pool_gb.or(low.kv_pool_gb),
             ram_prefix_gb: high.ram_prefix_gb.or(low.ram_prefix_gb),
             prefix_disk_dir: high.prefix_disk_dir.clone().or_else(|| low.prefix_disk_dir.clone()),
@@ -1355,6 +1392,14 @@ pub fn parse_serve_cli_args(args: &[String]) -> Result<ServeCliOptions, String> 
                 let v = next_val(&mut i, arg)?;
                 opts.layer.gpu_moe_layers = Some(AutoOrUsize::parse(&v)?);
             }
+            "--moe-cache" => {
+                let v = next_val(&mut i, arg)?;
+                opts.layer.moe_cache = Some(crate::moe_cache::MoeCacheMode::parse(&v)?);
+            }
+            "--moe-cache-slots" => {
+                let v = next_val(&mut i, arg)?;
+                opts.layer.moe_cache_slots = Some(AutoOrUsize::parse(&v)?);
+            }
             "--kv-gb" | "--kv-pool-gb" => {
                 let v = next_val(&mut i, arg)?;
                 opts.layer.kv_pool_gb = Some(AutoOrF64::parse(&v)?);
@@ -1392,7 +1437,7 @@ pub fn parse_serve_cli_args(args: &[String]) -> Result<ServeCliOptions, String> 
                     "--config", "--plan", "--dry-run", "--emit-config", "--simulate-gpu",
                     "--model", "--model-family", "--model-name", "--profile", "--gpus",
                     "--tp", "--bind", "--max-slots", "--max-seq", "--interconnect",
-                    "--gpu-moe-layers", "--kv-gb", "--prefix-ram-gb", "--prefix-disk",
+                    "--gpu-moe-layers", "--moe-cache", "--moe-cache-slots", "--kv-gb", "--prefix-ram-gb", "--prefix-disk",
                     "--fitq-dir", "--lvq", "--drafter", "--mtp-k", "--batch-dflash2",
                     "--no-graph",
                 ];
@@ -1443,6 +1488,9 @@ pub struct ResolvedPlan {
     pub total_moe_layers: usize,
     pub gpu_moe_layers: usize,
     pub host_moe_layers: usize,
+    pub moe_cache_mode: crate::moe_cache::MoeCacheMode,
+    pub expert_cache_slots_per_layer: usize,
+    pub est_expert_cache_vram_gb: f64,
     pub moe_layer_mib: f64,
     pub est_model_vram_gb: f64,
     pub est_host_moe_ram_gb: f64,
@@ -1452,6 +1500,7 @@ pub struct ResolvedPlan {
     pub drafter_dir: Option<String>,
     pub drafter_explicit_off: bool,
     pub mtp_k: usize,
+    pub mtp_weights_loaded: bool,
     pub batch_dflash2: bool,
     pub no_graph: bool,
     pub bind: String,
@@ -1518,6 +1567,8 @@ pub fn resolve_plan(
         || cli.max_seq.is_some()
         || cli.interconnect.is_some()
         || cli.gpu_moe_layers.is_some()
+        || cli.moe_cache.is_some()
+        || cli.moe_cache_slots.is_some()
         || cli.kv_pool_gb.is_some()
         || cli.ram_prefix_gb.is_some()
         || cli.prefix_disk_dir.is_some()
@@ -1646,9 +1697,12 @@ pub fn resolve_plan(
         DrafterChoice::Auto => (None, false),
     };
     let has_drafter = drafter_dir.is_some();
+    let drafter_has_t1 = drafter_dir.as_deref().map(detect_drafter_has_t1).unwrap_or(false);
+    let pure_dflash2 = has_drafter && !drafter_has_t1;
+    let moe_cache_mode = cfg.moe_cache.unwrap_or(crate::moe_cache::MoeCacheMode::Auto);
 
     // Exact VRAM / MoE / KV / MTP sizing mirroring runtime code
-    let (total_moe_layers, gpu_moe_layers, host_moe_layers, moe_layer_mib, est_model_vram_gb, est_host_moe_ram_gb, kv_pool_gb, mtp_k) =
+    let (total_moe_layers, gpu_moe_layers, host_moe_layers, expert_cache_slots_per_layer, est_expert_cache_vram_gb, moe_layer_mib, est_model_vram_gb, est_host_moe_ram_gb, kv_pool_gb, mtp_k, mtp_weights_loaded) =
         match (model_family, tp_size) {
             (ModelFamily::Qwen4_35B, 1 | 2) => {
                 const NUM_LAYERS: usize = 40;
@@ -1684,12 +1738,11 @@ pub fn resolve_plan(
                     Profile::Speed => 4,
                     _ => 3,
                 };
+                let mtp_gb_unit = if tp_size == 1 { 0.7 } else { 0.45 };
+                let full_needs_mtp_w = (!pure_dflash2 && explicit_mtp.unwrap_or(profile_mtp_default) > 0)
+                    || (has_drafter && drafter_has_t1);
                 let full_model_vram_gb = base_non_moe_gb
-                    + (if explicit_mtp.unwrap_or(profile_mtp_default) > 0 {
-                        if tp_size == 1 { 0.7 } else { 0.45 }
-                    } else {
-                        0.0
-                    })
+                    + (if full_needs_mtp_w { mtp_gb_unit } else { 0.0 })
                     + (NUM_LAYERS as f64) * moe_layer_gb;
                 let full_fits_vram = min_vram_gb >= full_model_vram_gb + 1.5;
                 let kv_cap = match profile {
@@ -1713,59 +1766,91 @@ pub fn resolve_plan(
                         }
                     }
                 };
-                let gpu_moe_layers = match cfg.gpu_moe_layers {
-                    Some(AutoOrUsize::Fixed(n)) => n.min(NUM_LAYERS),
-                    _ => {
-                        let mtp_extra = if explicit_mtp
-                            .unwrap_or(if full_fits_vram { profile_mtp_default } else { 0 })
-                            > 0
-                        {
-                            if tp_size == 1 { 0.7 } else { 0.45 }
-                        } else {
-                            0.0
-                        };
-                        let avail_for_moe = min_vram_gb - base_non_moe_gb - mtp_extra - kv_pool_gb - 1.2;
-                        if avail_for_moe <= 0.0 {
-                            0
-                        } else {
-                            ((avail_for_moe / moe_layer_gb).floor() as usize).min(NUM_LAYERS)
-                        }
-                    }
+                let explicit_gpu_layers = match cfg.gpu_moe_layers {
+                    Some(AutoOrUsize::Fixed(n)) => Some(n.min(NUM_LAYERS)),
+                    _ => None,
                 };
-                let host_moe_layers = NUM_LAYERS.saturating_sub(gpu_moe_layers);
+                let explicit_cache_slots = match cfg.moe_cache_slots {
+                    Some(AutoOrUsize::Fixed(s)) => Some(s),
+                    _ => None,
+                };
+                let mtp_extra = if (has_drafter && drafter_has_t1)
+                    || (!pure_dflash2 && explicit_mtp.unwrap_or(if full_fits_vram { profile_mtp_default } else { 0 }) > 0)
+                {
+                    mtp_gb_unit
+                } else {
+                    0.0
+                };
+                let safety_gb = if min_vram_gb <= 10.0 { 0.8 } else { 1.2 };
+                let avail_for_moe = (min_vram_gb - base_non_moe_gb - mtp_extra - kv_pool_gb - safety_gb).max(0.0);
+                let moe_plan = crate::moe_cache::plan_moe_vram_layout(
+                    NUM_LAYERS,
+                    experts_per_rank,
+                    moe_layer_bytes,
+                    tp_size,
+                    avail_for_moe,
+                    explicit_gpu_layers,
+                    moe_cache_mode,
+                    explicit_cache_slots,
+                    None,
+                );
+                let gpu_moe_layers = moe_plan.gpu_moe_layers;
+                let host_moe_layers = moe_plan.host_moe_layers;
+                let cache_slots = moe_plan.cache_slots_per_layer;
                 let mtp_k = explicit_mtp.unwrap_or(if host_moe_layers > 0 {
                     0
                 } else {
                     profile_mtp_default
                 });
-                let mtp_gb = if mtp_k > 0 {
-                    if tp_size == 1 { 0.7 } else { 0.45 }
-                } else {
-                    0.0
-                };
-                let est_model_vram_gb = base_non_moe_gb + mtp_gb + (gpu_moe_layers as f64) * moe_layer_gb;
-                let est_host_moe_ram_gb = (host_moe_layers as f64) * moe_layer_gb * (tp_size as f64);
+                let mtp_weights_loaded = (mtp_k > 0 && !pure_dflash2) || (has_drafter && drafter_has_t1);
+                let mtp_gb = if mtp_weights_loaded { mtp_gb_unit } else { 0.0 };
+                let est_model_vram_gb = base_non_moe_gb
+                    + mtp_gb
+                    + (gpu_moe_layers as f64) * moe_layer_gb
+                    + moe_plan.est_cache_vram_gb;
+                let est_host_moe_ram_gb = moe_plan.est_host_ram_gb;
                 if host_moe_layers > 0 {
-                    notes.push(format!(
-                        "Auto Pinned Host-RAM MoE offload: {}/{} layers on GPU, {} layers ({:.1} GiB) in Host RAM",
-                        gpu_moe_layers, NUM_LAYERS, host_moe_layers, est_host_moe_ram_gb
-                    ));
+                    if cache_slots > 0 {
+                        notes.push(format!(
+                            "Per-Expert LRU VRAM cache: {}/{} experts/layer across {} offloaded layers ({:.1} GiB cache VRAM, {:.1} GiB Host RAM backing)",
+                            cache_slots, experts_per_rank, host_moe_layers, moe_plan.est_cache_vram_gb, est_host_moe_ram_gb
+                        ));
+                    } else {
+                        notes.push(format!(
+                            "Auto Pinned Host-RAM MoE offload: {}/{} layers on GPU, {} layers ({:.1} GiB) in Host RAM",
+                            gpu_moe_layers, NUM_LAYERS, host_moe_layers, est_host_moe_ram_gb
+                        ));
+                    }
+                    if pure_dflash2 {
+                        notes.push(format!(
+                            "Pure DFlash2 offload active: skipped unused MTP weights (-{:.2} GiB VRAM), adaptive draft B=4..8 enabled",
+                            mtp_gb_unit
+                        ));
+                    }
                     if est_host_moe_ram_gb + 4.0 > probe.host_ram_avail_gb as f64 {
                         notes.push(format!(
                             "WARNING: Host RAM avail ({} GiB) may be tight for {:.1} GiB MoE offload",
                             probe.host_ram_avail_gb, est_host_moe_ram_gb
                         ));
                     }
+                } else if pure_dflash2 {
+                    notes.push(format!(
+                        "Pure DFlash2 mode: skipped unused MTP weights (-{:.2} GiB VRAM)",
+                        mtp_gb_unit
+                    ));
                 }
                 (
                     NUM_LAYERS,
                     gpu_moe_layers,
                     host_moe_layers,
+                    cache_slots,
+                    moe_plan.est_cache_vram_gb,
                     moe_layer_gb * 1024.0,
                     est_model_vram_gb,
                     est_host_moe_ram_gb,
                     kv_pool_gb,
                     mtp_k,
+                    mtp_weights_loaded,
                 )
             }
             (ModelFamily::Qwen4_35B, 4) => {
@@ -1785,7 +1870,7 @@ pub fn resolve_plan(
                         _ => 4,
                     },
                 };
-                (40, 40, 0, 99.0, 8.5, 0.0, kv_pool_gb, mtp_k)
+                (40, 40, 0, 0, 0.0, 99.0, 8.5, 0.0, kv_pool_gb, mtp_k, mtp_k > 0)
             }
             (ModelFamily::Qwen38FlashNext125B, _) => {
                 let kv_cap = match profile {
@@ -1810,7 +1895,7 @@ pub fn resolve_plan(
                         min_vram_gb
                     ));
                 }
-                (48, 48, 0, 380.0, 23.0, 0.0, kv_pool_gb, mtp_k)
+                (48, 48, 0, 0, 0.0, 380.0, 23.0, 0.0, kv_pool_gb, mtp_k, mtp_k > 0)
             }
             _ => unreachable!(),
         };
@@ -1888,6 +1973,9 @@ pub fn resolve_plan(
         total_moe_layers,
         gpu_moe_layers,
         host_moe_layers,
+        moe_cache_mode,
+        expert_cache_slots_per_layer,
+        est_expert_cache_vram_gb,
         moe_layer_mib,
         est_model_vram_gb,
         est_host_moe_ram_gb,
@@ -1897,6 +1985,7 @@ pub fn resolve_plan(
         drafter_dir,
         drafter_explicit_off,
         mtp_k,
+        mtp_weights_loaded,
         batch_dflash2,
         no_graph,
         bind,
@@ -1924,6 +2013,12 @@ impl ResolvedPlan {
         }
         if self.model_family == ModelFamily::Qwen4_35B && self.tp_size <= 2 {
             std::env::set_var("LUCY_GPU_MOE_LAYERS", self.gpu_moe_layers.to_string());
+            std::env::set_var("LUCY_MOE_EXPERT_CACHE", self.moe_cache_mode.as_str());
+            if self.expert_cache_slots_per_layer > 0 {
+                std::env::set_var("LUCY_MOE_CACHE_SLOTS", self.expert_cache_slots_per_layer.to_string());
+            } else {
+                std::env::remove_var("LUCY_MOE_CACHE_SLOTS");
+            }
         }
         std::env::set_var("LUCY_KV_POOL_GB", format!("{:.1}", self.kv_pool_gb));
         std::env::set_var("LUCY_RAM_PREFIX_GB", self.ram_prefix_gb.to_string());
@@ -1963,10 +2058,12 @@ impl ResolvedPlan {
             quant: self.quant.tag(),
             gpu_moe_layers: self.gpu_moe_layers,
             host_moe_layers: self.host_moe_layers,
+            expert_cache_slots_per_layer: self.expert_cache_slots_per_layer,
             kv_pool_gb: self.kv_pool_gb,
             ram_prefix_gb: self.ram_prefix_gb,
             drafter: if self.drafter_dir.is_some() { "dflash2" } else { "off" },
             mtp_k: self.mtp_k,
+            mtp_weights_loaded: self.mtp_weights_loaded,
             max_slots: self.max_slots,
             max_seq: self.max_seq,
         };
@@ -2018,10 +2115,12 @@ impl ResolvedPlan {
             }
         ));
         s.push_str(&format!(
-            "  Memory Split : MoE GPU={}/{} HostRAM={} ({:.0} MiB/L, est VRAM={:.1} GiB + KV={:.1} GiB, HostMoE={:.1} GiB)\n",
+            "  Memory Split : MoE GPU={}/{} HostRAM={} | ExpertLRU={}/L ({:.1} GiB) | {:.0} MiB/L, est VRAM={:.1} GiB + KV={:.1} GiB, HostMoE={:.1} GiB\n",
             self.gpu_moe_layers,
             self.total_moe_layers,
             self.host_moe_layers,
+            self.expert_cache_slots_per_layer,
+            self.est_expert_cache_vram_gb,
             self.moe_layer_mib,
             self.est_model_vram_gb,
             self.kv_pool_gb,
@@ -2083,6 +2182,10 @@ impl ResolvedPlan {
         out.push_str(&format!("no_graph = {}\n", self.no_graph));
         out.push_str("\n[memory]\n");
         out.push_str(&format!("gpu_moe_layers = {}\n", self.gpu_moe_layers));
+        out.push_str(&format!("moe_cache = \"{}\"\n", self.moe_cache_mode.as_str()));
+        if self.expert_cache_slots_per_layer > 0 {
+            out.push_str(&format!("moe_cache_slots = {}\n", self.expert_cache_slots_per_layer));
+        }
         out.push_str(&format!("kv_pool_gb = {:.1}\n", self.kv_pool_gb));
         out.push_str(&format!("ram_prefix_gb = {}\n", self.ram_prefix_gb));
         if let Some(ref d) = self.prefix_disk_dir {
@@ -2120,6 +2223,43 @@ fn escape_toml_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// Peeks safetensors header(s) in `dir` to detect whether a drafter requires MTP t1 conditioning.
+/// Returns `false` for pure DFlash2 checkpoints (or non-existent simulated paths).
+fn detect_drafter_has_t1(dir: &str) -> bool {
+    let p = Path::new(dir);
+    let Ok(rd) = std::fs::read_dir(p) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("safetensors") {
+            continue;
+        }
+        let Ok(mut f) = std::fs::File::open(&path) else {
+            continue;
+        };
+        use std::io::Read;
+        let mut len_buf = [0u8; 8];
+        if f.read_exact(&mut len_buf).is_err() {
+            continue;
+        }
+        let hlen = u64::from_le_bytes(len_buf) as usize;
+        if hlen == 0 || hlen > 16 * 1024 * 1024 {
+            continue;
+        }
+        let mut hbuf = vec![0u8; hlen];
+        if f.read_exact(&mut hbuf).is_err() {
+            continue;
+        }
+        if let Ok(hs) = std::str::from_utf8(&hbuf) {
+            if hs.contains("mtp_prefix_conditioner.linear_fc.weight") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests (100% CPU-only, no CUDA / no process env mutation)
 // ---------------------------------------------------------------------------
@@ -2155,10 +2295,50 @@ mod tests {
         assert_eq!(plan.tp_size, 1);
         assert_eq!(plan.devices, vec![0]);
         assert_eq!(plan.interconnect, "single_gpu");
+        // Default low-VRAM mode distributes available MoE VRAM across all 40 layers as per-expert LRU cache
+        assert_eq!(plan.gpu_moe_layers, 0);
+        assert_eq!(plan.host_moe_layers, 40);
+        assert!(plan.expert_cache_slots_per_layer >= 145 && plan.expert_cache_slots_per_layer <= 165);
+        assert_eq!(plan.mtp_k, 0);
+        assert!(!plan.mtp_weights_loaded);
+        assert!((plan.kv_pool_gb - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_sim_p100_16gb_tp1_legacy_whole_layer_offload() {
+        let probe = HardwareProbe::from_sim_spec("1x16:6.0:pcie:128").unwrap();
+        let cli = ServeLayer {
+            model_dir: Some("/models/qwen4-35b-a3b-awq".into()),
+            moe_cache: Some(crate::moe_cache::MoeCacheMode::Off),
+            ..Default::default()
+        };
+        let plan = resolve_plan(&cli, None, &ServeLayer::default(), &probe).unwrap();
         assert_eq!(plan.gpu_moe_layers, 24);
         assert_eq!(plan.host_moe_layers, 16);
+        assert_eq!(plan.expert_cache_slots_per_layer, 0);
         assert_eq!(plan.mtp_k, 0);
-        assert!((plan.kv_pool_gb - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_sim_16gb_and_12gb_pure_dflash2_skips_mtp_weights() {
+        let probe16 = HardwareProbe::from_sim_spec("1x16:8.9:pcie:64").unwrap();
+        let cli16 = ServeLayer {
+            model_dir: Some("/models/qwen4-35b-a3b-awq".into()),
+            drafter: Some(DrafterChoice::Dir("/models/qwen4-35b-dflash2".into())),
+            ..Default::default()
+        };
+        let p16 = resolve_plan(&cli16, None, &ServeLayer::default(), &probe16).unwrap();
+        assert_eq!(p16.gpu_moe_layers, 0);
+        assert_eq!(p16.host_moe_layers, 40);
+        assert!(!p16.mtp_weights_loaded);
+        assert!(p16.drafter_dir.is_some());
+        assert!(p16.expert_cache_slots_per_layer >= 130 && p16.expert_cache_slots_per_layer <= 145);
+
+        let probe12 = HardwareProbe::from_sim_spec("1x12:8.6:pcie:64").unwrap();
+        let p12 = resolve_plan(&cli16, None, &ServeLayer::default(), &probe12).unwrap();
+        assert_eq!(p12.host_moe_layers, 40);
+        assert!(!p12.mtp_weights_loaded);
+        assert!(p12.expert_cache_slots_per_layer >= 75 && p12.expert_cache_slots_per_layer <= 90);
     }
 
     #[test]
@@ -2270,6 +2450,7 @@ mtp_k = 2
         assert_eq!(p1.devices, p2.devices);
         assert_eq!(p1.gpu_moe_layers, p2.gpu_moe_layers);
         assert_eq!(p1.host_moe_layers, p2.host_moe_layers);
+        assert_eq!(p1.expert_cache_slots_per_layer, p2.expert_cache_slots_per_layer);
         assert!((p1.kv_pool_gb - p2.kv_pool_gb).abs() < 1e-6);
         assert_eq!(p1.ram_prefix_gb, p2.ram_prefix_gb);
         assert_eq!(p1.mtp_k, p2.mtp_k);
@@ -2319,10 +2500,12 @@ GPU5	SYS	SYS	SYS	SYS	NV4	 X
             quant: "awq",
             gpu_moe_layers: 40,
             host_moe_layers: 0,
+            expert_cache_slots_per_layer: 0,
             kv_pool_gb: 7.5,
             ram_prefix_gb: 64,
             drafter: "off",
             mtp_k: 3,
+            mtp_weights_loaded: true,
             max_slots: 32,
             max_seq: 131072,
         };
@@ -2331,6 +2514,8 @@ GPU5	SYS	SYS	SYS	SYS	NV4	 X
         assert!(js.contains("\"devices\":[6,7]"));
         assert!(js.contains("\"interconnect\":\"nvlink\""));
         assert!(js.contains("\"gpu_moe_layers\":40"));
+        assert!(js.contains("\"expert_cache_slots_per_layer\":0"));
+        assert!(js.contains("\"mtp_weights_loaded\":true"));
     }
 
     #[test]

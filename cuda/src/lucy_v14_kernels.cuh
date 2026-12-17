@@ -293,6 +293,22 @@ __global__ void sm70_w8a16_router_sk4_kernel(
     float acc[TM];
     #pragma unroll
     for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+#ifdef LUCY_TARGET_SM60
+    for (int i = k0 + lane; i < k1; i += 32) {
+        uint4 wv = __ldg(&w16[i]);
+        __half2 wh[8];
+        sm60_i8x4_to_h2x2_div16(wv.x, wh[0], wh[1]);
+        sm60_i8x4_to_h2x2_div16(wv.y, wh[2], wh[3]);
+        sm60_i8x4_to_h2x2_div16(wv.z, wh[4], wh[5]);
+        sm60_i8x4_to_h2x2_div16(wv.w, wh[6], wh[7]);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const uint4* xp = reinterpret_cast<const uint4*>(X + (size_t)m * K) + (i << 1);
+            acc[m] += sm60_hfma2_dot16(wh, xp);
+        }
+    }
+    const float sc = __half2float(__ldg(&S[row])) * 16.0f;
+#else
     for (int i = k0 + lane; i < k1; i += 32) {
         uint4 wv = __ldg(&w16[i]);
         uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
@@ -322,6 +338,7 @@ __global__ void sm70_w8a16_router_sk4_kernel(
         }
     }
     const float sc = __half2float(__ldg(&S[row]));
+#endif
     #pragma unroll
     for (int m = 0; m < TM; ++m) {
         float v = warp_reduce_sum(acc[m]) * sc;
@@ -521,6 +538,49 @@ __global__ void sm70_w8a16_hc_up_mix_2048_multim_kernel(
     const __half* __restrict__ up_w_sc,
     __half* __restrict__ mixed_out
 ) {
+#ifdef LUCY_TARGET_SM60
+    __shared__ __half2 s_lr[TM][128];
+    const int tid = threadIdx.x + threadIdx.y * 32;
+    const __half2* lr2 = reinterpret_cast<const __half2*>(hc_lr);
+    for (int idx = tid; idx < TM * 128; idx += 128) {
+        s_lr[idx >> 7][idx & 127] = __ldg(&lr2[idx]);
+    }
+    __syncthreads();
+    const int d = blockIdx.x * 4 + threadIdx.y;
+    const int lane = threadIdx.x;
+    if (d >= 2048) return;
+    float mixed[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) mixed[m] = 0.0f;
+    const int base2 = lane << 2;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const size_t row = (size_t)s * 2048 + d;
+        const uint2* w8 = reinterpret_cast<const uint2*>(up_w_i8 + row * 256);
+        const float sc = __half2float(__ldg(&up_w_sc[row])) * 16.0f;
+        uint2 wi = __ldg(&w8[lane]);
+        __half2 wh0, wh1, wh2, wh3;
+        sm60_i8x4_to_h2x2_div16(wi.x, wh0, wh1);
+        sm60_i8x4_to_h2x2_div16(wi.y, wh2, wh3);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            __half2 h = __hmul2(wh0, s_lr[m][base2 + 0]);
+            h = __hfma2(wh1, s_lr[m][base2 + 1], h);
+            h = __hfma2(wh2, s_lr[m][base2 + 2], h);
+            h = __hfma2(wh3, s_lr[m][base2 + 3], h);
+            float2 hf = __half22float2(h);
+            float a = warp_reduce_sum(hf.x + hf.y) * sc;
+            if (lane == 0) {
+                float g = 1.0f / (1.0f + __expf(-a));
+                mixed[m] = fmaf(g, __half2float(hnorm[((size_t)m * 4 + s) * 2048 + d]), mixed[m]);
+            }
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) mixed_out[(size_t)m * 2048 + d] = __float2half(mixed[m] * 0.25f);
+    }
+#else
     __shared__ float s_lr[TM][256];
     const int tid = threadIdx.x + threadIdx.y * 32;
     for (int idx = tid; idx < TM * 256; idx += 128) {
@@ -560,7 +620,73 @@ __global__ void sm70_w8a16_hc_up_mix_2048_multim_kernel(
         #pragma unroll
         for (int m = 0; m < TM; ++m) mixed_out[(size_t)m * 2048 + d] = __float2half(mixed[m] * 0.25f);
     }
+#endif
 }
+
+#ifdef LUCY_TARGET_SM60
+template <int BM>
+__global__ void __launch_bounds__(256, 4)
+sm60_w8a16_hc_up_mix_2048_tiled_kernel(
+    const __half* __restrict__ hnorm,
+    const __half* __restrict__ hc_lr,
+    const int8_t* __restrict__ up_w_i8,
+    const __half* __restrict__ up_w_sc,
+    __half* __restrict__ mixed_out,
+    int32_t M
+) {
+    __shared__ uint4 s_lr[BM][32];
+    __shared__ float s_mix[BM][32];
+    const int tk = threadIdx.x, td = threadIdx.y, tid = td * 8 + tk;
+    const int m0 = blockIdx.y * BM, d0 = blockIdx.x * 32, d = d0 + td;
+    const int m_lim = min(BM, M - m0);
+    for (int idx = tid; idx < BM * 32; idx += 256) {
+        int lm = idx >> 5, lk = idx & 31;
+        s_lr[lm][lk] = (lm < m_lim)
+            ? __ldg(reinterpret_cast<const uint4*>(hc_lr + (size_t)(m0 + lm) * 256) + lk)
+            : make_uint4(0, 0, 0, 0);
+        s_mix[lm][lk] = 0.0f;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const size_t row = (size_t)s * 2048 + d;
+        const uint4* w16 = reinterpret_cast<const uint4*>(up_w_i8 + row * 256);
+        uint4 wi0 = __ldg(&w16[tk]), wi1 = __ldg(&w16[8 + tk]);
+        __half2 wa[8], wb[8];
+        sm60_i8x4_to_h2x2_div16(wi0.x, wa[0], wa[1]); sm60_i8x4_to_h2x2_div16(wi0.y, wa[2], wa[3]);
+        sm60_i8x4_to_h2x2_div16(wi0.z, wa[4], wa[5]); sm60_i8x4_to_h2x2_div16(wi0.w, wa[6], wa[7]);
+        sm60_i8x4_to_h2x2_div16(wi1.x, wb[0], wb[1]); sm60_i8x4_to_h2x2_div16(wi1.y, wb[2], wb[3]);
+        sm60_i8x4_to_h2x2_div16(wi1.z, wb[4], wb[5]); sm60_i8x4_to_h2x2_div16(wi1.w, wb[6], wb[7]);
+        const float sc = __half2float(__ldg(&up_w_sc[row])) * 16.0f;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            uint4 x0 = s_lr[m][tk * 2 + 0], x1 = s_lr[m][tk * 2 + 1];
+            uint4 x2 = s_lr[m][16 + tk * 2 + 0], x3 = s_lr[m][16 + tk * 2 + 1];
+            const __half2* h0 = reinterpret_cast<const __half2*>(&x0);
+            const __half2* h1 = reinterpret_cast<const __half2*>(&x1);
+            const __half2* h2 = reinterpret_cast<const __half2*>(&x2);
+            const __half2* h3 = reinterpret_cast<const __half2*>(&x3);
+            __half2 acc = __hmul2(wa[0], h0[0]);
+            acc = __hfma2(wa[1], h0[1], acc); acc = __hfma2(wa[2], h0[2], acc); acc = __hfma2(wa[3], h0[3], acc);
+            acc = __hfma2(wa[4], h1[0], acc); acc = __hfma2(wa[5], h1[1], acc); acc = __hfma2(wa[6], h1[2], acc); acc = __hfma2(wa[7], h1[3], acc);
+            acc = __hfma2(wb[0], h2[0], acc); acc = __hfma2(wb[1], h2[1], acc); acc = __hfma2(wb[2], h2[2], acc); acc = __hfma2(wb[3], h2[3], acc);
+            acc = __hfma2(wb[4], h3[0], acc); acc = __hfma2(wb[5], h3[1], acc); acc = __hfma2(wb[6], h3[2], acc); acc = __hfma2(wb[7], h3[3], acc);
+            float2 f = __half22float2(acc);
+            float v = f.x + f.y;
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 1); v += __shfl_xor_sync(0xFFFFFFFFu, v, 2); v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+            if (tk == 0 && m < m_lim) {
+                float g = 1.0f / (1.0f + __expf(-(v * sc)));
+                s_mix[m][td] = fmaf(g, __half2float(__ldg(&hnorm[((size_t)(m0 + m) * 4 + s) * 2048 + d])), s_mix[m][td]);
+            }
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < BM * 32; idx += 256) {
+        int lm = idx >> 5, ld = idx & 31;
+        if (lm < m_lim) mixed_out[(size_t)(m0 + lm) * 2048 + (d0 + ld)] = __float2half(s_mix[lm][ld] * 0.25f);
+    }
+}
+#endif
 
 __global__ void __launch_bounds__(256) sm70_dequant_ct_awq_g32_to_f16_kernel(
     const uint32_t* __restrict__ wp,
@@ -876,17 +1002,42 @@ v100_status_t v100_sm70_w8a16_hc_up_mix_2048_multim_f16(
             break;
     }
 #else
+    if (M <= 0) return V100_ERR_CUDA;
     dim3 g(2048 / 4, 1);
-    switch (M) {
-        case 2: sm70_w8a16_hc_up_mix_2048_multim_kernel<2><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        case 3: sm70_w8a16_hc_up_mix_2048_multim_kernel<3><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        case 4: sm70_w8a16_hc_up_mix_2048_multim_kernel<4><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        case 5: sm70_w8a16_hc_up_mix_2048_multim_kernel<5><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        case 6: sm70_w8a16_hc_up_mix_2048_multim_kernel<6><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        case 7: sm70_w8a16_hc_up_mix_2048_multim_kernel<7><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        case 8: sm70_w8a16_hc_up_mix_2048_multim_kernel<8><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out); break;
-        default: return V100_ERR_CUDA;
+#ifdef LUCY_TARGET_SM60
+    if (M == 4) {
+        sm60_w8a16_hc_up_mix_2048_tiled_kernel<4><<<dim3(64, 1), dim3(8, 32), 0, cst>>>(
+            (const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out, M);
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
     }
+    if (M >= 5) {
+        sm60_w8a16_hc_up_mix_2048_tiled_kernel<8><<<dim3(64, (M + 7) >> 3), dim3(8, 32), 0, cst>>>(
+            (const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out, M);
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
+    if (M == 2) {
+        sm70_w8a16_hc_up_mix_2048_multim_kernel<2><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out);
+    } else if (M == 3) {
+        sm70_w8a16_hc_up_mix_2048_multim_kernel<3><<<g, b, 0, cst>>>((const __half*)hnorm, (const __half*)hc_lr, (const int8_t*)up_i8, (const __half*)up_sc, (__half*)mixed_out);
+    }
+#else
+    for (int32_t off = 0; off < M; off += 8) {
+        int32_t sub = (M - off) > 8 ? 8 : (M - off);
+        const __half* hn_p = (const __half*)hnorm + (size_t)off * 8192;
+        const __half* lr_p = (const __half*)hc_lr + (size_t)off * 256;
+        __half* mo_p = (__half*)mixed_out + (size_t)off * 2048;
+        switch (sub) {
+            case 1: sm70_w8a16_hc_up_mix_2048_m1_fast_kernel<<<256, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+            case 2: sm70_w8a16_hc_up_mix_2048_multim_kernel<2><<<g, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+            case 3: sm70_w8a16_hc_up_mix_2048_multim_kernel<3><<<g, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+            case 4: sm70_w8a16_hc_up_mix_2048_multim_kernel<4><<<g, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+            case 5: sm70_w8a16_hc_up_mix_2048_multim_kernel<5><<<g, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+            case 6: sm70_w8a16_hc_up_mix_2048_multim_kernel<6><<<g, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+            case 7: sm70_w8a16_hc_up_mix_2048_multim_kernel<7><<<g, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+            case 8: sm70_w8a16_hc_up_mix_2048_multim_kernel<8><<<g, b, 0, cst>>>(hn_p, lr_p, (const int8_t*)up_i8, (const __half*)up_sc, mo_p); break;
+        }
+    }
+#endif
 #endif
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
@@ -905,20 +1056,49 @@ v100_status_t v100_sm70_w8a16_router_topk256_f16(
         return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
     }
 #endif
-    if (!part || M <= 0 || M > 8 || (K & 15) != 0) return V100_ERR_CUDA;
+    if (!part || M <= 0 || (K & 15) != 0) return V100_ERR_CUDA;
     dim3 b(32, 4), g(64, 4);
-    switch (M) {
-        case 1: sm70_w8a16_router_sk4_kernel<1><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
-        case 2: sm70_w8a16_router_sk4_kernel<2><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
-        case 3: sm70_w8a16_router_sk4_kernel<3><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
-        case 4: sm70_w8a16_router_sk4_kernel<4><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
-        case 5: sm70_w8a16_router_sk4_kernel<5><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
-        case 6: sm70_w8a16_router_sk4_kernel<6><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
-        case 7: sm70_w8a16_router_sk4_kernel<7><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
-        case 8: sm70_w8a16_router_sk4_kernel<8><<<g, b, 0, cst>>>((const __half*)x, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
-        default: return V100_ERR_CUDA;
+#ifdef LUCY_TARGET_SM60
+    for (int32_t off = 0; off < M; off += 16) {
+        int32_t sub = (M - off) > 16 ? 16 : (M - off);
+        const __half* xp = (const __half*)x + (size_t)off * K;
+        switch (sub) {
+            case 1: sm70_w8a16_router_sk4_kernel<1><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 2: sm70_w8a16_router_sk4_kernel<2><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 3: sm70_w8a16_router_sk4_kernel<3><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 4: sm70_w8a16_router_sk4_kernel<4><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 5: sm70_w8a16_router_sk4_kernel<5><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 6: sm70_w8a16_router_sk4_kernel<6><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 7: sm70_w8a16_router_sk4_kernel<7><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 8: sm70_w8a16_router_sk4_kernel<8><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 9: sm70_w8a16_router_sk4_kernel<9><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 10: sm70_w8a16_router_sk4_kernel<10><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 11: sm70_w8a16_router_sk4_kernel<11><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 12: sm70_w8a16_router_sk4_kernel<12><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 13: sm70_w8a16_router_sk4_kernel<13><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 14: sm70_w8a16_router_sk4_kernel<14><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 15: sm70_w8a16_router_sk4_kernel<15><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 16: sm70_w8a16_router_sk4_kernel<16><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+        }
+        sm70_router_reduce_topk256_sk4_kernel<<<sub, 256, 0, cst>>>(part, topk_ids + (size_t)off * 8, topk_w + (size_t)off * 8, sub);
     }
-    sm70_router_reduce_topk256_sk4_kernel<<<M, 256, 0, cst>>>(part, topk_ids, topk_w, M);
+#else
+    for (int32_t off = 0; off < M; off += 8) {
+        int32_t sub = (M - off) > 8 ? 8 : (M - off);
+        const __half* xp = (const __half*)x + (size_t)off * K;
+        switch (sub) {
+            case 1: sm70_w8a16_router_sk4_kernel<1><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 2: sm70_w8a16_router_sk4_kernel<2><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 3: sm70_w8a16_router_sk4_kernel<3><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 4: sm70_w8a16_router_sk4_kernel<4><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 5: sm70_w8a16_router_sk4_kernel<5><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 6: sm70_w8a16_router_sk4_kernel<6><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 7: sm70_w8a16_router_sk4_kernel<7><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+            case 8: sm70_w8a16_router_sk4_kernel<8><<<g, b, 0, cst>>>(xp, (const int8_t*)w_i8, (const __half*)w_sc, part, K); break;
+        }
+        sm70_router_reduce_topk256_sk4_kernel<<<sub, 256, 0, cst>>>(part, topk_ids + (size_t)off * 8, topk_w + (size_t)off * 8, sub);
+    }
+#endif
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
 
@@ -1485,6 +1665,91 @@ __global__ void sm60_hc_inject_2048_smallm_pure_kernel(
     }
 }
 
+__global__ void sm60_hc_inject_2048_smallm_localvram_kernel(
+    __half* __restrict__ hyper_io,
+    const __half* __restrict__ inject_raw,
+    const __half* __restrict__ local_vram,
+    const __half* const* __restrict__ peer_srcs,
+    int32_t M, int32_t rank, int32_t world_size
+) {
+    __shared__ float s_iw[64];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < M * 4; i += blockDim.x) {
+        float rw = __half2float(inject_raw[i]) * 0.25f;
+        s_iw[i] = 2.0f / (1.0f + __expf(-rw));
+    }
+    __syncthreads();
+    const uint4* lsrc = reinterpret_cast<const uint4*>(local_vram);
+    for (int m = 0; m < M; ++m) {
+        int32_t idx = m * 256 + tid;
+        uint4 acc_u = __ldg(lsrc + idx);
+        __half2* acc = reinterpret_cast<__half2*>(&acc_u);
+        for (int p = 0; p < world_size; ++p) {
+            if (p == rank) continue;
+            uint4 pv = sm60_ld_cv_u4(reinterpret_cast<const uint4*>(peer_srcs[p]) + idx);
+            const __half2* ph = reinterpret_cast<const __half2*>(&pv);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) acc[i] = __hadd2(acc[i], ph[i]);
+        }
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            float iw = s_iw[m * 4 + s];
+            uint4* h_ptr = reinterpret_cast<uint4*>(hyper_io + ((size_t)m * 4 + s) * 2048) + tid;
+            uint4 hv = *h_ptr;
+            __half2* hh = reinterpret_cast<__half2*>(&hv);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 bf = __half22float2(acc[i]);
+                float2 hf = __half22float2(hh[i]);
+                hh[i] = __floats2half2_rn(fmaf(bf.x, iw, hf.x), fmaf(bf.y, iw, hf.y));
+            }
+            *h_ptr = hv;
+        }
+    }
+}
+
+__global__ void sm60_hc_inject_2048_multiblk_localvram_kernel(
+    __half* __restrict__ hyper_io,
+    const __half* __restrict__ inject_raw,
+    const __half* __restrict__ local_vram,
+    const __half* const* __restrict__ peer_srcs,
+    int32_t M, int32_t rank, int32_t world_size
+) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int col = threadIdx.x;
+    float iw[4];
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float rw = __half2float(__ldg(&inject_raw[m * 4 + s])) * 0.25f;
+        iw[s] = 2.0f / (1.0f + __expf(-rw));
+    }
+    const int32_t idx = m * 256 + col;
+    uint4 acc_u = __ldg(reinterpret_cast<const uint4*>(local_vram) + idx);
+    __half2* acc = reinterpret_cast<__half2*>(&acc_u);
+    for (int p = 0; p < world_size; ++p) {
+        if (p == rank) continue;
+        uint4 pv = sm60_ld_cv_u4(reinterpret_cast<const uint4*>(peer_srcs[p]) + idx);
+        const __half2* ph = reinterpret_cast<const __half2*>(&pv);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) acc[i] = __hadd2(acc[i], ph[i]);
+    }
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float w = iw[s];
+        uint4* h_ptr = reinterpret_cast<uint4*>(hyper_io + ((size_t)m * 4 + s) * 2048) + col;
+        uint4 hv = *h_ptr;
+        __half2* hh = reinterpret_cast<__half2*>(&hv);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 bf = __half22float2(acc[i]);
+            float2 hf = __half22float2(hh[i]);
+            hh[i] = __floats2half2_rn(fmaf(bf.x, w, hf.x), fmaf(bf.y, w, hf.y));
+        }
+        *h_ptr = hv;
+    }
+}
+
 extern "C" {
 v100_status_t v100_sm70_p2p128_hc_inject_2048_smallm_graph(
     void* hyper_io, const void* inject_raw,
@@ -1512,7 +1777,7 @@ v100_status_t v100_sm70_p2p128_hc_inject_2048_smallm_graph(
             }
             cuStreamWriteValue32((CUstream)cst, (CUdeviceptr)(local_flags + 16 + ob), 0u, CU_STREAM_WRITE_VALUE_DEFAULT);
             cuStreamWriteValue32((CUstream)cst, (CUdeviceptr)(local_flags + 20 + ob), 0u, CU_STREAM_WRITE_VALUE_DEFAULT);
-            if (M <= 16) {
+            if (M <= 3) {
                 sm60_hc_inject_2048_smallm_pure_kernel<<<1, 256, 0, cst>>>(
                     (__half*)hyper_io, (const __half*)inject_raw, srcs, M, world_size);
             } else {
@@ -1526,14 +1791,14 @@ v100_status_t v100_sm70_p2p128_hc_inject_2048_smallm_graph(
             }
         } else {
             sm60_ddio_graph_arrive_wtcv_kernel<<<1, 32, 0, cst>>>(local_flags, peer_flags, d_ar_seq, bank, rank, world_size);
-            if (M <= 16) {
+            if (M <= 3) {
                 sm60_hc_inject_2048_smallm_pure_kernel<<<1, 256, 0, cst>>>(
                     (__half*)hyper_io, (const __half*)inject_raw, srcs, M, world_size);
             } else {
                 sm70_p2p128_hc_inject_2048_multiblk_kernel<<<M, 256, 0, cst>>>(
                     (__half*)hyper_io, (const __half*)inject_raw, srcs, M, world_size);
             }
-            sm60_ddio_graph_done_wtcv_kernel<<<1, 32, 0, cst>>>(local_flags, peer_done_flags, d_ar_seq, bank, rank, world_size);
+            sm60_ddio_graph_done_wtcv_kernel<<<1, 32, 0, cst>>>(local_flags, peer_flags, d_ar_seq, bank, rank, world_size);
         }
     } else {
         if (M >= 16) {
@@ -1544,6 +1809,126 @@ v100_status_t v100_sm70_p2p128_hc_inject_2048_smallm_graph(
             sm70_p2p128_hc_inject_2048_smallm_graph_kernel<<<1, nthreads, 0, cst>>>(
                 (__half*)hyper_io, (const __half*)inject_raw, srcs, local_flags, peer_flags, peer_done_flags, d_ar_seq, M, bank, rank, world_size);
         }
+    }
+    return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+}
+
+v100_status_t v100_sm70_p2p128_hc_inject_2048_vram_graph(
+    void* hyper_io, const void* inject_raw,
+    const void* local_vram,
+    void* const* peer_srcs_bank0, void* const* peer_srcs_bank1,
+    uint32_t* local_flags, uint32_t* const* peer_flags, uint32_t* const* peer_done_flags,
+    uint32_t* d_ar_seq, int32_t M, int32_t bank, int32_t cyclic_slot,
+    int32_t rank, int32_t world_size, void* st
+) {
+    if (M <= 0) return V100_OK;
+    cudaStream_t cst = static_cast<cudaStream_t>(st);
+    void* const* srcs_raw = (bank == 0 ? peer_srcs_bank0 : peer_srcs_bank1);
+    const __half* const* srcs = reinterpret_cast<const __half* const*>(srcs_raw);
+    if (world_size <= 1) {
+        if (local_vram != nullptr) {
+            sm60_hc_inject_2048_multiblk_localvram_kernel<<<M, 256, 0, cst>>>(
+                (__half*)hyper_io, (const __half*)inject_raw, (const __half*)local_vram, srcs, M, 0, 1);
+        } else {
+            sm70_p2p128_hc_inject_2048_multiblk_kernel<<<M, 256, 0, cst>>>(
+                (__half*)hyper_io, (const __half*)inject_raw, srcs, M, 1);
+        }
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
+    if (!g_lucy_ddio_mode) {
+        return v100_sm70_p2p128_hc_inject_2048_smallm_graph(
+            hyper_io, inject_raw, peer_srcs_bank0, peer_srcs_bank1,
+            local_flags, peer_flags, peer_done_flags, d_ar_seq, M, bank, rank, world_size, st);
+    }
+    void* ps_host[4] = {nullptr, nullptr, nullptr, nullptr};
+    sm60_lookup_peer_void_ptrs(srcs_raw, world_size, ps_host);
+    const bool staged = (local_vram != nullptr && ps_host[rank] != nullptr && local_vram != ps_host[rank]);
+    if (staged) {
+        int st_blocks = (M > 32) ? 32 : M;
+        sm60_ddio_stage_u4_kernel<<<st_blocks, 256, 0, cst>>>(
+            (const __half*)local_vram, (__half*)ps_host[rank], M * 256);
+    }
+    if (lucy_can_use_stream_memops()) {
+        (void)peer_done_flags; (void)d_ar_seq;
+        CUdeviceptr pf[4] = {0};
+        sm60_lookup_peer_ptrs(peer_flags, world_size, pf);
+        if (cyclic_slot >= 0 && cyclic_slot < 4) {
+            int clr = (cyclic_slot + 2) & 3;
+            cuStreamWriteValue32((CUstream)cst, (CUdeviceptr)(local_flags + 24 + clr), 0u, CU_STREAM_WRITE_VALUE_DEFAULT);
+            cuStreamWriteValue32((CUstream)cst, (CUdeviceptr)(local_flags + 24 + cyclic_slot), 1u, CU_STREAM_WRITE_VALUE_DEFAULT);
+            for (int p = 0; p < world_size; ++p) {
+                if (p == rank) continue;
+                cuStreamWaitValue32((CUstream)cst, pf[p] + (size_t)(24 + cyclic_slot) * sizeof(uint32_t), 1u, CU_STREAM_WAIT_VALUE_EQ);
+            }
+            if (staged) {
+                if (M <= 3) {
+                    sm60_hc_inject_2048_smallm_localvram_kernel<<<1, 256, 0, cst>>>(
+                        (__half*)hyper_io, (const __half*)inject_raw, (const __half*)local_vram, srcs, M, rank, world_size);
+                } else {
+                    sm60_hc_inject_2048_multiblk_localvram_kernel<<<M, 256, 0, cst>>>(
+                        (__half*)hyper_io, (const __half*)inject_raw, (const __half*)local_vram, srcs, M, rank, world_size);
+                }
+            } else {
+                if (M <= 3) {
+                    sm60_hc_inject_2048_smallm_pure_kernel<<<1, 256, 0, cst>>>(
+                        (__half*)hyper_io, (const __half*)inject_raw, srcs, M, world_size);
+                } else {
+                    sm70_p2p128_hc_inject_2048_multiblk_kernel<<<M, 256, 0, cst>>>(
+                        (__half*)hyper_io, (const __half*)inject_raw, srcs, M, world_size);
+                }
+            }
+        } else {
+            int ob = bank ^ 1;
+            cuStreamWriteValue32((CUstream)cst, (CUdeviceptr)(local_flags + 16 + bank), 1u, CU_STREAM_WRITE_VALUE_DEFAULT);
+            for (int p = 0; p < world_size; ++p) {
+                if (p == rank) continue;
+                cuStreamWaitValue32((CUstream)cst, pf[p] + (size_t)(16 + bank) * sizeof(uint32_t), 1u, CU_STREAM_WAIT_VALUE_EQ);
+            }
+            cuStreamWriteValue32((CUstream)cst, (CUdeviceptr)(local_flags + 16 + ob), 0u, CU_STREAM_WRITE_VALUE_DEFAULT);
+            cuStreamWriteValue32((CUstream)cst, (CUdeviceptr)(local_flags + 20 + ob), 0u, CU_STREAM_WRITE_VALUE_DEFAULT);
+            if (staged) {
+                if (M <= 3) {
+                    sm60_hc_inject_2048_smallm_localvram_kernel<<<1, 256, 0, cst>>>(
+                        (__half*)hyper_io, (const __half*)inject_raw, (const __half*)local_vram, srcs, M, rank, world_size);
+                } else {
+                    sm60_hc_inject_2048_multiblk_localvram_kernel<<<M, 256, 0, cst>>>(
+                        (__half*)hyper_io, (const __half*)inject_raw, (const __half*)local_vram, srcs, M, rank, world_size);
+                }
+            } else {
+                if (M <= 3) {
+                    sm60_hc_inject_2048_smallm_pure_kernel<<<1, 256, 0, cst>>>(
+                        (__half*)hyper_io, (const __half*)inject_raw, srcs, M, world_size);
+                } else {
+                    sm70_p2p128_hc_inject_2048_multiblk_kernel<<<M, 256, 0, cst>>>(
+                        (__half*)hyper_io, (const __half*)inject_raw, srcs, M, world_size);
+                }
+            }
+            cuStreamWriteValue32((CUstream)cst, (CUdeviceptr)(local_flags + 20 + bank), 1u, CU_STREAM_WRITE_VALUE_DEFAULT);
+            for (int p = 0; p < world_size; ++p) {
+                if (p == rank) continue;
+                cuStreamWaitValue32((CUstream)cst, pf[p] + (size_t)(20 + bank) * sizeof(uint32_t), 1u, CU_STREAM_WAIT_VALUE_EQ);
+            }
+        }
+    } else {
+        sm60_ddio_graph_arrive_wtcv_kernel<<<1, 32, 0, cst>>>(local_flags, peer_flags, d_ar_seq, bank, rank, world_size);
+        if (staged) {
+            if (M <= 3) {
+                sm60_hc_inject_2048_smallm_localvram_kernel<<<1, 256, 0, cst>>>(
+                    (__half*)hyper_io, (const __half*)inject_raw, (const __half*)local_vram, srcs, M, rank, world_size);
+            } else {
+                sm60_hc_inject_2048_multiblk_localvram_kernel<<<M, 256, 0, cst>>>(
+                    (__half*)hyper_io, (const __half*)inject_raw, (const __half*)local_vram, srcs, M, rank, world_size);
+            }
+        } else {
+            if (M <= 3) {
+                sm60_hc_inject_2048_smallm_pure_kernel<<<1, 256, 0, cst>>>(
+                    (__half*)hyper_io, (const __half*)inject_raw, srcs, M, world_size);
+            } else {
+                sm70_p2p128_hc_inject_2048_multiblk_kernel<<<M, 256, 0, cst>>>(
+                    (__half*)hyper_io, (const __half*)inject_raw, srcs, M, world_size);
+            }
+        }
+        sm60_ddio_graph_done_wtcv_kernel<<<1, 32, 0, cst>>>(local_flags, peer_flags, d_ar_seq, bank, rank, world_size);
     }
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }

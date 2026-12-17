@@ -354,6 +354,37 @@ pub fn verify_speculative_sampling(
     (k, bonus)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpecStats {
+    pub spec_steps: u64,
+    pub spec_emitted_tokens: u64,
+    pub decode_steps: u64,
+}
+
+impl SpecStats {
+    #[inline]
+    pub fn record_spec_step(&mut self, emitted_tokens: usize) {
+        self.spec_steps = self.spec_steps.saturating_add(1);
+        self.spec_emitted_tokens = self.spec_emitted_tokens.saturating_add(emitted_tokens as u64);
+    }
+
+    #[inline]
+    pub fn record_decode_step(&mut self) {
+        self.decode_steps = self.decode_steps.saturating_add(1);
+    }
+
+    #[inline]
+    pub fn mean_accept(&self) -> f64 {
+        if self.spec_steps > 0 {
+            self.spec_emitted_tokens as f64 / self.spec_steps as f64
+        } else if self.decode_steps > 0 {
+            1.0
+        } else {
+            0.0
+        }
+    }
+}
+
 pub enum TokEvent {
     Delta(String),
     Done {
@@ -362,6 +393,7 @@ pub enum TokEvent {
         completion_tokens: usize,
         reasoning_tokens: usize,
         think_budget_forced: bool,
+        spec_stats: SpecStats,
     },
 }
 
@@ -373,6 +405,7 @@ pub struct ServeReq {
     pub stop_strs: Vec<String>,
     pub sampling: SamplingParams,
     pub priority: i32,
+    pub json_schema_guide: Option<Arc<crate::json_guided::JsonSchemaSpec>>,
     pub tx: std::sync::mpsc::Sender<TokEvent>,
 }
 
@@ -1034,11 +1067,16 @@ pub fn handle_openai_conn(
     let tools_slice: &[JsonVal] = if tool_choice_none { &[] } else { raw_tools_slice };
     let has_tools = is_chat && !tools_slice.is_empty();
     let mut json_mode = false;
+    let mut json_schema_guide: Option<Arc<crate::json_guided::JsonSchemaSpec>> = None;
+    let guided_enabled = std::env::var("LUCY_JSON_GUIDED").map(|v| v != "0").unwrap_or(true);
     if is_chat {
         if let Some(rf) = root.get("response_format") {
             match rf.get("type").and_then(|v| v.as_str()) {
                 Some("json_object") => {
                     json_mode = true;
+                    if guided_enabled && !enable_thinking {
+                        json_schema_guide = Some(Arc::new(crate::json_guided::JsonSchemaSpec::any_json_object()));
+                    }
                     extra_sys.push(
                         "You MUST respond with a single valid JSON object only. Do NOT include markdown code fences, prose, or extra text outside the JSON.".to_string()
                     );
@@ -1046,11 +1084,17 @@ pub fn handle_openai_conn(
                 Some("json_schema") => {
                     json_mode = true;
                     if let Some(sch) = rf.get("json_schema").and_then(|j| j.get("schema")) {
+                        if guided_enabled && !enable_thinking {
+                            json_schema_guide = Some(Arc::new(crate::json_guided::JsonSchemaSpec::from_json_schema(sch)));
+                        }
                         extra_sys.push(format!(
                             "You MUST respond with a single valid JSON value strictly conforming to this JSON Schema. Do NOT include markdown code fences or extra text:\n{}",
                             sch.to_json_string()
                         ));
                     } else {
+                        if guided_enabled && !enable_thinking {
+                            json_schema_guide = Some(Arc::new(crate::json_guided::JsonSchemaSpec::any_json_object()));
+                        }
                         extra_sys.push(
                             "You MUST respond with a single valid JSON value only. Do NOT include markdown code fences or extra text.".to_string()
                         );
@@ -1060,6 +1104,7 @@ pub fn handle_openai_conn(
             }
         }
     }
+    let json_guided_active = json_schema_guide.is_some();
     let prompt_text = if is_chat {
         let msgs = match root.get("messages").and_then(|v| v.as_arr()) {
             Some(a) => a,
@@ -1106,6 +1151,7 @@ pub fn handle_openai_conn(
             stop_strs,
             sampling,
             priority,
+            json_schema_guide,
             tx,
         });
         queued_count.store(q.len(), Ordering::Relaxed);
@@ -1114,6 +1160,7 @@ pub fn handle_openai_conn(
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let mut router = OutputRouter::new(is_chat, has_tools, tools_slice.to_vec());
     let mut base_resp_headers: Vec<(String, String)> = Vec::new();
+    base_resp_headers.push(("X-Lucy-Json-Guided".to_string(), if json_guided_active { "1".to_string() } else { "0".to_string() }));
     if let Some(ef) = thinking_controls.effort {
         base_resp_headers.push(("X-Lucy-Reasoning-Effort".to_string(), ef.as_str().to_string()));
     }
@@ -1160,7 +1207,7 @@ pub fn handle_openai_conn(
                     }
                     let _ = stream.flush();
                 }
-                TokEvent::Done { finish_reason, prompt_tokens, completion_tokens, reasoning_tokens, think_budget_forced: _ } => {
+                TokEvent::Done { finish_reason, prompt_tokens, completion_tokens, reasoning_tokens, think_budget_forced: _, spec_stats } => {
                     if is_chat {
                         let mut revs = Vec::new();
                         router.flush(&mut revs);
@@ -1174,15 +1221,18 @@ pub fn handle_openai_conn(
                     } else {
                         finish_reason
                     };
+                    let mean_acc = spec_stats.mean_accept();
                     let done_chunk = if is_chat {
                         format!(
-                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}\n\ndata: [DONE]\n\n",
-                            req_id, created, json_escape(model_name), eff_fr, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, reasoning_tokens
+                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}},\"spec_steps\":{},\"spec_emitted_tokens\":{},\"spec_mean_accept\":{:.3}}}}}\n\ndata: [DONE]\n\n",
+                            req_id, created, json_escape(model_name), eff_fr, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, reasoning_tokens,
+                            spec_stats.spec_steps, spec_stats.spec_emitted_tokens, mean_acc
                         )
                     } else {
                         format!(
-                            "data: {{\"id\":\"{}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}\n\ndata: [DONE]\n\n",
-                            req_id, created, json_escape(model_name), eff_fr, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, reasoning_tokens
+                            "data: {{\"id\":\"{}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}},\"spec_steps\":{},\"spec_emitted_tokens\":{},\"spec_mean_accept\":{:.3}}}}}\n\ndata: [DONE]\n\n",
+                            req_id, created, json_escape(model_name), eff_fr, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, reasoning_tokens,
+                            spec_stats.spec_steps, spec_stats.spec_emitted_tokens, mean_acc
                         )
                     };
                     let _ = stream.write_all(done_chunk.as_bytes());
@@ -1201,6 +1251,7 @@ pub fn handle_openai_conn(
         let mut ct = 0usize;
         let mut rt = 0usize;
         let mut think_forced = false;
+        let mut final_spec = SpecStats::default();
         while let Ok(ev) = rx.recv() {
             match ev {
                 TokEvent::Delta(d) => {
@@ -1218,8 +1269,8 @@ pub fn handle_openai_conn(
                         raw_acc.push_str(&d);
                     }
                 }
-                TokEvent::Done { finish_reason, prompt_tokens, completion_tokens, reasoning_tokens, think_budget_forced } => {
-                    fr = finish_reason; pt = prompt_tokens; ct = completion_tokens; rt = reasoning_tokens; think_forced = think_budget_forced;
+                TokEvent::Done { finish_reason, prompt_tokens, completion_tokens, reasoning_tokens, think_budget_forced, spec_stats } => {
+                    fr = finish_reason; pt = prompt_tokens; ct = completion_tokens; rt = reasoning_tokens; think_forced = think_budget_forced; final_spec = spec_stats;
                     if is_chat {
                         let mut revs = Vec::new();
                         router.flush(&mut revs);
@@ -1265,17 +1316,22 @@ pub fn handle_openai_conn(
                 msg_fields.push(format!("\"tool_calls\":[{}]", tc_json.join(",")));
             }
             format!(
-                "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{{}}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
-                req_id, created, json_escape(model_name), msg_fields.join(","), eff_fr, pt, ct, pt + ct, rt
+                "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{{}}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}},\"spec_steps\":{},\"spec_emitted_tokens\":{},\"spec_mean_accept\":{:.3}}}}}",
+                req_id, created, json_escape(model_name), msg_fields.join(","), eff_fr, pt, ct, pt + ct, rt,
+                final_spec.spec_steps, final_spec.spec_emitted_tokens, final_spec.mean_accept()
             )
         } else {
             format!(
-                "{{\"id\":\"{}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"{}\",\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
-                req_id, created, json_escape(model_name), json_escape(&raw_acc), eff_fr, pt, ct, pt + ct, rt
+                "{{\"id\":\"{}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"{}\",\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}},\"spec_steps\":{},\"spec_emitted_tokens\":{},\"spec_mean_accept\":{:.3}}}}}",
+                req_id, created, json_escape(model_name), json_escape(&raw_acc), eff_fr, pt, ct, pt + ct, rt,
+                final_spec.spec_steps, final_spec.spec_emitted_tokens, final_spec.mean_accept()
             )
         };
         base_resp_headers.push(("X-Lucy-Think-Tokens".to_string(), rt.to_string()));
         base_resp_headers.push(("X-Lucy-Think-Forced".to_string(), if think_forced { "1".to_string() } else { "0".to_string() }));
+        base_resp_headers.push(("X-Lucy-Spec-Mean-Accept".to_string(), format!("{:.3}", final_spec.mean_accept())));
+        base_resp_headers.push(("X-Lucy-Spec-Steps".to_string(), final_spec.spec_steps.to_string()));
+        base_resp_headers.push(("X-Lucy-Spec-Emitted".to_string(), final_spec.spec_emitted_tokens.to_string()));
         write_http_resp_with_headers(&mut stream, "200 OK", "application/json", &base_resp_headers, &body);
     }
     Ok(())
@@ -1428,7 +1484,7 @@ mod tests {
         let mut q = VecDeque::new();
         let mk = |id: i64, prio: i32| {
             let (tx, _rx) = mpsc::channel();
-            ServeReq { prompt_ids: vec![id], max_new: 8, enable_thinking: false, thinking_token_budget: None, stop_strs: vec![], sampling: SamplingParams::default(), priority: prio, tx }
+            ServeReq { prompt_ids: vec![id], max_new: 8, enable_thinking: false, thinking_token_budget: None, stop_strs: vec![], sampling: SamplingParams::default(), priority: prio, json_schema_guide: None, tx }
         };
         push_req_by_priority(&mut q, mk(1, 0));
         push_req_by_priority(&mut q, mk(2, 10));
@@ -1492,5 +1548,18 @@ mod spec_sampling_tests {
         }
         assert_eq!(*counts.get(&80).unwrap_or(&0), 0, "out-of-support draft token must never be emitted");
         assert!(tv < 0.01, "TV distance too large: {}", tv);
+    }
+
+    #[test]
+    fn spec_stats_mean_accept_tracks_steps_and_decode_fallback() {
+        let mut st = SpecStats::default();
+        assert_eq!(st.mean_accept(), 0.0);
+        st.record_decode_step();
+        assert!((st.mean_accept() - 1.0).abs() < 1e-9);
+        st.record_spec_step(5);
+        st.record_spec_step(9);
+        assert_eq!(st.spec_steps, 2);
+        assert_eq!(st.spec_emitted_tokens, 14);
+        assert!((st.mean_accept() - 7.0).abs() < 1e-9);
     }
 }

@@ -1,5 +1,7 @@
 /cuda/build/
 /rust/target/
+__pycache__/
+*.pyc
 *.so
 *.o
 *.ptx

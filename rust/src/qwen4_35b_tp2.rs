@@ -394,7 +394,8 @@ mod cuda_impl {
     use std::ffi::c_void;
     use std::sync::{Arc, Barrier};
     use std::time::Instant;
-    use crate::serve_http::{build_candidate_dist, handle_openai_conn, sample_from_candidates, sample_from_dist, splitmix64, verify_speculative_sampling, SamplingParams, ServeReq, TokEvent};
+    use crate::serve_http::{build_candidate_dist, handle_openai_conn, sample_from_candidates, sample_from_dist, splitmix64, verify_speculative_sampling, SamplingParams, ServeReq, SpecStats, TokEvent};
+    use crate::json_guided::{JsonGuideState, VocabGuideIndex};
     use crate::think_budget::{clamp_room, ThinkBudget, ThinkMarkers};
     use crate::speculative::{verify_topk_sequence, RelaxConfig};
     #[derive(Clone)]
@@ -433,6 +434,7 @@ mod cuda_impl {
             max_k: usize,
             sampling: SamplingParams,
             draft_seed: u64,
+            guided: bool,
         },
         DecodeMtpBatch {
             slots: Vec<i32>,
@@ -458,6 +460,11 @@ mod cuda_impl {
         fn v100_sm70_stream_create(out: *mut *mut c_void) -> i32;
         fn v100_sm70_stream_destroy(st: *mut c_void) -> i32;
         fn v100_sm70_stream_sync(st: *mut c_void) -> i32;
+        fn v100_sm70_event_create(out: *mut *mut c_void) -> i32;
+        fn v100_sm70_event_destroy(ev: *mut c_void) -> i32;
+        fn v100_sm70_event_record(ev: *mut c_void, st: *mut c_void) -> i32;
+        fn v100_sm70_event_query(ev: *mut c_void) -> i32;
+        fn v100_sm70_stream_wait_event(st: *mut c_void, ev: *mut c_void) -> i32;
         fn v100_sm70_malloc(out: *mut *mut c_void, bytes: usize) -> i32;
         fn v100_sm70_free(p: *mut c_void) -> i32;
         fn v100_sm70_memset_zero(p: *mut c_void, bytes: usize, st: *mut c_void) -> i32;
@@ -540,6 +547,7 @@ mod cuda_impl {
         fn v100_sm70_awq_g32_dequant_fast_nk_f16(qw: *const u32, qz: *const u32, sc: *const c_void, out: *mut c_void, k: i32, n: i32, st: *mut c_void) -> i32;
         fn v100_sm70_scatter_add_weighted_f32(src: *const c_void, idx: *const i32, w: *const f32, y32: *mut f32, me: i32, dim: i32, st: *mut c_void) -> i32;
         fn v100_sm70_f32_to_f16(src: *const f32, dst: *mut c_void, n: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_add_f32_pair_to_f16(a: *const f32, b: *const f32, dst: *mut c_void, n: i32, st: *mut c_void) -> i32;
         fn v100_sm70_gdn_conv1d_silu_prefill_2d_f16(qi: *const c_void, cs: *mut c_void, cw: *const c_void, qo: *mut c_void, s: i32, c: i32, st: *mut c_void) -> i32;
         fn v100_sm70_q4_graph_destroy(exec: *mut c_void) -> i32;
         fn v100_sm70_mem_free_mb() -> i32;
@@ -557,6 +565,7 @@ mod cuda_impl {
         fn v100_sm70_qwen35_gqa_prep_kv_slots_paged_q8(qp: *const c_void, kp: *const c_void, vp: *const c_void, qn: *const c_void, kn: *const c_void, qo: *mut c_void, go: *mut c_void, kc: *mut c_void, vc: *mut c_void, ks: *mut c_void, vs: *mut c_void, pt: *const i32, slots: *const i32, pos: *const i32, b: i32, max_pages_per_slot: i32, nqh: i32, nkvh: i32, hd: i32, rdim: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
         fn v100_sm70_qwen35_gqa_decode_gated_slots_paged_q8(q: *const c_void, g: *const c_void, kc: *const c_void, vc: *const c_void, ks: *const c_void, vs: *const c_void, pt: *const i32, slots: *const i32, pos: *const i32, out: *mut c_void, b: i32, max_pages_per_slot: i32, nqh: i32, nkvh: i32, hd: i32, scale: f32, st: *mut c_void) -> i32;
         fn v100_sm70_p2p128_hc_inject_2048_smallm_graph(hyper_io: *mut c_void, inject_raw: *const c_void, ps0: *const *mut c_void, ps1: *const *mut c_void, lf: *mut u32, pf: *const *mut u32, pdf: *const *mut u32, d_ar_seq: *mut u32, m: i32, bank: i32, rank: i32, ws: i32, st: *mut c_void) -> i32;
+        fn v100_sm70_p2p128_hc_inject_2048_vram_graph(hyper_io: *mut c_void, inject_raw: *const c_void, local_vram: *const c_void, ps0: *const *mut c_void, ps1: *const *mut c_void, lf: *mut u32, pf: *const *mut u32, pdf: *const *mut u32, d_ar_seq: *mut u32, m: i32, bank: i32, cyclic_slot: i32, rank: i32, ws: i32, st: *mut c_void) -> i32;
         fn v100_sm70_bmtp_gather_rows_f16(src: *const c_void, row_ids: *const i32, dst: *mut c_void, b: i32, dim: i32, st: *mut c_void) -> i32;
         fn v100_sm70_bmtp_scatter_accept_hyper_f16(verify_hyper: *const c_void, slot_ids_c: *const i32, keep_k: *const i32, dst_last_hyper_slots: *mut c_void, c: i32, vm: i32, dim: i32, st: *mut c_void) -> i32;
         fn v100_sm70_qwen35_gqa_prep_kv_slots_f16(qp: *const c_void, kp: *const c_void, vp: *const c_void, qn: *const c_void, kn: *const c_void, qo: *mut c_void, go: *mut c_void, kc: *mut c_void, vc: *mut c_void, slot_ids: *const i32, pos_arr: *const i32, b: i32, max_seq: i32, nqh: i32, nkvh: i32, hd: i32, rdim: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
@@ -742,7 +751,7 @@ mod cuda_impl {
     }
 
     #[derive(Clone, Copy)]
-    struct P2pRing { s0: [usize; 2], s1: [usize; 2], flags: [usize; 2], done_flags: [usize; 2] }
+    struct P2pRing { s0: [usize; 4], s1: [usize; 4], flags: [usize; 4], done_flags: [usize; 4] }
 
     pub fn run_q35_tp2_mtp_generate(model_dir: &str, k_draft: usize, max_new_tokens: usize) -> Result<(), String> {
         let devs: [i32; 2] = std::env::var("LUCY_DEVS").ok().and_then(|v| {
@@ -757,7 +766,7 @@ mod cuda_impl {
         unsafe { v100_sm70_set_ddio_mode(1); }
         println!("[Lucy Qwen4-35B TP2] GPU {:?} DDIO Zero-Copy Pinned AllReduce 활성화", devs);
         let max_m: usize = (1 + k_draft).max(8);
-        let mut s0 = [0usize; 2]; let mut s1 = [0usize; 2]; let mut fl = [0usize; 2]; let mut df = [0usize; 2];
+        let mut s0 = [0usize; 4]; let mut s1 = [0usize; 4]; let mut fl = [0usize; 4]; let mut df = [0usize; 4];
         for r in 0..2 {
             unsafe { v100_sm70_set_device(devs[r]); }
             s0[r] = unsafe { v100_sm70_alloc_zero_copy(max_m * H * 2) } as usize;
@@ -936,6 +945,8 @@ mod cuda_impl {
                 let d_hc_inj = dev_alloc(max_m * HC * 2)?;
                 let d_mixed = dev_alloc(max_m * H * 2)?;
                 let d_ar_out = dev_alloc(max_m * H * 2)?;
+                let d_ar_vram0 = dev_alloc(max_m * H * 2)?;
+                let d_ar_vram1 = dev_alloc(max_m * H * 2)?;
                 let d_ple_emb = dev_alloc(max_m * H * 2)?;
                 let d_ple_k = dev_alloc(max_m * HC_H * 2)?;
                 let d_ple_kn = dev_alloc(max_m * HC_H * 2)?;
@@ -1015,7 +1026,7 @@ mod cuda_impl {
                     v100_sm70_stream_sync(st);
                 }
                 let mut ar_step: u32 = 1;
-                let cur_ar_src = |step: u32| -> *mut c_void { if (step & 1) == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void } };
+                let cur_ar_src = |step: u32| -> *mut c_void { if (step & 1) == 0 { d_ar_vram0 } else { d_ar_vram1 } };
                 let do_allreduce = |m: i32, step: u32| unsafe {
                     let src = cur_ar_src(step);
                     v100_sm70_nvlink_allreduce_p2p128_f16(
@@ -1217,8 +1228,8 @@ mod cuda_impl {
                 if vm <= 8 {
                     let bank0 = (ar_step & 1) as i32;
                     let bank1 = ((ar_step + 1) & 1) as i32;
-                    let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
-                    let ar_buf1 = if bank1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                    let ar_buf0 = if bank0 == 0 { d_ar_vram0 } else { d_ar_vram1 };
+                    let ar_buf1 = if bank1 == 0 { d_ar_vram0 } else { d_ar_vram1 };
                     unsafe {
                         v100_sm70_stream_sync(st);
                         assert_eq!(v100_sm70_q4_graph_begin_capture(st), 0);
@@ -1270,9 +1281,9 @@ mod cuda_impl {
                                     qi += 1;
                                 }
                             }
-                            v100_sm70_p2p128_hc_inject_2048_smallm_graph(
-                                d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_var_seq, vmi, bank0, r as i32, 2, st,
+                            v100_sm70_p2p128_hc_inject_2048_vram_graph(
+                                d_hyper, d_hc_inj, ar_buf0, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_var_seq, vmi, bank0, ((l & 1) * 2) as i32, r as i32, 2, st,
                             );
                             run_hc_mix_w8(&lg.mlp_hc, vmi, true);
                             v100_sm70_w8a16_linear_f16(d_mixed, lg.moe.router.i8p, lg.moe.router.sc, d_router, vmi, NUM_EXPERTS as i32, H as i32, st);
@@ -1284,9 +1295,9 @@ mod cuda_impl {
                             v100_sm70_w8a16_shared_gate_up_swiglu_multim_f16(d_mixed, lg.moe.sh_gate.i8p, lg.moe.sh_gate.sc, lg.moe.sh_up.i8p, lg.moe.sh_up.sc, d_sh_g, vmi, SHARED_INTER_RANK as i32, H as i32, st);
                             v100_sm70_f16_linear_f16(d_mixed, lg.moe.sh_gate_scalar, d_sh_gs, vmi, 1, H as i32, st);
                             v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, lg.moe.sh_down.i8p, lg.moe.sh_down.sc, d_sh_gs, ar_buf1, vmi, H as i32, SHARED_INTER_RANK as i32, st);
-                            v100_sm70_p2p128_hc_inject_2048_smallm_graph(
-                                d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_var_seq, vmi, bank1, r as i32, 2, st,
+                            v100_sm70_p2p128_hc_inject_2048_vram_graph(
+                                d_hyper, d_hc_inj, ar_buf1, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_var_seq, vmi, bank1, ((l & 1) * 2 + 1) as i32, r as i32, 2, st,
                             );
                         }
                         if vm > 1 { v100_sm70_memcpy_d2d(d_verify_hyper, d_hyper, vm * HC_H * 2, st); }
@@ -1476,6 +1487,17 @@ mod cuda_impl {
         run_q35_serve_impl(model_dir, &devs, bind_addr, model_name, max_slots, max_seq)
     }
 
+    pub fn run_q35_tp4_serve(
+        model_dir: &str,
+        devs: [i32; 4],
+        bind_addr: &str,
+        model_name: &str,
+        max_slots: usize,
+        max_seq: usize,
+    ) -> Result<(), String> {
+        run_q35_serve_impl(model_dir, &devs, bind_addr, model_name, max_slots, max_seq)
+    }
+
     fn run_q35_serve_impl(
         model_dir: &str,
         devs: &[i32],
@@ -1485,8 +1507,8 @@ mod cuda_impl {
         max_seq: usize,
     ) -> Result<(), String> {
         let tp_size: usize = devs.len();
-        if tp_size != 1 && tp_size != 2 {
-            return Err(format!("unsupported tp_size={} (expected 1 or 2)", tp_size));
+        if tp_size != 1 && tp_size != 2 && tp_size != 4 {
+            return Err(format!("unsupported tp_size={} (expected 1, 2, or 4)", tp_size));
         }
         let experts_per_rank: usize = NUM_EXPERTS / tp_size;
         let shared_inter_rank: usize = SHARED_INTER / tp_size;
@@ -1495,7 +1517,7 @@ mod cuda_impl {
         let gdn_conv_ch_rank: usize = 8192 / tp_size;
         let gdn_z_rank: usize = 4096 / tp_size;
         let gqa_nqh_rank: usize = 16 / tp_size;
-        let gqa_nkvh_rank: usize = 2 / tp_size;
+        let gqa_nkvh_rank: usize = if tp_size >= 2 { 1 } else { 2 };
         let gdn_qk_rank: usize = gdn_nkh_rank * 128;
         let gdn_v_rank: usize = gdn_nvh_rank * 128;
         use std::collections::VecDeque;
@@ -1507,6 +1529,7 @@ mod cuda_impl {
         let t_load = Instant::now();
         let map = Arc::new(index_model_dir(dir)?);
         let tok = Arc::new(BpeTokenizer::from_tokenizer_json_file(dir.join("tokenizer.json").to_str().unwrap())?);
+        let vocab_guide = Arc::new(VocabGuideIndex::from_tokenizer(&tok, EOS_ID as i32, &[248046]));
         let ple_host = Arc::new(HostPleTable35::load(&map)?);
         let fitq_dense_on = std::env::var("LUCY_FITQ_DENSE").map(|v| v != "0").unwrap_or(true);
         let fitq_dir_top = std::env::var("LUCY_FITQ_GGUF_DIR").ok().filter(|v| !v.is_empty());
@@ -1529,16 +1552,23 @@ mod cuda_impl {
             true
         } else {
             !force_ddio && !compiled_ddio && unsafe {
-                v100_sm70_enable_peer_access(devs[0], devs[1]) == 0
-                    && v100_sm70_enable_peer_access(devs[1], devs[0]) == 0
+                let mut ok = true;
+                for i in 0..tp_size {
+                    for j in 0..tp_size {
+                        if i != j && v100_sm70_enable_peer_access(devs[i], devs[j]) != 0 {
+                            ok = false;
+                        }
+                    }
+                }
+                ok
             }
         };
         if tp_size > 1 {
             unsafe { v100_sm70_set_ddio_mode(if use_p2p { 0 } else { 1 }); }
             if use_p2p {
-                println!("[Lucy Qwen4-35B TP2 Serve] GPU {:?} NVLink/P2P VRAM AllReduce enabled", devs);
+                println!("[Lucy Qwen4-35B TP{} Serve] GPU {:?} NVLink/P2P VRAM AllReduce enabled", tp_size, devs);
             } else {
-                println!("[Lucy Qwen4-35B TP2 Serve] GPU {:?} PCIe DDIO Zero-Copy Pinned AllReduce enabled", devs);
+                println!("[Lucy Qwen4-35B TP{} Serve] GPU {:?} PCIe DDIO Zero-Copy Pinned AllReduce enabled", tp_size, devs);
             }
         } else {
             println!("[Lucy Qwen4-35B TP1 Serve] Single-GPU mode on GPU {} (zero-sync AllReduce bypass)", devs[0]);
@@ -1557,11 +1587,24 @@ mod cuda_impl {
             experts_per_rank * (2 * (MOE_INTER * (H / 8) * 4 + MOE_INTER * (H / 128) * 2) + (H * (MOE_INTER / 8) * 4 + H * (MOE_INTER / 128) * 2))
         };
         let moe_layer_gb = (moe_layer_bytes_est as f64) / (1024.0 * 1024.0 * 1024.0);
-        let dflash2_on_top = std::env::var("LUCY_DFLASH2_DIR").ok().or_else(|| std::env::var("LUCY_DMTP_DIR").ok()).filter(|v| !v.is_empty()).is_some();
         let mtp_env_explicit = std::env::var("LUCY_SERVE_MTP_K").ok().and_then(|v| v.trim().parse::<usize>().ok());
-        let base_non_moe_gb = (if tp_size == 1 { 4.2 } else { 3.0 })
-            + (if dflash2_on_top { 1.0 } else { 0.0 });
-        let full_model_vram_gb = base_non_moe_gb + (if mtp_env_explicit.unwrap_or(3) > 0 { if tp_size == 1 { 0.7 } else { 0.45 } } else { 0.0 }) + (NUM_LAYERS as f64) * moe_layer_gb;
+        let spec_disabled_by_env = mtp_env_explicit == Some(0);
+        let dflash2_dir: Option<String> = if spec_disabled_by_env {
+            None
+        } else {
+            std::env::var("LUCY_DFLASH2_DIR").ok().or_else(|| std::env::var("LUCY_DMTP_DIR").ok()).filter(|v| !v.is_empty())
+        };
+        let use_dflash2 = dflash2_dir.is_some();
+        let df_map: Option<Arc<HashMap<String, TensorLoc>>> = if let Some(ref dd) = dflash2_dir {
+            Some(Arc::new(index_model_dir(std::path::Path::new(dd))?))
+        } else { None };
+        let df_has_t1 = df_map.as_ref().map(|dm| dm.contains_key("mtp_prefix_conditioner.linear_fc.weight")).unwrap_or(false);
+        let pure_dflash2 = use_dflash2 && !df_has_t1;
+        let base_non_moe_gb = (if tp_size == 1 { 4.2 } else if tp_size == 2 { 2.3 } else { 1.8 })
+            + (if use_dflash2 { 0.85 } else { 0.0 });
+        let mtp_gb_unit = if tp_size == 1 { 0.7 } else if tp_size == 2 { 0.45 } else { 0.30 };
+        let full_needs_mtp_w = (!pure_dflash2 && mtp_env_explicit.unwrap_or(3) > 0) || (use_dflash2 && df_has_t1);
+        let full_model_vram_gb = base_non_moe_gb + (if full_needs_mtp_w { mtp_gb_unit } else { 0.0 }) + (NUM_LAYERS as f64) * moe_layer_gb;
         let full_fits_vram = vram_gb.map(|v| v >= full_model_vram_gb + 1.5).unwrap_or(true);
         let kv_pool_gb: f64 = if let Ok(v) = std::env::var("LUCY_KV_POOL_GB") {
             v.trim().parse::<f64>().unwrap_or(7.5).max(0.1)
@@ -1571,30 +1614,77 @@ mod cuda_impl {
             let v = vram_gb.unwrap_or(16.0);
             if v >= 22.0 { 2.0 } else if v >= 14.0 { 1.0 } else { 0.5 }
         };
-        let gpu_moe_layers: usize = match std::env::var("LUCY_GPU_MOE_LAYERS") {
+        let explicit_gpu_moe_layers: Option<usize> = match std::env::var("LUCY_GPU_MOE_LAYERS") {
             Ok(s) if !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto") => {
-                s.trim().parse::<usize>().unwrap_or(NUM_LAYERS).min(NUM_LAYERS)
+                Some(s.trim().parse::<usize>().unwrap_or(NUM_LAYERS).min(NUM_LAYERS))
             }
-            _ => {
-                if let Some(v) = vram_gb {
-                    let mtp_extra = if mtp_env_explicit.unwrap_or(if full_fits_vram { 3 } else { 0 }) > 0 {
-                        if tp_size == 1 { 0.7 } else { 0.45 }
-                    } else { 0.0 };
-                    let avail_for_moe = v - base_non_moe_gb - mtp_extra - kv_pool_gb - 1.2;
-                    if avail_for_moe <= 0.0 { 0 } else { ((avail_for_moe / moe_layer_gb).floor() as usize).min(NUM_LAYERS) }
-                } else {
-                    NUM_LAYERS
-                }
-            }
+            _ => None,
         };
-        let offload_moe_layers = NUM_LAYERS.saturating_sub(gpu_moe_layers);
-        let default_mtp_k: usize = if offload_moe_layers > 0 { 0 } else { 3 };
-        println!(
-            "[Lucy Qwen4-35B TP{} Serve] GPU {:?} (cc {}.{}, VRAM={:.1} GiB) | MoE GPU={}/{} HostRAM={} ({:.0} MiB/L) | KV={:.1} GiB",
-            tp_size, devs, cc_maj, cc_min, vram_gb.unwrap_or(0.0),
-            gpu_moe_layers, NUM_LAYERS, offload_moe_layers, moe_layer_gb * 1024.0, kv_pool_gb
+        let moe_cache_mode = crate::moe_cache::MoeCacheMode::from_env();
+        let explicit_cache_slots: Option<usize> = std::env::var("LUCY_MOE_CACHE_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let explicit_cache_gb: Option<f64> = std::env::var("LUCY_MOE_CACHE_GB")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok());
+        let mtp_extra_est = if (use_dflash2 && df_has_t1)
+            || (!pure_dflash2 && mtp_env_explicit.unwrap_or(if full_fits_vram { 3 } else { 0 }) > 0)
+        {
+            mtp_gb_unit
+        } else {
+            0.0
+        };
+        let avail_for_moe_gb = match vram_gb {
+            Some(v) => {
+                let safety_gb = if v <= 10.0 || tp_size >= 2 { 0.8 } else { 1.2 };
+                (v - base_non_moe_gb - mtp_extra_est - kv_pool_gb - safety_gb).max(0.0)
+            }
+            None => (NUM_LAYERS as f64) * moe_layer_gb + 1.0,
+        };
+        let moe_plan = crate::moe_cache::plan_moe_vram_layout(
+            NUM_LAYERS,
+            experts_per_rank,
+            moe_layer_bytes_est,
+            tp_size,
+            avail_for_moe_gb,
+            explicit_gpu_moe_layers,
+            moe_cache_mode,
+            explicit_cache_slots,
+            explicit_cache_gb,
         );
-        let mut s0 = [0usize; 2]; let mut s1 = [0usize; 2]; let mut fl = [0usize; 2]; let mut df = [0usize; 2];
+        let gpu_moe_layers = moe_plan.gpu_moe_layers;
+        let offload_moe_layers = moe_plan.host_moe_layers;
+        let cache_slots_per_layer = moe_plan.cache_slots_per_layer;
+        let default_mtp_k: usize = if offload_moe_layers > 0 { 0 } else { 3 };
+        let eff_mtp_k_top = mtp_env_explicit.unwrap_or(default_mtp_k);
+        let mtp_weights_loaded_top = (eff_mtp_k_top > 0 && !pure_dflash2) || (use_dflash2 && df_has_t1);
+        let cpu_cold_mode = crate::moe_cpu_simd::CpuColdMode::from_env();
+        let use_cpu_cold_moe = cpu_cold_mode.is_enabled(vram_gb, offload_moe_layers)
+            && fitq_dir_top.is_some()
+            && lvq_file_top.is_none();
+        let cpu_moe_threads_per_rank = if use_cpu_cold_moe {
+            (crate::moe_cpu_simd::resolve_cpu_moe_threads() / tp_size).max(1)
+        } else {
+            0
+        };
+        let cpu_min_cold = crate::moe_cpu_simd::resolve_cpu_min_cold(vram_gb);
+        let cpu_promote_hits = crate::moe_cpu_simd::resolve_cpu_promote_hits();
+        let cpu_simd_tier = crate::moe_cpu_simd::CpuSimdTier::detect();
+        println!(
+            "[Lucy Qwen4-35B TP{} Serve] GPU {:?} (cc {}.{}, VRAM={:.1} GiB) | MoE GPU={}/{} HostRAM={} ({:.0} MiB/L) | ExpertLRU={}/{}/L ({:.1} GiB) | KV={:.1} GiB | Drafter={} (mtp_w={})",
+            tp_size, devs, cc_maj, cc_min, vram_gb.unwrap_or(0.0),
+            gpu_moe_layers, NUM_LAYERS, offload_moe_layers, moe_layer_gb * 1024.0,
+            cache_slots_per_layer, experts_per_rank, moe_plan.est_cache_vram_gb, kv_pool_gb,
+            if pure_dflash2 { "pure_dflash2" } else if use_dflash2 { "dflash2+mtp" } else { "off" },
+            if mtp_weights_loaded_top { "on" } else { "skip" }
+        );
+        if use_cpu_cold_moe {
+            println!(
+                "[Lucy Qwen4-35B TP{} Serve] Stage2 CPU-Cold MoE: tier={} threads={}/rank min_cold={} promote_hits={}",
+                tp_size, cpu_simd_tier.as_str(), cpu_moe_threads_per_rank, cpu_min_cold, cpu_promote_hits
+            );
+        }
+        let mut s0 = [0usize; 4]; let mut s1 = [0usize; 4]; let mut fl = [0usize; 4]; let mut df = [0usize; 4];
         for r in 0..tp_size {
             unsafe { v100_sm70_set_device(devs[r]); }
             if use_p2p {
@@ -1615,11 +1705,11 @@ mod cuda_impl {
         }
         let ring = P2pRing { s0, s1, flags: fl, done_flags: df };
         let bar = Arc::new(Barrier::new(tp_size));
-        let argmax_slots: Arc<Vec<[AtomicU64; 2]>> = Arc::new(
-            (0..max_slots.max(128)).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect()
+        let argmax_slots: Arc<Vec<[AtomicU64; 4]>> = Arc::new(
+            (0..max_slots.max(256)).map(|_| std::array::from_fn(|_| AtomicU64::new(0))).collect()
         );
-        let topk_slots: Arc<Vec<[[AtomicU64; 16]; 2]>> = Arc::new(
-            (0..max_slots.max(128)).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)))).collect()
+        let topk_slots: Arc<Vec<[[AtomicU64; 16]; 4]>> = Arc::new(
+            (0..max_slots.max(256)).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)))).collect()
         );
         let spec_accept_slots: Arc<Vec<AtomicU64>> = Arc::new(
             (0..max_slots.max(32)).map(|_| AtomicU64::new(0)).collect()
@@ -1665,10 +1755,12 @@ mod cuda_impl {
                 quant: quant_tag,
                 gpu_moe_layers,
                 host_moe_layers: offload_moe_layers,
+                expert_cache_slots_per_layer: cache_slots_per_layer,
                 kv_pool_gb,
                 ram_prefix_gb: prefix_cfg.capacity_gb(),
                 drafter: drafter_tag,
-                mtp_k: mtp_env_explicit.unwrap_or(default_mtp_k),
+                mtp_k: eff_mtp_k_top,
+                mtp_weights_loaded: mtp_weights_loaded_top,
                 max_slots,
                 max_seq,
             };
@@ -1700,17 +1792,15 @@ mod cuda_impl {
         let model_owned = model_name.to_string();
 
         let mut handles = Vec::with_capacity(4);
-        let dflash2_dir: Option<String> = std::env::var("LUCY_DFLASH2_DIR").ok().or_else(|| std::env::var("LUCY_DMTP_DIR").ok()).filter(|v| !v.is_empty());
-        let use_dflash2 = dflash2_dir.is_some();
-        let df_map: Option<Arc<HashMap<String, TensorLoc>>> = if let Some(ref dd) = dflash2_dir { Some(Arc::new(index_model_dir(std::path::Path::new(dd))?)) } else { None };
         let df_drafts_shared: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
         let df_draft_dists_shared: Arc<Mutex<Vec<Vec<(i32, f32)>>>> = Arc::new(Mutex::new(Vec::new()));
         let bdf_drafts_shared: Arc<Mutex<Vec<Vec<i64>>>> = Arc::new(Mutex::new(vec![Vec::new(); max_slots.max(32)]));
         let bdf_draft_dists_shared: Arc<Mutex<Vec<Vec<Vec<(i32, f32)>>>>> = Arc::new(Mutex::new(vec![Vec::new(); max_slots.max(32)]));
-        let graph_cap_flags: Arc<[std::sync::atomic::AtomicU32; 2]> = Arc::new([std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]);
+        let graph_cap_flags: Arc<[std::sync::atomic::AtomicU32; 4]> = Arc::new(std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0)));
         for r in 0..tp_size {
             let map = Arc::clone(&map);
             let tok = Arc::clone(&tok);
+            let vocab_guide = Arc::clone(&vocab_guide);
             let ple_host = Arc::clone(&ple_host);
             let embed_host = Arc::clone(&embed_host);
             let bar = Arc::clone(&bar);
@@ -1831,10 +1921,11 @@ mod cuda_impl {
                             fitq_idx.as_ref().unwrap().read_q8_0_as_f16(&format!("blk.{}.attn_output.weight", l))?
                         } else { read_linear_f16(&map, &format!("{}.self_attn.o_proj", p))? };
                         let kv_rows = gqa_nkvh_rank * GQA_HD;
+                        let kv_start_row = (if tp_size == 4 { r / 2 } else { r * gqa_nkvh_rank }) * GQA_HD;
                         SrvW8Attn::Gqa(SrvW8Gqa {
                             q_proj: upload_w8a16(&slice_rows_u16(&qp_full, H, r * (gqa_nqh_rank * GQA_HD * 2), gqa_nqh_rank * GQA_HD * 2), gqa_nqh_rank * GQA_HD * 2, H, st)?,
-                            k_proj: upload_w8a16(&slice_rows_u16(&kp_full, H, r * kv_rows, kv_rows), kv_rows, H, st)?,
-                            v_proj: upload_w8a16(&slice_rows_u16(&vp_full, H, r * kv_rows, kv_rows), kv_rows, H, st)?,
+                            k_proj: upload_w8a16(&slice_rows_u16(&kp_full, H, kv_start_row, kv_rows), kv_rows, H, st)?,
+                            v_proj: upload_w8a16(&slice_rows_u16(&vp_full, H, kv_start_row, kv_rows), kv_rows, H, st)?,
                             o_proj: upload_w8a16(&slice_cols_u16(&op_full, H, 16 * GQA_HD, r * (gqa_nqh_rank * GQA_HD), gqa_nqh_rank * GQA_HD), H, gqa_nqh_rank * GQA_HD, st)?,
                             q_norm: upload_u16(&read_f16_u16_vec(&map, &format!("{}.self_attn.q_norm.weight", p))?, st)?,
                             k_norm: upload_u16(&read_f16_u16_vec(&map, &format!("{}.self_attn.k_norm.weight", p))?, st)?,
@@ -2164,7 +2255,7 @@ mod cuda_impl {
                 let mut df_slot_ctx_end: Vec<usize> = vec![0; max_slots];
                 let df_b_model: usize = df_state.as_ref().map(|d| d.block_size).unwrap_or(8);
                 let df_k_model: usize = df_b_model.saturating_sub(1);
-                let df_trunc_blk: bool = std::env::var("LUCY_DF_TRUNC_BLK").map(|v| v == "1").unwrap_or(false);
+                let df_trunc_blk: bool = std::env::var("LUCY_DF_TRUNC_BLK").ok().map(|v| v.trim() != "0").unwrap_or(df_b_model >= 16);
                 let mut bdf_graphs: std::collections::HashMap<(usize, usize, usize), Option<*mut c_void>> = std::collections::HashMap::new();
                 let mut bdf_graph_warmed: std::collections::HashMap<(usize, usize, usize), usize> = std::collections::HashMap::new();
                 let df_append_ctx_ring = |df: &DfState, tap_src: *const c_void, slots_v: &[i32], pos_v: &[i32]| {
@@ -2243,6 +2334,15 @@ mod cuda_impl {
                     }
                     v100_sm70_dflash2_topk16_mapped_f16(df.d_df_logits, df.vocab_n, df.d_vocab_map, df.d_part_v, df.d_part_i, df.d_top_v, df.d_top_i, m_pred_tot, st);
                 };
+                struct SrvVerifyScratch {
+                    d_verify_hyper: *mut c_void,
+                    d_ple_conv: *mut c_void,
+                    gdn_conv: Vec<*mut c_void>,
+                    gdn_rec: Vec<*mut f32>,
+                    saved_qkv: Vec<*mut c_void>,
+                    saved_dec: Vec<*mut f32>,
+                    saved_beta: Vec<*mut f32>,
+                }
                 struct SrvMtpWeights {
                     norm_emb: *mut c_void, norm_hid: *mut c_void, fc_emb: W8Mat, fc_hid: W8Mat,
                     attn_hc: SrvW8Hc, mlp_hc: SrvW8Hc, final_hc: SrvW8Hc,
@@ -2251,22 +2351,55 @@ mod cuda_impl {
                     gate_qw: *mut u32, gate_sc: *mut c_void, up_qw: *mut u32, up_sc: *mut c_void, down_qw: *mut u32, down_sc: *mut c_void,
                     d_e: *mut c_void, d_en: *mut c_void, d_ef: *mut c_void, d_hn: *mut c_void, d_hf: *mut c_void,
                     d_k: *mut c_void, d_v: *mut c_void, max_kv: usize,
-                    d_verify_hyper: *mut c_void, d_ple_conv: *mut c_void,
-                    gdn_conv: Vec<*mut c_void>, gdn_rec: Vec<*mut f32>,
-                    saved_qkv: Vec<*mut c_void>, saved_dec: Vec<*mut f32>, saved_beta: Vec<*mut f32>,
                 }
                 let srv_mtp_k: usize = std::env::var("LUCY_SERVE_MTP_K").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default_mtp_k).min(15);
-                let srv_mtp: Option<SrvMtpWeights> = if srv_mtp_k > 0 {
-                    let mtp_vm_alloc = (1 + srv_mtp_k).max(df_b_model).max(9);
+                let need_mtp_weights = (srv_mtp_k > 0 && !pure_dflash2) || (use_dflash2 && df_has_t1);
+                let spec_enabled = need_mtp_weights || use_dflash2;
+                let use_batch_mtp: bool = std::env::var("LUCY_BATCH_MTP").map(|v| v != "0").unwrap_or(true);
+                let use_batch_dflash2: bool = use_dflash2 && std::env::var("LUCY_BATCH_DFLASH2").map(|v| v != "0").unwrap_or(true);
+                let bmtp_max_m: usize = if offload_moe_layers > 0 { 32 } else { 128 };
+                let need_bmtp = spec_enabled && max_slots > 1 && (use_batch_mtp || use_dflash2);
+                let mtp_vm_alloc = (1 + srv_mtp_k).max(df_b_model).max(9);
+                let verify_scratch: Option<SrvVerifyScratch> = if spec_enabled {
+                    let alloc_legacy_gdn = !need_bmtp;
+                    let mut gdn_conv = Vec::new();
+                    let mut gdn_rec = Vec::new();
+                    let mut saved_qkv = Vec::new();
+                    let mut saved_dec = Vec::new();
+                    let mut saved_beta = Vec::new();
+                    let d_ple_conv = if alloc_legacy_gdn {
+                        gdn_conv.reserve(30); gdn_rec.reserve(30);
+                        saved_qkv.reserve(30); saved_dec.reserve(30); saved_beta.reserve(30);
+                        for _ in 0..30 {
+                            gdn_conv.push(dev_alloc(3 * gdn_conv_ch_rank * 2)?);
+                            gdn_rec.push(dev_alloc(gdn_nvh_rank * 128 * 128 * 4)? as *mut f32);
+                            saved_qkv.push(dev_alloc(mtp_vm_alloc * gdn_conv_ch_rank * 2)?);
+                            saved_dec.push(dev_alloc(mtp_vm_alloc * gdn_nvh_rank * 4)? as *mut f32);
+                            saved_beta.push(dev_alloc(mtp_vm_alloc * gdn_nvh_rank * 4)? as *mut f32);
+                        }
+                        dev_alloc(9 * HC_H * 2)?
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    Some(SrvVerifyScratch {
+                        d_verify_hyper: dev_alloc(mtp_vm_alloc * HC_H * 2)?,
+                        d_ple_conv,
+                        gdn_conv, gdn_rec, saved_qkv, saved_dec, saved_beta,
+                    })
+                } else {
+                    None
+                };
+                let srv_mtp: Option<SrvMtpWeights> = if need_mtp_weights {
                     let mq = read_linear_f16(&map, "mtp.layers.0.self_attn.q_proj")?;
                     let mk = read_linear_f16(&map, "mtp.layers.0.self_attn.k_proj")?;
                     let mv = read_linear_f16(&map, "mtp.layers.0.self_attn.v_proj")?;
                     let mo = read_linear_f16(&map, "mtp.layers.0.self_attn.o_proj")?;
                     let kv_rows_m = gqa_nkvh_rank * GQA_HD;
+                    let kv_start_row_m = (if tp_size == 4 { r / 2 } else { r * gqa_nkvh_rank }) * GQA_HD;
                     let mtp_gqa = SrvW8Gqa {
                         q_proj: upload_w8a16(&slice_rows_u16(&mq, H, r * (gqa_nqh_rank * GQA_HD * 2), gqa_nqh_rank * GQA_HD * 2), gqa_nqh_rank * GQA_HD * 2, H, st)?,
-                        k_proj: upload_w8a16(&slice_rows_u16(&mk, H, r * kv_rows_m, kv_rows_m), kv_rows_m, H, st)?,
-                        v_proj: upload_w8a16(&slice_rows_u16(&mv, H, r * kv_rows_m, kv_rows_m), kv_rows_m, H, st)?,
+                        k_proj: upload_w8a16(&slice_rows_u16(&mk, H, kv_start_row_m, kv_rows_m), kv_rows_m, H, st)?,
+                        v_proj: upload_w8a16(&slice_rows_u16(&mv, H, kv_start_row_m, kv_rows_m), kv_rows_m, H, st)?,
                         o_proj: upload_w8a16(&slice_cols_u16(&mo, H, 16 * GQA_HD, r * (gqa_nqh_rank * GQA_HD), gqa_nqh_rank * GQA_HD), H, gqa_nqh_rank * GQA_HD, st)?,
                         q_norm: upload_u16(&read_f16_u16_vec(&map, "mtp.layers.0.self_attn.q_norm.weight")?, st)?,
                         k_norm: upload_u16(&read_f16_u16_vec(&map, "mtp.layers.0.self_attn.k_norm.weight")?, st)?,
@@ -2280,18 +2413,6 @@ mod cuda_impl {
                     unsafe {
                         v100_sm70_memset_zero(d_k, max_kv * gqa_nkvh_rank * GQA_HD * 2, st);
                         v100_sm70_memset_zero(d_v, max_kv * gqa_nkvh_rank * GQA_HD * 2, st);
-                    }
-                    let mut gdn_conv = Vec::with_capacity(30);
-                    let mut gdn_rec = Vec::with_capacity(30);
-                    let mut saved_qkv = Vec::with_capacity(30);
-                    let mut saved_dec = Vec::with_capacity(30);
-                    let mut saved_beta = Vec::with_capacity(30);
-                    for _ in 0..30 {
-                        gdn_conv.push(dev_alloc(3 * gdn_conv_ch_rank * 2)?);
-                        gdn_rec.push(dev_alloc(gdn_nvh_rank * 128 * 128 * 4)? as *mut f32);
-                        saved_qkv.push(dev_alloc(mtp_vm_alloc * gdn_conv_ch_rank * 2)?);
-                        saved_dec.push(dev_alloc(mtp_vm_alloc * gdn_nvh_rank * 4)? as *mut f32);
-                        saved_beta.push(dev_alloc(mtp_vm_alloc * gdn_nvh_rank * 4)? as *mut f32);
                     }
                     let (mgqw, mgsc) = pack_ct_experts_w4a8_ex(&map, "mtp.layers.0.mlp.experts", e_start, experts_per_rank, "gate_proj", H, MOE_INTER, false, st)?;
                     let (muqw, musc) = pack_ct_experts_w4a8_ex(&map, "mtp.layers.0.mlp.experts", e_start, experts_per_rank, "up_proj", H, MOE_INTER, false, st)?;
@@ -2314,11 +2435,11 @@ mod cuda_impl {
                         d_e: dev_alloc(H * 2)?, d_en: dev_alloc(H * 2)?, d_ef: dev_alloc(H * 2)?,
                         d_hn: dev_alloc(HC_H * 2)?, d_hf: dev_alloc(HC_H * 2)?,
                         d_k, d_v, max_kv,
-                        d_verify_hyper: dev_alloc(mtp_vm_alloc * HC_H * 2)?,
-                        d_ple_conv: dev_alloc(9 * HC_H * 2)?,
-                        gdn_conv, gdn_rec, saved_qkv, saved_dec, saved_beta,
                     })
                 } else {
+                    if r == 0 && pure_dflash2 {
+                        eprintln!("[Lucy 35B TP{} Serve] Pure DFlash2 mode: skipped unused MTP weights (-{:.2} GiB VRAM)", tp_size, mtp_gb_unit);
+                    }
                     None
                 };
                 let d_last_hyper_slots = dev_alloc(max_slots * HC_H * 2)?;
@@ -2344,6 +2465,11 @@ mod cuda_impl {
                 let d_hc_inj = dev_alloc(chunk_cap * HC * 2)?;
                 let d_mixed = dev_alloc(chunk_cap * H * 2)?;
                 let d_ar_out = dev_alloc(chunk_cap * H * 2)?;
+                let (d_ar_vram0, d_ar_vram1) = if !use_p2p && tp_size > 1 {
+                    (dev_alloc(chunk_cap * H * 2)?, dev_alloc(chunk_cap * H * 2)?)
+                } else {
+                    (ring.s0[r] as *mut c_void, ring.s1[r] as *mut c_void)
+                };
                 let d_ple_emb = dev_alloc(chunk_cap * H * 2)?;
                 let d_ple_k = dev_alloc(chunk_cap * HC_H * 2)?;
                 let d_ple_kn = dev_alloc(chunk_cap * HC_H * 2)?;
@@ -2381,12 +2507,9 @@ mod cuda_impl {
                 let d_gath_idx = dev_alloc(chunk_cap * TOP_K * 4)? as *mut i32;
                 let d_gath_w = dev_alloc(chunk_cap * TOP_K * 4)? as *mut f32;
                 const BMTP_MAX_KV: usize = 512;
-                const BMTP_MAX_M: usize = 128;
-                let use_batch_mtp: bool = std::env::var("LUCY_BATCH_MTP").map(|v| v != "0").unwrap_or(true);
-                let use_batch_dflash2: bool = use_dflash2 && std::env::var("LUCY_BATCH_DFLASH2").map(|v| v != "0").unwrap_or(true);
                 let bdf_k_override: Option<usize> = std::env::var("LUCY_BDF_K").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v >= 1 && v <= df_k_model);
                 let bmtp_k_override: Option<usize> = std::env::var("LUCY_BATCH_MTP_K").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v >= 1 && v <= 7);
-                let logit_cap = if use_batch_mtp && srv_mtp.is_some() && max_slots > 1 { max_slots.max(BMTP_MAX_M) } else { max_slots };
+                let logit_cap = if need_bmtp { max_slots.max(bmtp_max_m) } else if spec_enabled { max_slots.max(16) } else { max_slots };
                 let d_logits = dev_alloc(logit_cap * vocab_rank * 2)?;
                 let d_arg_id = dev_alloc(logit_cap * 4)? as *mut i32;
                 let d_arg_val = dev_alloc(logit_cap * 4)? as *mut f32;
@@ -2417,23 +2540,28 @@ mod cuda_impl {
                     d_saved_dec_ptrs: *mut *const f32,
                     d_saved_beta_ptrs: *mut *const f32,
                 }
-                let bmtp_state: Option<BmtpState> = if use_batch_mtp && srv_mtp.is_some() && max_slots > 1 {
-                    let bmtp_kv_bytes = max_slots * BMTP_MAX_KV * gqa_nkvh_rank * GQA_HD * 2;
-                    let k_cache = dev_alloc(bmtp_kv_bytes)?;
-                    let v_cache = dev_alloc(bmtp_kv_bytes)?;
-                    unsafe {
-                        v100_sm70_memset_zero(k_cache, bmtp_kv_bytes, st);
-                        v100_sm70_memset_zero(v_cache, bmtp_kv_bytes, st);
-                    }
+                let bmtp_state: Option<BmtpState> = if need_bmtp {
+                    let (k_cache, v_cache) = if need_mtp_weights {
+                        let bmtp_kv_bytes = max_slots * BMTP_MAX_KV * gqa_nkvh_rank * GQA_HD * 2;
+                        let kc = dev_alloc(bmtp_kv_bytes)?;
+                        let vc = dev_alloc(bmtp_kv_bytes)?;
+                        unsafe {
+                            v100_sm70_memset_zero(kc, bmtp_kv_bytes, st);
+                            v100_sm70_memset_zero(vc, bmtp_kv_bytes, st);
+                        }
+                        (kc, vc)
+                    } else {
+                        (std::ptr::null_mut(), std::ptr::null_mut())
+                    };
                     let mut saved_qkv_in = Vec::with_capacity(30);
                     let mut saved_qkv_out = Vec::with_capacity(30);
                     let mut saved_dec = Vec::with_capacity(30);
                     let mut saved_beta = Vec::with_capacity(30);
                     for _ in 0..30 {
-                        saved_qkv_in.push(dev_alloc(BMTP_MAX_M * gdn_conv_ch_rank * 2)?);
-                        saved_qkv_out.push(dev_alloc(BMTP_MAX_M * gdn_conv_ch_rank * 2)?);
-                        saved_dec.push(dev_alloc(BMTP_MAX_M * gdn_nvh_rank * 4)? as *mut f32);
-                        saved_beta.push(dev_alloc(BMTP_MAX_M * gdn_nvh_rank * 4)? as *mut f32);
+                        saved_qkv_in.push(dev_alloc(bmtp_max_m * gdn_conv_ch_rank * 2)?);
+                        saved_qkv_out.push(dev_alloc(bmtp_max_m * gdn_conv_ch_rank * 2)?);
+                        saved_dec.push(dev_alloc(bmtp_max_m * gdn_nvh_rank * 4)? as *mut f32);
+                        saved_beta.push(dev_alloc(bmtp_max_m * gdn_nvh_rank * 4)? as *mut f32);
                     }
                     let d_saved_qkv_in_ptrs = dev_alloc(30 * 8)? as *mut *const c_void;
                     let d_saved_qkv_out_ptrs = dev_alloc(30 * 8)? as *mut *const c_void;
@@ -2451,19 +2579,19 @@ mod cuda_impl {
                     }
                     Some(BmtpState {
                         k_cache, v_cache,
-                        d_verify_hyper: dev_alloc(BMTP_MAX_M * HC_H * 2)?,
-                        d_in_h: dev_alloc(BMTP_MAX_M * HC_H * 2)?,
-                        d_e: dev_alloc(BMTP_MAX_M * H * 2)?,
-                        d_en: dev_alloc(BMTP_MAX_M * H * 2)?,
-                        d_ef: dev_alloc(BMTP_MAX_M * H * 2)?,
-                        d_hn: dev_alloc(BMTP_MAX_M * HC_H * 2)?,
-                        d_hf: dev_alloc(BMTP_MAX_M * HC_H * 2)?,
+                        d_verify_hyper: dev_alloc(bmtp_max_m * HC_H * 2)?,
+                        d_in_h: dev_alloc(bmtp_max_m * HC_H * 2)?,
+                        d_e: dev_alloc(bmtp_max_m * H * 2)?,
+                        d_en: dev_alloc(bmtp_max_m * H * 2)?,
+                        d_ef: dev_alloc(bmtp_max_m * H * 2)?,
+                        d_hn: dev_alloc(bmtp_max_m * HC_H * 2)?,
+                        d_hf: dev_alloc(bmtp_max_m * HC_H * 2)?,
                         d_slot_c: dev_alloc(logit_cap * 4)? as *mut i32,
                         d_pos_c: dev_alloc(logit_cap * 4)? as *mut i32,
                         d_keep_k: dev_alloc(logit_cap * 4)? as *mut i32,
-                        d_ref_idx: dev_alloc(BMTP_MAX_M * 4)? as *mut i32,
-                        d_ref_slot: dev_alloc(BMTP_MAX_M * 4)? as *mut i32,
-                        d_ref_pos: dev_alloc(BMTP_MAX_M * 4)? as *mut i32,
+                        d_ref_idx: dev_alloc(bmtp_max_m * 4)? as *mut i32,
+                        d_ref_slot: dev_alloc(bmtp_max_m * 4)? as *mut i32,
+                        d_ref_pos: dev_alloc(bmtp_max_m * 4)? as *mut i32,
                         saved_qkv_in, saved_qkv_out, saved_dec, saved_beta,
                         d_saved_qkv_in_ptrs, d_saved_qkv_out_ptrs, d_saved_dec_ptrs, d_saved_beta_ptrs,
                     })
@@ -2498,10 +2626,13 @@ mod cuda_impl {
                     RelaxConfig::strict()
                 };
                 let mtp_k_max: usize = mtp_k;
-                let mtp_vm_cap: usize = (1 + mtp_k_max).max(df_b_model).max(9).min(max_slots);
-                let srv_suf_max_k: usize = std::env::var("LUCY_SUFFIX_MAX_K").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).min(mtp_vm_cap.saturating_sub(1));
+                let mtp_vm_cap: usize = (1 + mtp_k_max).max(df_b_model).max(9).min(logit_cap);
+                let srv_suf_max_k: usize = std::env::var("LUCY_SUFFIX_MAX_K").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if use_dflash2 { df_k_model.max(8) } else { 8usize }).min(mtp_vm_cap.saturating_sub(1));
                 let use_adaptive_k: bool = std::env::var("LUCY_SERVE_ADAPTIVE_K").map(|v| v != "0").unwrap_or(true);
                 let mut adaptive_k = crate::speculative::AdaptiveSpecController::new(2, mtp_k_max.max(2), mtp_k_max.max(2));
+                let mut offload_df_ctrl = crate::moe_cache::OffloadDFlashController::from_env(df_k_model);
+                let moe_cache_trace: bool = std::env::var("LUCY_MOE_CACHE_TRACE").map(|v| v == "1").unwrap_or(false);
+                let mut offload_decode_steps: u64 = 0;
                 let mtp_vm: usize = 1 + mtp_k;
                 let mut decode_graph_warmed: HashMap<(usize, i32, bool), usize> = HashMap::new();
                 let sync_both_ok = |ok: bool| -> bool {
@@ -2585,7 +2716,7 @@ mod cuda_impl {
                 }
 
                 let cur_ar_src = |step: u32| -> *mut c_void {
-                    if (step & 1) == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void }
+                    if (step & 1) == 0 { d_ar_vram0 } else { d_ar_vram1 }
                 };
                 let do_allreduce = |m: i32, step: u32| unsafe {
                     v100_sm70_nvlink_allreduce_p2p128_f16(
@@ -2595,22 +2726,29 @@ mod cuda_impl {
                         step, m * H as i32, r as i32, tp_size as i32, st,
                     );
                 };
-                let (d_gdn_conv_ptrs, d_mtp_conv_ptrs, d_gdn_rec_ptrs, d_mtp_rec_ptrs) = if let Some(ref mtp) = srv_mtp {
+                let (d_gdn_conv_ptrs, d_mtp_conv_ptrs, d_gdn_rec_ptrs, d_mtp_rec_ptrs) = if let Some(ref vscr) = verify_scratch {
                     let ng = 30usize;
                     let dc = dev_alloc(ng * 8)? as *mut *mut c_void;
-                    let mc = dev_alloc(ng * 8)? as *mut *mut c_void;
                     let dr = dev_alloc(ng * 8)? as *mut *mut c_void;
-                    let mr = dev_alloc(ng * 8)? as *mut *mut c_void;
                     let h_dc: Vec<*mut c_void> = gdn_conv_st.iter().copied().collect();
-                    let h_mc: Vec<*mut c_void> = mtp.gdn_conv.iter().copied().collect();
                     let h_dr: Vec<*mut c_void> = gdn_rec_st.iter().map(|&x| x as *mut c_void).collect();
-                    let h_mr: Vec<*mut c_void> = mtp.gdn_rec.iter().map(|&x| x as *mut c_void).collect();
                     unsafe {
                         v100_sm70_memcpy_h2d(dc as *mut c_void, h_dc.as_ptr() as *const c_void, ng * 8, st);
-                        v100_sm70_memcpy_h2d(mc as *mut c_void, h_mc.as_ptr() as *const c_void, ng * 8, st);
                         v100_sm70_memcpy_h2d(dr as *mut c_void, h_dr.as_ptr() as *const c_void, ng * 8, st);
-                        v100_sm70_memcpy_h2d(mr as *mut c_void, h_mr.as_ptr() as *const c_void, ng * 8, st);
                     }
+                    let (mc, mr) = if !vscr.gdn_conv.is_empty() {
+                        let mc = dev_alloc(ng * 8)? as *mut *mut c_void;
+                        let mr = dev_alloc(ng * 8)? as *mut *mut c_void;
+                        let h_mc: Vec<*mut c_void> = vscr.gdn_conv.iter().copied().collect();
+                        let h_mr: Vec<*mut c_void> = vscr.gdn_rec.iter().map(|&x| x as *mut c_void).collect();
+                        unsafe {
+                            v100_sm70_memcpy_h2d(mc as *mut c_void, h_mc.as_ptr() as *const c_void, ng * 8, st);
+                            v100_sm70_memcpy_h2d(mr as *mut c_void, h_mr.as_ptr() as *const c_void, ng * 8, st);
+                        }
+                        (mc, mr)
+                    } else {
+                        (std::ptr::null_mut(), std::ptr::null_mut())
+                    };
                     (dc, mc, dr, mr)
                 } else {
                     (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
@@ -2639,6 +2777,22 @@ mod cuda_impl {
                     h_ids_d2h: *mut i32,
                     h_ids_remap: *mut i32,
                     remap_stride: usize,
+                    copy_stream: *mut c_void,
+                    h_w_d2h: *mut f32,
+                    h_x_d2h: *mut u16,
+                    h_y_cold_f32: *mut f32,
+                    d_y_cold_f32: *mut f32,
+                }
+                struct LayerGpuCache {
+                    d_gate: *mut u32,
+                    d_up: *mut u32,
+                    d_down: *mut u32,
+                    d_gate_sc: *mut c_void,
+                    d_up_sc: *mut c_void,
+                    d_down_sc: *mut c_void,
+                    lru: crate::moe_cache::LayerExpertLru,
+                    compute_done_ev: *mut c_void,
+                    promo_done_ev: *mut c_void,
                 }
                 let moe_stage: Option<MoeOffloadStage> = if offload_moe_layers > 0 {
                     let mut max_gu = 0usize; let mut max_dn = 0usize;
@@ -2665,14 +2819,86 @@ mod cuda_impl {
                     if h_ids_d2h.is_null() || h_ids_remap.is_null() {
                         return Err("v100_sm70_alloc_pinned_host failed for MoE staging".into());
                     }
+                    let (copy_stream, h_w_d2h, h_x_d2h, h_y_cold_f32, d_y_cold_f32) = if use_cpu_cold_moe {
+                        let mut cs: *mut c_void = std::ptr::null_mut();
+                        if unsafe { v100_sm70_stream_create(&mut cs) } != 0 {
+                            return Err("v100_sm70_stream_create failed for copy_stream".into());
+                        }
+                        let hw = unsafe { v100_sm70_alloc_pinned_host(16 * TOP_K * 4) } as *mut f32;
+                        let hx = unsafe { v100_sm70_alloc_pinned_host(16 * H * 2) } as *mut u16;
+                        let hy = unsafe { v100_sm70_alloc_pinned_host(16 * H * 4) } as *mut f32;
+                        let dy = dev_alloc(16 * H * 4)? as *mut f32;
+                        if hw.is_null() || hx.is_null() || hy.is_null() {
+                            return Err("v100_sm70_alloc_pinned_host failed for Stage2 CPU-cold buffers".into());
+                        }
+                        (cs, hw, hx, hy, dy)
+                    } else {
+                        (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+                    };
                     Some(MoeOffloadStage {
                         d_gate, d_up, d_down, d_gate_sc, d_up_sc, d_down_sc,
                         d_topk_ids: d_topk_ids_st, d_y_f32: d_y_f32_st, h_ids_d2h, h_ids_remap, remap_stride,
+                        copy_stream, h_w_d2h, h_x_d2h, h_y_cold_f32, d_y_cold_f32,
                     })
                 } else {
                     None
                 };
-                let run_moe = |moe: &SrvW8Moe, m: usize, out_buf: *mut c_void| unsafe {
+                let mut layer_caches_vec: Vec<Option<LayerGpuCache>> = Vec::with_capacity(NUM_LAYERS);
+                let mut allocated_cache_layers = 0usize;
+                for lg in &layers {
+                    if lg.moe.offloaded_host && cache_slots_per_layer > 0 {
+                        let cap = cache_slots_per_layer.min(experts_per_rank.saturating_sub(1));
+                        let d_gate = dev_alloc((cap * lg.moe.exp_gu_bytes).max(64))? as *mut u32;
+                        let d_up = dev_alloc((cap * lg.moe.exp_gu_bytes).max(64))? as *mut u32;
+                        let d_down = dev_alloc((cap * lg.moe.exp_dn_bytes).max(64))? as *mut u32;
+                        let d_gate_sc = if lg.moe.exp_gu_sc_bytes > 0 { dev_alloc(cap * lg.moe.exp_gu_sc_bytes)? } else { std::ptr::null_mut() };
+                        let d_up_sc = if lg.moe.exp_gu_sc_bytes > 0 { dev_alloc(cap * lg.moe.exp_gu_sc_bytes)? } else { std::ptr::null_mut() };
+                        let d_down_sc = if lg.moe.exp_dn_sc_bytes > 0 { dev_alloc(cap * lg.moe.exp_dn_sc_bytes)? } else { std::ptr::null_mut() };
+                        let (compute_done_ev, promo_done_ev) = if use_cpu_cold_moe {
+                            let mut ce: *mut c_void = std::ptr::null_mut();
+                            let mut pe: *mut c_void = std::ptr::null_mut();
+                            if unsafe { v100_sm70_event_create(&mut ce) } != 0
+                                || unsafe { v100_sm70_event_create(&mut pe) } != 0
+                            {
+                                return Err("v100_sm70_event_create failed for Stage2 LRU cache".into());
+                            }
+                            (ce, pe)
+                        } else {
+                            (std::ptr::null_mut(), std::ptr::null_mut())
+                        };
+                        layer_caches_vec.push(Some(LayerGpuCache {
+                            d_gate, d_up, d_down, d_gate_sc, d_up_sc, d_down_sc,
+                            lru: crate::moe_cache::LayerExpertLru::new(cap, experts_per_rank),
+                            compute_done_ev, promo_done_ev,
+                        }));
+                        allocated_cache_layers += 1;
+                    } else {
+                        layer_caches_vec.push(None);
+                    }
+                }
+                if r == 0 && allocated_cache_layers > 0 {
+                    eprintln!(
+                        "[Lucy 35B TP{} Serve] Per-Expert LRU VRAM cache allocated: {} layers x {}/{} experts ({:.2} GiB VRAM)",
+                        tp_size, allocated_cache_layers, cache_slots_per_layer, experts_per_rank, moe_plan.est_cache_vram_gb
+                    );
+                }
+                let cpu_cold_pool: Option<std::cell::RefCell<crate::moe_cpu_simd::ColdMoeThreadPool>> = if use_cpu_cold_moe {
+                    let pool = crate::moe_cpu_simd::ColdMoeThreadPool::new(cpu_moe_threads_per_rank);
+                    if r == 0 {
+                        eprintln!(
+                            "[Lucy 35B TP{} Serve] Stage2 CPU-Cold spin-pool ready: tier={} threads={}/rank",
+                            tp_size, pool.tier().as_str(), pool.num_threads()
+                        );
+                    }
+                    Some(std::cell::RefCell::new(pool))
+                } else {
+                    None
+                };
+                let layer_caches = std::cell::RefCell::new(layer_caches_vec);
+                let cache_step_stats = std::cell::Cell::new((0usize, 0usize));
+                let cache_tot_stats = std::cell::Cell::new((0u64, 0u64));
+                let cpu_cold_stats = std::cell::Cell::new((0u64, 0u64));
+                let run_moe = |layer_idx: usize, moe: &SrvW8Moe, m: usize, out_buf: *mut c_void| unsafe {
                     let mi = m as i32;
                     let rtr_ok = m <= 64 && NUM_EXPERTS == 256 && TOP_K == 8
                         && v100_sm70_w8a16_router_topk256_f16(d_mixed, moe.router.i8p, moe.router.sc, d_topk_ids, d_topk_w, mi, H as i32, st) == 0;
@@ -2682,6 +2908,7 @@ mod cuda_impl {
                     }
                     if moe.offloaded_host {
                         let stg = moe_stage.as_ref().unwrap();
+                        let mut lc_guard = layer_caches.borrow_mut();
                         let mut off = 0usize;
                         while off < m {
                             let sub = (m - off).min(512);
@@ -2689,28 +2916,464 @@ mod cuda_impl {
                             let sub_x = (d_mixed as *const u8).add(off * H * 2) as *const c_void;
                             let sub_out = (out_buf as *mut u8).add(off * H * 2) as *mut c_void;
                             let sub_w = d_topk_w.add(off * TOP_K);
+                            let can_cpu_cold = use_cpu_cold_moe && sub <= 16 && moe.lvq_profile == 0 && moe.gate_sc.is_null();
+                            if let Some(ref mut lc) = lc_guard[layer_idx] {
+                                if lc.lru.has_pending_promotions() && !lc.promo_done_ev.is_null() {
+                                    if v100_sm70_event_query(lc.promo_done_ev) == 0 {
+                                        lc.lru.commit_promotions();
+                                    }
+                                }
+                            }
                             v100_sm70_memcpy_d2h(stg.h_ids_d2h as *mut c_void, d_topk_ids.add(off * TOP_K) as *const c_void, n_ids * 4, st);
+                            if can_cpu_cold {
+                                v100_sm70_memcpy_d2h(stg.h_w_d2h as *mut c_void, sub_w as *const c_void, n_ids * 4, st);
+                                v100_sm70_memcpy_d2h(stg.h_x_d2h as *mut c_void, sub_x, sub * H * 2, st);
+                            }
                             v100_sm70_stream_sync(st);
                             let ids_slice = std::slice::from_raw_parts(stg.h_ids_d2h, n_ids);
-                            let mut present = [false; NUM_EXPERTS];
+                            let mut freq = [0u32; NUM_EXPERTS];
                             for &eid in ids_slice {
                                 if eid >= 0 {
                                     let eu = eid as usize;
                                     if eu >= e_start && eu < e_start + experts_per_rank {
-                                        present[eu - e_start] = true;
+                                        freq[eu - e_start] += 1;
                                     }
                                 }
                             }
                             let mut unique_le = [0usize; NUM_EXPERTS];
                             let mut u_cnt = 0usize;
                             for le in 0..experts_per_rank {
-                                if present[le] {
+                                if freq[le] > 0 {
                                     unique_le[u_cnt] = le;
                                     u_cnt += 1;
                                 }
                             }
+                            let mut handled_hybrid = false;
                             if u_cnt == 0 {
                                 v100_sm70_memset_zero(sub_out, sub * H * 2, st);
+                                handled_hybrid = true;
+                            } else if can_cpu_cold {
+                                if let Some(ref mut lc) = lc_guard[layer_idx] {
+                                    let mut raw_misses = 0usize;
+                                    for i in 0..u_cnt {
+                                        if !lc.lru.is_resident(unique_le[i]) {
+                                            raw_misses += 1;
+                                        }
+                                    }
+                                    if raw_misses == 0 || raw_misses >= cpu_min_cold {
+                                        let plan = lc.lru.plan_hybrid(&unique_le[..u_cnt], &freq, cpu_promote_hits, 2);
+                                        let (sh, sm) = cache_step_stats.get();
+                                        cache_step_stats.set((sh + plan.step_hits, sm + plan.step_misses));
+                                        let (th, tm) = cache_tot_stats.get();
+                                        cache_tot_stats.set((th + plan.step_hits as u64, tm + plan.step_misses as u64));
+                                        if !plan.cold_experts.is_empty() || !plan.async_promotions.is_empty() {
+                                            let (ce, cp) = cpu_cold_stats.get();
+                                            cpu_cold_stats.set((
+                                                ce + plan.cold_experts.len() as u64,
+                                                cp + plan.async_promotions.len() as u64,
+                                            ));
+                                        }
+                                        // T=0: Non-blocking CPU-Cold launch first so workers run in parallel with GPU Hot
+                                        let mut cpu_submitted = false;
+                                        let mut pool_opt = cpu_cold_pool.as_ref().map(|p| p.borrow_mut());
+                                        if !plan.cold_experts.is_empty() {
+                                            if let Some(ref mut pool) = pool_opt {
+                                                let w_slice = std::slice::from_raw_parts(stg.h_w_d2h, n_ids);
+                                                cpu_submitted = pool.submit_fitq_t5_cold(
+                                                    moe.gate_qw as *const u8,
+                                                    moe.up_qw as *const u8,
+                                                    moe.down_qw as *const u8,
+                                                    moe.exp_gu_bytes,
+                                                    moe.exp_dn_bytes,
+                                                    stg.h_x_d2h as *const u16,
+                                                    ids_slice,
+                                                    w_slice,
+                                                    e_start,
+                                                    experts_per_rank,
+                                                    &plan.cold_experts,
+                                                    sub,
+                                                    TOP_K,
+                                                    H,
+                                                    MOE_INTER,
+                                                    stg.h_y_cold_f32,
+                                                );
+                                            }
+                                        }
+                                        // T=1: GPU Hot-Experts on compute stream (overlapped with CPU Cold)
+                                        if !plan.async_promotions.is_empty() && !lc.compute_done_ev.is_null() {
+                                            v100_sm70_event_record(lc.compute_done_ev, st);
+                                        }
+                                        if plan.hot_count > 0 {
+                                            let h_remap_ptr = stg.h_ids_remap;
+                                            let remap_slice = std::slice::from_raw_parts_mut(h_remap_ptr, n_ids);
+                                            for j in 0..n_ids {
+                                                let eid = ids_slice[j];
+                                                if eid >= 0 {
+                                                    let eu = eid as usize;
+                                                    if eu >= e_start && eu < e_start + experts_per_rank {
+                                                        remap_slice[j] = plan.hot_le_to_slot[eu - e_start];
+                                                    } else {
+                                                        remap_slice[j] = -1;
+                                                    }
+                                                } else {
+                                                    remap_slice[j] = -1;
+                                                }
+                                            }
+                                            v100_sm70_memcpy_h2d(stg.d_topk_ids as *mut c_void, h_remap_ptr as *const c_void, n_ids * 4, st);
+                                            let e_loc = plan.cache_e_local as i32;
+                                            if cpu_submitted {
+                                                v100_sm70_fitq_t5_moe_ep4_f32acc(
+                                                    sub_x, lc.d_gate as *const u8, lc.d_up as *const u8, lc.d_down as *const u8,
+                                                    stg.d_topk_ids, sub_w, stg.d_y_f32, 1,
+                                                    sub as i32, TOP_K as i32, 0, e_loc, H as i32, MOE_INTER as i32, st,
+                                                );
+                                            } else {
+                                                v100_sm70_fitq_t5_moe_ep4_f16(
+                                                    sub_x, lc.d_gate as *const u8, lc.d_up as *const u8, lc.d_down as *const u8,
+                                                    stg.d_topk_ids, sub_w, sub_out,
+                                                    sub as i32, TOP_K as i32, 0, e_loc, H as i32, MOE_INTER as i32, st,
+                                                );
+                                            }
+                                        }
+                                        // T=2: 2-Hit async H2D promotions on copy_stream (overlapped with GPU Hot + CPU Cold)
+                                        if !plan.async_promotions.is_empty() && !stg.copy_stream.is_null() {
+                                            if !lc.compute_done_ev.is_null() {
+                                                v100_sm70_stream_wait_event(stg.copy_stream, lc.compute_done_ev);
+                                            }
+                                            for &(le0, sl0) in &plan.async_promotions {
+                                                v100_sm70_memcpy_h2d(
+                                                    (lc.d_gate as *mut u8).add(sl0 * moe.exp_gu_bytes) as *mut c_void,
+                                                    (moe.gate_qw as *const u8).add(le0 * moe.exp_gu_bytes) as *const c_void,
+                                                    moe.exp_gu_bytes, stg.copy_stream,
+                                                );
+                                                v100_sm70_memcpy_h2d(
+                                                    (lc.d_up as *mut u8).add(sl0 * moe.exp_gu_bytes) as *mut c_void,
+                                                    (moe.up_qw as *const u8).add(le0 * moe.exp_gu_bytes) as *const c_void,
+                                                    moe.exp_gu_bytes, stg.copy_stream,
+                                                );
+                                                v100_sm70_memcpy_h2d(
+                                                    (lc.d_down as *mut u8).add(sl0 * moe.exp_dn_bytes) as *mut c_void,
+                                                    (moe.down_qw as *const u8).add(le0 * moe.exp_dn_bytes) as *const c_void,
+                                                    moe.exp_dn_bytes, stg.copy_stream,
+                                                );
+                                            }
+                                            if !lc.promo_done_ev.is_null() {
+                                                v100_sm70_event_record(lc.promo_done_ev, stg.copy_stream);
+                                            }
+                                        }
+                                        // T=3: Caller thread joins CPU Cold spin-pool as worker 0
+                                        if cpu_submitted {
+                                            if let Some(ref mut pool) = pool_opt {
+                                                pool.help_and_wait();
+                                            }
+                                        }
+                                        drop(pool_opt);
+                                        // T=4: Upload tiny CPU-Cold FP32 output (8..128 KiB) & exact FP32 merge -> FP16
+                                        if cpu_submitted {
+                                            v100_sm70_memcpy_h2d(
+                                                stg.d_y_cold_f32 as *mut c_void,
+                                                stg.h_y_cold_f32 as *const c_void,
+                                                sub * H * 4,
+                                                st,
+                                            );
+                                            if plan.hot_count > 0 {
+                                                v100_sm70_add_f32_pair_to_f16(
+                                                    stg.d_y_f32,
+                                                    stg.d_y_cold_f32,
+                                                    sub_out,
+                                                    (sub * H) as i32,
+                                                    st,
+                                                );
+                                            } else {
+                                                v100_sm70_f32_to_f16(
+                                                    stg.d_y_cold_f32,
+                                                    sub_out,
+                                                    (sub * H) as i32,
+                                                    st,
+                                                );
+                                            }
+                                        } else if plan.hot_count == 0 {
+                                            v100_sm70_memset_zero(sub_out, sub * H * 2, st);
+                                        }
+                                        handled_hybrid = true;
+                                    }
+                                } else if let Some(ref pool_cell) = cpu_cold_pool {
+                                    // 0-slot ultra-low-VRAM mode: execute all cold experts on CPU SIMD pool
+                                    let w_slice = std::slice::from_raw_parts(stg.h_w_d2h, n_ids);
+                                    let mut pool = pool_cell.borrow_mut();
+                                    let ok = pool.submit_fitq_t5_cold(
+                                        moe.gate_qw as *const u8,
+                                        moe.up_qw as *const u8,
+                                        moe.down_qw as *const u8,
+                                        moe.exp_gu_bytes,
+                                        moe.exp_dn_bytes,
+                                        stg.h_x_d2h as *const u16,
+                                        ids_slice,
+                                        w_slice,
+                                        e_start,
+                                        experts_per_rank,
+                                        &unique_le[..u_cnt],
+                                        sub,
+                                        TOP_K,
+                                        H,
+                                        MOE_INTER,
+                                        stg.h_y_cold_f32,
+                                    );
+                                    if ok {
+                                        pool.help_and_wait();
+                                        drop(pool);
+                                        let (ce, cp) = cpu_cold_stats.get();
+                                        cpu_cold_stats.set((ce + u_cnt as u64, cp));
+                                        v100_sm70_memcpy_h2d(
+                                            stg.d_y_cold_f32 as *mut c_void,
+                                            stg.h_y_cold_f32 as *const c_void,
+                                            sub * H * 4,
+                                            st,
+                                        );
+                                        v100_sm70_f32_to_f16(stg.d_y_cold_f32, sub_out, (sub * H) as i32, st);
+                                        handled_hybrid = true;
+                                    }
+                                }
+                            }
+                            if handled_hybrid {
+                                // Already computed via Stage 2 GPU-Hot / CPU-Cold hybrid path
+                            } else if let Some(ref mut lc) = lc_guard[layer_idx] {
+                                if lc.lru.has_pending_promotions() && !stg.copy_stream.is_null() {
+                                    v100_sm70_stream_sync(stg.copy_stream);
+                                    lc.lru.commit_promotions();
+                                }
+                                let allow_evict = sub <= 16;
+                                let plan = lc.lru.plan_step(&unique_le[..u_cnt], &freq, allow_evict);
+                                if allow_evict {
+                                    let (sh, sm) = cache_step_stats.get();
+                                    cache_step_stats.set((sh + plan.step_hits, sm + plan.step_misses));
+                                    let (th, tm) = cache_tot_stats.get();
+                                    cache_tot_stats.set((th + plan.step_hits as u64, tm + plan.step_misses as u64));
+                                }
+                                // H2D copy only newly admitted cache misses (with contiguous run coalescing)
+                                let copies = &plan.copies_to_cache;
+                                let mut ci_c = 0usize;
+                                while ci_c < copies.len() {
+                                    let (le0, sl0) = copies[ci_c];
+                                    let mut run = 1usize;
+                                    while ci_c + run < copies.len()
+                                        && copies[ci_c + run].0 == le0 + run
+                                        && copies[ci_c + run].1 == sl0 + run
+                                    {
+                                        run += 1;
+                                    }
+                                    v100_sm70_memcpy_h2d(
+                                        (lc.d_gate as *mut u8).add(sl0 * moe.exp_gu_bytes) as *mut c_void,
+                                        (moe.gate_qw as *const u8).add(le0 * moe.exp_gu_bytes) as *const c_void,
+                                        run * moe.exp_gu_bytes, st,
+                                    );
+                                    v100_sm70_memcpy_h2d(
+                                        (lc.d_up as *mut u8).add(sl0 * moe.exp_gu_bytes) as *mut c_void,
+                                        (moe.up_qw as *const u8).add(le0 * moe.exp_gu_bytes) as *const c_void,
+                                        run * moe.exp_gu_bytes, st,
+                                    );
+                                    v100_sm70_memcpy_h2d(
+                                        (lc.d_down as *mut u8).add(sl0 * moe.exp_dn_bytes) as *mut c_void,
+                                        (moe.down_qw as *const u8).add(le0 * moe.exp_dn_bytes) as *const c_void,
+                                        run * moe.exp_dn_bytes, st,
+                                    );
+                                    if moe.is_w4a8_g128 {
+                                        v100_sm70_memcpy_h2d(
+                                            (lc.d_gate_sc as *mut u8).add(sl0 * moe.exp_gu_sc_bytes) as *mut c_void,
+                                            (moe.gate_sc as *const u8).add(le0 * moe.exp_gu_sc_bytes) as *const c_void,
+                                            run * moe.exp_gu_sc_bytes, st,
+                                        );
+                                        v100_sm70_memcpy_h2d(
+                                            (lc.d_up_sc as *mut u8).add(sl0 * moe.exp_gu_sc_bytes) as *mut c_void,
+                                            (moe.up_sc as *const u8).add(le0 * moe.exp_gu_sc_bytes) as *const c_void,
+                                            run * moe.exp_gu_sc_bytes, st,
+                                        );
+                                        v100_sm70_memcpy_h2d(
+                                            (lc.d_down_sc as *mut u8).add(sl0 * moe.exp_dn_sc_bytes) as *mut c_void,
+                                            (moe.down_sc as *const u8).add(le0 * moe.exp_dn_sc_bytes) as *const c_void,
+                                            run * moe.exp_dn_sc_bytes, st,
+                                        );
+                                    }
+                                    ci_c += run;
+                                }
+                                if plan.stage_misses.is_empty() {
+                                    // Fast single-pass resident execution directly from per-layer LRU VRAM cache
+                                    let h_remap_ptr = stg.h_ids_remap;
+                                    let remap_slice = std::slice::from_raw_parts_mut(h_remap_ptr, n_ids);
+                                    for j in 0..n_ids {
+                                        let eid = ids_slice[j];
+                                        if eid >= 0 {
+                                            let eu = eid as usize;
+                                            if eu >= e_start && eu < e_start + experts_per_rank {
+                                                remap_slice[j] = plan.cache_le_to_slot[eu - e_start];
+                                            } else {
+                                                remap_slice[j] = -1;
+                                            }
+                                        } else {
+                                            remap_slice[j] = -1;
+                                        }
+                                    }
+                                    v100_sm70_memcpy_h2d(stg.d_topk_ids as *mut c_void, h_remap_ptr as *const c_void, n_ids * 4, st);
+                                    let e_loc = plan.cache_e_local as i32;
+                                    if moe.lvq_profile > 0 {
+                                        v100_sm70_lucy_vq_moe_ep4_f16(
+                                            sub_x, lc.d_gate as *const u8, lc.d_up as *const u8, lc.d_down as *const u8,
+                                            stg.d_topk_ids, sub_w, sub_out,
+                                            sub as i32, TOP_K as i32, 0, e_loc, H as i32, MOE_INTER as i32, moe.lvq_profile, st,
+                                        );
+                                    } else if moe.gate_sc.is_null() {
+                                        v100_sm70_fitq_t5_moe_ep4_f16(
+                                            sub_x, lc.d_gate as *const u8, lc.d_up as *const u8, lc.d_down as *const u8,
+                                            stg.d_topk_ids, sub_w, sub_out,
+                                            sub as i32, TOP_K as i32, 0, e_loc, H as i32, MOE_INTER as i32, st,
+                                        );
+                                    } else {
+                                        v100_sm70_w4a8_g128_moe_ep4_f16(
+                                            sub_x, lc.d_gate, lc.d_gate_sc, lc.d_up, lc.d_up_sc, lc.d_down, lc.d_down_sc,
+                                            stg.d_topk_ids, sub_w, sub_out,
+                                            sub as i32, TOP_K as i32, 0, e_loc, H as i32, MOE_INTER as i32, st,
+                                        );
+                                    }
+                                } else {
+                                    // Split Pass 0 (cache hits in VRAM) + Pass 1..K (overflow misses via staging)
+                                    let mut pass_idx = 0usize;
+                                    let mut wrote_y = false;
+                                    if plan.cache_pass_count > 0 {
+                                        let h_remap_ptr = stg.h_ids_remap.add((pass_idx & 3) * stg.remap_stride);
+                                        let remap_slice = std::slice::from_raw_parts_mut(h_remap_ptr, n_ids);
+                                        for j in 0..n_ids {
+                                            let eid = ids_slice[j];
+                                            if eid >= 0 {
+                                                let eu = eid as usize;
+                                                if eu >= e_start && eu < e_start + experts_per_rank {
+                                                    remap_slice[j] = plan.cache_le_to_slot[eu - e_start];
+                                                } else {
+                                                    remap_slice[j] = -1;
+                                                }
+                                            } else {
+                                                remap_slice[j] = -1;
+                                            }
+                                        }
+                                        v100_sm70_memcpy_h2d(stg.d_topk_ids as *mut c_void, h_remap_ptr as *const c_void, n_ids * 4, st);
+                                        let e_loc = plan.cache_e_local as i32;
+                                        if moe.lvq_profile > 0 {
+                                            v100_sm70_lucy_vq_moe_ep4_f32acc(
+                                                sub_x, lc.d_gate as *const u8, lc.d_up as *const u8, lc.d_down as *const u8,
+                                                stg.d_topk_ids, sub_w, stg.d_y_f32, 1,
+                                                sub as i32, TOP_K as i32, 0, e_loc, H as i32, MOE_INTER as i32, moe.lvq_profile, st,
+                                            );
+                                        } else if moe.gate_sc.is_null() {
+                                            v100_sm70_fitq_t5_moe_ep4_f32acc(
+                                                sub_x, lc.d_gate as *const u8, lc.d_up as *const u8, lc.d_down as *const u8,
+                                                stg.d_topk_ids, sub_w, stg.d_y_f32, 1,
+                                                sub as i32, TOP_K as i32, 0, e_loc, H as i32, MOE_INTER as i32, st,
+                                            );
+                                        } else {
+                                            v100_sm70_w4a8_g128_moe_ep4_f32acc(
+                                                sub_x, lc.d_gate, lc.d_gate_sc, lc.d_up, lc.d_up_sc, lc.d_down, lc.d_down_sc,
+                                                stg.d_topk_ids, sub_w, stg.d_y_f32, 1,
+                                                sub as i32, TOP_K as i32, 0, e_loc, H as i32, MOE_INTER as i32, st,
+                                            );
+                                        }
+                                        wrote_y = true;
+                                        pass_idx += 1;
+                                    }
+                                    let mut miss_list = plan.stage_misses;
+                                    miss_list.sort_unstable();
+                                    let m_cnt = miss_list.len();
+                                    let mut p_start = 0usize;
+                                    while p_start < m_cnt {
+                                        let pass_u = (m_cnt - p_start).min(STAGE_MAX_E);
+                                        let mut le_to_slot = [-1i32; NUM_EXPERTS];
+                                        for i in 0..pass_u {
+                                            le_to_slot[miss_list[p_start + i]] = i as i32;
+                                        }
+                                        let h_remap_ptr = stg.h_ids_remap.add((pass_idx & 3) * stg.remap_stride);
+                                        let remap_slice = std::slice::from_raw_parts_mut(h_remap_ptr, n_ids);
+                                        for j in 0..n_ids {
+                                            let eid = ids_slice[j];
+                                            if eid >= 0 {
+                                                let eu = eid as usize;
+                                                if eu >= e_start && eu < e_start + experts_per_rank {
+                                                    remap_slice[j] = le_to_slot[eu - e_start];
+                                                } else {
+                                                    remap_slice[j] = -1;
+                                                }
+                                            } else {
+                                                remap_slice[j] = -1;
+                                            }
+                                        }
+                                        v100_sm70_memcpy_h2d(stg.d_topk_ids as *mut c_void, h_remap_ptr as *const c_void, n_ids * 4, st);
+                                        let mut si = 0usize;
+                                        while si < pass_u {
+                                            let le0 = miss_list[p_start + si];
+                                            let mut run = 1usize;
+                                            while si + run < pass_u && miss_list[p_start + si + run] == le0 + run {
+                                                run += 1;
+                                            }
+                                            v100_sm70_memcpy_h2d(
+                                                (stg.d_gate as *mut u8).add(si * moe.exp_gu_bytes) as *mut c_void,
+                                                (moe.gate_qw as *const u8).add(le0 * moe.exp_gu_bytes) as *const c_void,
+                                                run * moe.exp_gu_bytes, st,
+                                            );
+                                            v100_sm70_memcpy_h2d(
+                                                (stg.d_up as *mut u8).add(si * moe.exp_gu_bytes) as *mut c_void,
+                                                (moe.up_qw as *const u8).add(le0 * moe.exp_gu_bytes) as *const c_void,
+                                                run * moe.exp_gu_bytes, st,
+                                            );
+                                            v100_sm70_memcpy_h2d(
+                                                (stg.d_down as *mut u8).add(si * moe.exp_dn_bytes) as *mut c_void,
+                                                (moe.down_qw as *const u8).add(le0 * moe.exp_dn_bytes) as *const c_void,
+                                                run * moe.exp_dn_bytes, st,
+                                            );
+                                            if moe.is_w4a8_g128 {
+                                                v100_sm70_memcpy_h2d(
+                                                    (stg.d_gate_sc as *mut u8).add(si * moe.exp_gu_sc_bytes) as *mut c_void,
+                                                    (moe.gate_sc as *const u8).add(le0 * moe.exp_gu_sc_bytes) as *const c_void,
+                                                    run * moe.exp_gu_sc_bytes, st,
+                                                );
+                                                v100_sm70_memcpy_h2d(
+                                                    (stg.d_up_sc as *mut u8).add(si * moe.exp_gu_sc_bytes) as *mut c_void,
+                                                    (moe.up_sc as *const u8).add(le0 * moe.exp_gu_sc_bytes) as *const c_void,
+                                                    run * moe.exp_gu_sc_bytes, st,
+                                                );
+                                                v100_sm70_memcpy_h2d(
+                                                    (stg.d_down_sc as *mut u8).add(si * moe.exp_dn_sc_bytes) as *mut c_void,
+                                                    (moe.down_sc as *const u8).add(le0 * moe.exp_dn_sc_bytes) as *const c_void,
+                                                    run * moe.exp_dn_sc_bytes, st,
+                                                );
+                                            }
+                                            si += run;
+                                        }
+                                        let zero_y = if wrote_y { 0i32 } else { 1i32 };
+                                        if moe.lvq_profile > 0 {
+                                            v100_sm70_lucy_vq_moe_ep4_f32acc(
+                                                sub_x, stg.d_gate as *const u8, stg.d_up as *const u8, stg.d_down as *const u8,
+                                                stg.d_topk_ids, sub_w, stg.d_y_f32, zero_y,
+                                                sub as i32, TOP_K as i32, 0, pass_u as i32, H as i32, MOE_INTER as i32, moe.lvq_profile, st,
+                                            );
+                                        } else if moe.gate_sc.is_null() {
+                                            v100_sm70_fitq_t5_moe_ep4_f32acc(
+                                                sub_x, stg.d_gate as *const u8, stg.d_up as *const u8, stg.d_down as *const u8,
+                                                stg.d_topk_ids, sub_w, stg.d_y_f32, zero_y,
+                                                sub as i32, TOP_K as i32, 0, pass_u as i32, H as i32, MOE_INTER as i32, st,
+                                            );
+                                        } else {
+                                            v100_sm70_w4a8_g128_moe_ep4_f32acc(
+                                                sub_x, stg.d_gate, stg.d_gate_sc, stg.d_up, stg.d_up_sc, stg.d_down, stg.d_down_sc,
+                                                stg.d_topk_ids, sub_w, stg.d_y_f32, zero_y,
+                                                sub as i32, TOP_K as i32, 0, pass_u as i32, H as i32, MOE_INTER as i32, st,
+                                            );
+                                        }
+                                        wrote_y = true;
+                                        p_start += pass_u;
+                                        pass_idx += 1;
+                                        if (pass_idx & 3) == 0 && p_start < m_cnt {
+                                            v100_sm70_stream_sync(st);
+                                        }
+                                    }
+                                    v100_sm70_f32_to_f16(stg.d_y_f32, sub_out, (sub * H) as i32, st);
+                                }
                             } else {
                                 let multi_pass = u_cnt > STAGE_MAX_E;
                                 let mut p_start = 0usize;
@@ -2995,7 +3658,7 @@ mod cuda_impl {
                                     if v100_sm70_q4_graph_begin_capture(st) == 0 {
                                         v100_sm70_qwen4_hc_group_rmsnorm_f16(d_x_in, mtp.norm_emb, d_mixed, bi, 1, H as i32, RMS_EPS, st);
                                         v100_sm70_w8a16_linear_f16(d_mixed, mtp.fc_emb.i8p, mtp.fc_emb.sc, d_ple_emb, bi, H as i32, H as i32, st);
-                                        v100_sm70_qwen4_hc_group_rmsnorm_f16(mtp.d_verify_hyper, mtp.norm_hid, d_hnorm, bi, HC as i32, H as i32, RMS_EPS, st);
+                                        v100_sm70_qwen4_hc_group_rmsnorm_f16(verify_scratch.as_ref().unwrap().d_verify_hyper, mtp.norm_hid, d_hnorm, bi, HC as i32, H as i32, RMS_EPS, st);
                                         let mut ci_h = 0usize;
                                         while ci_h < b {
                                             let sub = (b - ci_h).min(2);
@@ -3058,6 +3721,8 @@ mod cuda_impl {
                     suffix_hist: Vec<i64>,
                     bmtp_acc_num: f32,
                     bmtp_acc_den: f32,
+                    spec_stats: SpecStats,
+                    json_guide: Option<JsonGuideState>,
                 }
                 let init_rng_state = |seed: u64, salt: u64| -> u64 {
                     let x = if seed != 0 { seed } else { 0x9E37_79B9_7F4A_7C15u64 ^ salt.wrapping_mul(0xBF58_476D_1CE4_E5B9) };
@@ -3270,9 +3935,17 @@ mod cuda_impl {
                 };
                 let mut active_slots: Vec<Option<ActiveSlot>> = (0..max_slots).map(|_| None).collect();
                 let mut pending_prefill: Option<PendingPrefill> = None;
-                let df_conf_thresh: f32 = std::env::var("LUCY_DF_CONF_THRESH").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.50);
-                let df_surv_thresh: f32 = std::env::var("LUCY_DF_SURV_THRESH").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0);
-                let df_bucket: bool = std::env::var("LUCY_DF_BUCKET").ok().map(|v| v.trim() == "1").unwrap_or(false);
+                let is_sm60: bool = cc_maj == 6;
+                let df_c1_max_k: usize = std::env::var("LUCY_DF_C1_MAX_K")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(if is_sm60 && df_b_model >= 16 { 11 } else { df_k_model })
+                    .clamp(1, df_k_model.max(1));
+                let mut c1_df_ema_acc: Vec<f32> = vec![6.0f32; max_slots];
+                let mut c1_df_steps: Vec<u32> = vec![0u32; max_slots];
+                let df_conf_thresh: f32 = std::env::var("LUCY_DF_CONF_THRESH").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(if df_b_model >= 16 { 0.0 } else { 0.50 });
+                let df_surv_thresh: f32 = std::env::var("LUCY_DF_SURV_THRESH").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(if is_sm60 && df_b_model >= 16 { 0.30 } else if df_b_model >= 16 { 0.20 } else { 0.0 });
+                let df_bucket: bool = std::env::var("LUCY_DF_BUCKET").ok().map(|v| v.trim() != "0").unwrap_or(df_b_model >= 16);
                 let mut prefix_index = HostPrefixIndex::new(prefix_cfg, Arc::clone(&prefix_metrics));
                 struct DfRingSnap {
                     ctx_start: usize,
@@ -3283,10 +3956,10 @@ mod cuda_impl {
                 let df_snap_max: usize = std::env::var("LUCY_DF_SNAP_MAX")
                     .ok()
                     .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(512)
+                    .unwrap_or(if use_dflash2 { 2048 } else { 512 })
                     .clamp(1, DF_MAX_CTX);
                 if r == 0 {
-                    eprintln!("[Lucy 35B TP2] DF_SNAP_MAX={}", df_snap_max);
+                    eprintln!("[Lucy 35B TP{}] DF_SNAP_MAX={} | FullSpec(df_b={} k_max={} c1_k={} stoch={} bucket={} surv={:.2} conf={:.2} trunc={} batch_df={} suf_max_k={})", tp_size, df_snap_max, df_b_model, df_k_model, df_c1_max_k, use_dflash2 && !df_has_t1, df_bucket, df_surv_thresh, df_conf_thresh, df_trunc_blk, use_batch_dflash2, srv_suf_max_k);
                 }
                 let mut rank_snapshots: HashMap<u64, RankSnapshot> = HashMap::new();
                 let mut df_snapshots: HashMap<u64, DfRingSnap> = HashMap::new();
@@ -3412,7 +4085,7 @@ mod cuda_impl {
                                             kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
                                             mark_pt_dirty();
                                         }
-                                        let lookup_slice = if req.sampling.is_greedy() || req.prompt_ids.len() <= 1 {
+                                        let lookup_slice = if (req.sampling.is_greedy() && req.json_schema_guide.is_none()) || req.prompt_ids.len() <= 1 {
                                             &req.prompt_ids[..]
                                         } else {
                                             &req.prompt_ids[..req.prompt_ids.len() - 1]
@@ -3503,7 +4176,7 @@ mod cuda_impl {
                                     restore_cache_id: restore_id,
                                     save_cache_id,
                                     evict_cache_ids,
-                                    use_topk: !pf.req.sampling.is_greedy(),
+                                    use_topk: !pf.req.sampling.is_greedy() || pf.req.json_schema_guide.is_some(),
                                 };
                                 pf.offset = end;
                             }
@@ -3534,6 +4207,7 @@ mod cuda_impl {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: st_s.spec_stats,
                                                 });
                                                 kv_pool.free_slot(si, &mut pt);
                                                 pt_changed = true;
@@ -3555,16 +4229,27 @@ mod cuda_impl {
                                 decode_round = decode_round.wrapping_add(1);
                                 let mut dispatched_mtp = false;
                                 let df_allow_stoch = use_dflash2 && df_state.as_ref().map(|d| !d.has_t1).unwrap_or(false);
-                                if mtp_k > 0 && slots.len() == 1 {
+                                let c1_spec_active = (use_dflash2 && df_state.is_some() && (!df_has_t1 || srv_mtp.is_some())) || (srv_mtp.is_some() && mtp_k > 0);
+                                if c1_spec_active && slots.len() == 1 {
                                     let si = slots[0] as usize;
-                                    let mut single_disp: Option<(usize, i64, Option<Vec<i64>>, usize, SamplingParams)> = None;
+                                    let mut single_disp: Option<(usize, i64, Option<Vec<i64>>, usize, SamplingParams, bool)> = None;
                                     if let Some(st_s) = active_slots[si].as_ref() {
                                         let rb_s = rem_budget(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new, st_s.think_budget.as_ref());
-                                        let single_k_cap = if use_dflash2 { bdf_k_override.unwrap_or(df_k_model).min(mtp_vm_cap.saturating_sub(1)) } else { mtp_k_max };
+                                        let single_k_cap = if use_dflash2 {
+                                            if let Some(ov) = bdf_k_override {
+                                                ov.min(mtp_vm_cap.saturating_sub(1))
+                                            } else if offload_moe_layers > 0 {
+                                                offload_df_ctrl.current_k().min(df_k_model).min(mtp_vm_cap.saturating_sub(1))
+                                            } else {
+                                                df_k_model.min(mtp_vm_cap.saturating_sub(1))
+                                            }
+                                        } else { mtp_k_max };
                                         let step_max_k = single_k_cap.min(rb_s.saturating_sub(1)).min(max_seq.saturating_sub(st_s.pos + 2));
-                                        if st_s.has_last_hyper && (st_s.sampling.is_greedy() || df_allow_stoch) && step_max_k >= 1 {
+                                        let is_guided = st_s.json_guide.is_some();
+                                        let guided_spec_ok = !is_guided || (use_dflash2 && df_state.is_some());
+                                        if st_s.has_last_hyper && guided_spec_ok && (st_s.sampling.is_greedy() || df_allow_stoch) && step_max_k >= 1 {
                                             let mut suf_drafts: Option<Vec<i64>> = None;
-                                            if st_s.sampling.is_greedy() && srv_use_suffix && srv_suf_max_k >= 2 && st_s.suffix_hist.len() >= 6 {
+                                            if !is_guided && st_s.sampling.is_greedy() && srv_use_suffix && srv_suf_max_k >= 2 && st_s.suffix_hist.len() >= 6 {
                                                 let sh = &st_s.suffix_hist;
                                                 let hlen = sh.len();
                                                 let max_n = 8usize.min(hlen - 2);
@@ -3598,21 +4283,23 @@ mod cuda_impl {
                                                     kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
                                                     mark_pt_dirty();
                                                 }
-                                                single_disp = Some((st_s.pos, st_s.cur_tok, suf_drafts, step_max_k, st_s.sampling));
+                                                single_disp = Some((st_s.pos, st_s.cur_tok, suf_drafts, step_max_k, st_s.sampling, is_guided));
                                             }
                                         }
                                     }
-                                    if let Some((s_pos, s_tok, suf_drafts, step_max_k, sampling_c)) = single_disp {
+                                    if let Some((s_pos, s_tok, suf_drafts, step_max_k, sampling_c, guided_c)) = single_disp {
                                         let draft_seed = if sampling_c.is_greedy() { 0 } else {
                                             splitmix64(&mut active_slots[si].as_mut().unwrap().rng_state)
                                         };
-                                        cmd = StepCmd::DecodeMtp { slot: si, pos: s_pos, cur_tok: s_tok, ple_prev2: ple_prev2_before[0], suf_drafts, max_k: step_max_k, sampling: sampling_c, draft_seed };
+                                        cmd = StepCmd::DecodeMtp { slot: si, pos: s_pos, cur_tok: s_tok, ple_prev2: ple_prev2_before[0], suf_drafts, max_k: step_max_k, sampling: sampling_c, draft_seed, guided: guided_c };
                                         dispatched_mtp = true;
                                     }
-                                } else if bmtp_state.is_some() && mtp_k > 0 && slots.len() >= 2 && slots.len() <= max_slots.min(32) {
+                                } else if bmtp_state.is_some() && slots.iter().all(|&si| active_slots[si as usize].as_ref().map(|a| a.json_guide.is_none()).unwrap_or(true)) && ((use_batch_dflash2 && df_state.is_some() && (!df_has_t1 || srv_mtp.is_some()) && slots.len() <= BDF_MAX_C_LOC * tp_size) || (srv_mtp.is_some() && mtp_k > 0)) && slots.len() >= 2 && slots.len() <= max_slots.min(32) {
                                     let c_now = slots.len();
-                                    let max_k_lim = if use_batch_dflash2 { df_k_model } else { mtp_k_max };
-                                    let max_k_by_m = (BMTP_MAX_M / c_now).saturating_sub(1).min(max_k_lim);
+                                    let max_k_lim = if use_batch_dflash2 {
+                                        if offload_moe_layers > 0 { offload_df_ctrl.max_k.min(df_k_model) } else { df_k_model }
+                                    } else { mtp_k_max };
+                                    let max_k_by_m = (bmtp_max_m / c_now).saturating_sub(1).min(max_k_lim);
                                     let auto_k = {
                                         let (mut sn, mut sd) = (0.0f32, 0.0f32);
                                         for &si_i in &slots {
@@ -3622,7 +4309,17 @@ mod cuda_impl {
                                         }
                                         let p_hat = if sd > 0.0 { (sn / sd).clamp(0.0, 0.99) } else { 0.86 };
                                         if use_batch_dflash2 {
-                                            let cands: &[usize] = if c_now <= 4 {
+                                            let cands: &[usize] = if is_sm60 {
+                                                if c_now <= 4 {
+                                                    if df_k_model > 7 { &[3, 5, 7] } else { &[2, 4, 7] }
+                                                } else if c_now <= 8 {
+                                                    &[2, 3, 5]
+                                                } else if c_now <= 16 {
+                                                    &[1, 2, 3]
+                                                } else {
+                                                    &[]
+                                                }
+                                            } else if c_now <= 4 {
                                                 if df_k_model > 7 { &[3, 5, 7, 11, 15] } else { &[2, 4, 7] }
                                             } else if c_now <= 8 {
                                                 if df_k_model > 7 { &[3, 5, 7, 11, 15] } else { &[2, 4, 7] }
@@ -3647,6 +4344,16 @@ mod cuda_impl {
                                                 }
                                                 let cost_k = if c_now <= 32 && k < 16 && bdf_ema_n[c_now][0] >= 2 && bdf_ema_n[c_now][k] >= 2 && bdf_ema_ms[c_now][0] > 0.5 {
                                                     (bdf_ema_ms[c_now][k] / bdf_ema_ms[c_now][0]).clamp(1.25, 6.5)
+                                                } else if is_sm60 {
+                                                    if c_now <= 4 {
+                                                        match k { 1 => 1.75, 2 => 2.00, 3 => 2.20, 4 => 2.40, 5 => 2.55, 6 => 2.70, 7 => 2.85, _ => 4.20 }
+                                                    } else if c_now <= 8 {
+                                                        match k { 1 => 1.60, 2 => 1.90, 3 => 2.15, 4 => 2.55, 5 => 3.05, 6 => 3.55, 7 => 4.00, _ => 5.20 }
+                                                    } else if c_now <= 16 {
+                                                        match k { 1 => 1.65, 2 => 2.20, 3 => 2.90, _ => 4.00 }
+                                                    } else {
+                                                        match k { 1 => 2.10, 2 => 3.15, 3 => 4.20, _ => 5.20 }
+                                                    }
                                                 } else if c_now <= 4 {
                                                     match k { 1 => 1.75, 2 => 2.00, 3 => 2.20, 4 => 2.40, 5 => 2.58, 6 => 2.72, 7 => 2.85, 8..=11 => 4.05, _ => 4.95 }
                                                 } else if c_now <= 8 {
@@ -3664,8 +4371,10 @@ mod cuda_impl {
                                             }
                                             if best_k > 0 {
                                                 best_k
-                                            } else if (decode_round & 31) == 0 {
-                                                let pk = if c_now <= 8 { 2usize } else { 3usize };
+                                            } else if !cands.is_empty() && (decode_round & 31) == 0 {
+                                                let pk = if is_sm60 {
+                                                    if c_now <= 4 { 3usize } else if c_now <= 8 { 2usize } else { 1usize }
+                                                } else if c_now <= 8 { 2usize } else { 3usize };
                                                 pk.min(max_k_by_m)
                                             } else {
                                                 0
@@ -3745,7 +4454,7 @@ mod cuda_impl {
                                         let one_ple = ple_host.lookup_sequence(&mut st_s.ple_prev2, &[st_s.cur_tok]).unwrap_or_else(|_| vec![0u16; H]);
                                         ple_flat.extend_from_slice(&one_ple);
                                     }
-                                    let use_topk = slots.iter().any(|&si| active_slots[si as usize].as_ref().map(|a| !a.sampling.is_greedy()).unwrap_or(false));
+                                    let use_topk = slots.iter().any(|&si| active_slots[si as usize].as_ref().map(|a| !a.sampling.is_greedy() || a.json_guide.is_some()).unwrap_or(false));
                                     cmd = StepCmd::Decode { slots, pos, tokens, ple_flat, use_topk };
                                 }
                             }
@@ -3843,6 +4552,7 @@ mod cuda_impl {
                                         completion_tokens: generated.len(),
                                         reasoning_tokens: think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(think_tokens),
                                         think_budget_forced: think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                        spec_stats: SpecStats::default(),
                                     });
                                     let mut pt = shared_page_table.lock().unwrap();
                                     kv_pool.free_slot(pf.slot, &mut pt);
@@ -3865,7 +4575,9 @@ mod cuda_impl {
                                         rng_state,
                                         has_last_hyper: false,
                                         suffix_hist: { let mut sh = pf.req.prompt_ids.clone(); sh.push(nt as i64); sh },
-                                            bmtp_acc_num: 1.72, bmtp_acc_den: 2.0,
+                                        bmtp_acc_num: 1.72, bmtp_acc_den: 2.0,
+                                        spec_stats: SpecStats::default(),
+                                        json_guide: None,
                                     });
                                     active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
                                 }
@@ -3996,7 +4708,7 @@ mod cuda_impl {
                                 unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, ci, HC as i32, H as i32, st); }
                                 run_hc_mix(&lg.mlp_hc, ci, true);
                                 let moe_in = cur_ar_src(ar_step);
-                                run_moe(&lg.moe, clen, moe_in);
+                                run_moe(l, &lg.moe, clen, moe_in);
                                 do_allreduce(ci, ar_step); ar_step = ar_step.wrapping_add(1);
                                 unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, ci, HC as i32, H as i32, st); }
                             }
@@ -4128,8 +4840,9 @@ mod cuda_impl {
                                 if r == 0 {
                                     let pf = pending_prefill.take().unwrap();
                                     let mut rng_state = init_rng_state(pf.req.sampling.seed, (pf.slot as u64).wrapping_add(pf.req.prompt_ids.len() as u64).wrapping_add(total_reqs.load(Ordering::Relaxed) as u64));
+                                    let mut json_guide = pf.req.json_schema_guide.as_ref().map(|s| JsonGuideState::new(Arc::clone(s)));
                                     let nt = if use_topk {
-                                        let mut cands = Vec::with_capacity(64);
+                                        let mut cands = Vec::with_capacity(16 * tp_size);
                                         for kr in 0..tp_size {
                                             for tk in 0..16 {
                                                 let p = topk_slots[0][kr][tk].load(Ordering::Acquire);
@@ -4138,7 +4851,22 @@ mod cuda_impl {
                                                 cands.push((id, v));
                                             }
                                         }
-                                        sample_from_candidates(&cands, &pf.req.sampling, &mut rng_state)
+                                        if let Some(ref mut jg) = json_guide {
+                                            let filtered = vocab_guide.filter_candidates(jg, &cands);
+                                            let chosen = if !filtered.is_empty() {
+                                                if pf.req.sampling.is_greedy() {
+                                                    filtered.iter().copied().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).unwrap().0
+                                                } else {
+                                                    sample_from_candidates(&filtered, &pf.req.sampling, &mut rng_state)
+                                                }
+                                            } else {
+                                                vocab_guide.fallback_token(jg)
+                                            };
+                                            vocab_guide.advance_token(jg, chosen);
+                                            chosen
+                                        } else {
+                                            sample_from_candidates(&cands, &pf.req.sampling, &mut rng_state)
+                                        }
                                     } else {
                                         let mut bv = -1e30f32; let mut best = 0i32;
                                         for k in 0..tp_size {
@@ -4150,7 +4878,9 @@ mod cuda_impl {
                                         best
                                     };
                                     if let Some(sid) = pf.last_save_id {
-                                        prefix_index.set_first_tok(sid, nt); if let Some(ref d) = prefix_disk_dir { let _ = prefix_index.save_disk_index(d); }
+                                        if json_guide.is_none() {
+                                            prefix_index.set_first_tok(sid, nt); if let Some(ref d) = prefix_disk_dir { let _ = prefix_index.save_disk_index(d); }
+                                        }
                                     }
                                     let mut think_budget = pf.req.thinking_token_budget.and_then(|b| {
                                         think_markers.clone().map(|m| ThinkBudget::new(b, m, &pf.req.prompt_ids, pf.req.enable_thinking))
@@ -4194,6 +4924,7 @@ mod cuda_impl {
                                             completion_tokens: generated.len(),
                                             reasoning_tokens: think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(think_tokens),
                                             think_budget_forced: think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                            spec_stats: SpecStats::default(),
                                         });
                                         let mut pt = shared_page_table.lock().unwrap();
                                         kv_pool.free_slot(pf.slot, &mut pt);
@@ -4216,6 +4947,8 @@ mod cuda_impl {
                                             has_last_hyper: true,
                                             suffix_hist: { let mut sh = pf.req.prompt_ids.clone(); sh.push(nt as i64); sh },
                                             bmtp_acc_num: 1.72, bmtp_acc_den: 2.0,
+                                            spec_stats: SpecStats::default(),
+                                            json_guide,
                                         });
                                         active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
                                     }
@@ -4247,6 +4980,7 @@ mod cuda_impl {
                             }
                         }
                         StepCmd::Decode { slots, pos, tokens, ple_flat, use_topk } => {
+                            cache_step_stats.set((0, 0));
                             let step_t0 = if r == 0 { Some(std::time::Instant::now()) } else { None };
                             let mut just_captured_dec = false;
                             let m = slots.len();
@@ -4271,8 +5005,8 @@ mod cuda_impl {
                             if use_serve_graph && m <= GQA_SPLITK_MAX_M && dgw_ok {
                                 if !decode_graphs.contains_key(&gkey) {
                                     just_captured_dec = true;
-                                    let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
-                                    let ar_buf1 = if bank1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                    let ar_buf0 = if bank0 == 0 { d_ar_vram0 } else { d_ar_vram1 };
+                                    let ar_buf1 = if bank1 == 0 { d_ar_vram0 } else { d_ar_vram1 };
                                     let can_cap = sync_both_ok((m == 1 || decode_graphs.len() < 64) && unsafe { v100_sm70_mem_free_mb() } >= 128);
                                     let mut exec: *mut c_void = std::ptr::null_mut();
                                     let cap_ok = if can_cap { unsafe {
@@ -4333,15 +5067,15 @@ mod cuda_impl {
                                                         qi += 1;
                                                     }
                                                 }
-                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
-                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank0, r as i32, tp_size as i32, st,
+                                                v100_sm70_p2p128_hc_inject_2048_vram_graph(
+                                                    d_hyper, d_hc_inj, ar_buf0, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank0, ((l & 1) * 2) as i32, r as i32, tp_size as i32, st,
                                                 );
                                                 run_hc_mix(&lg.mlp_hc, mi, true);
-                                                run_moe(&lg.moe, m, ar_buf1);
-                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
-                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank1, r as i32, tp_size as i32, st,
+                                                run_moe(l, &lg.moe, m, ar_buf1);
+                                                v100_sm70_p2p128_hc_inject_2048_vram_graph(
+                                                    d_hyper, d_hc_inj, ar_buf1, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank1, ((l & 1) * 2 + 1) as i32, r as i32, tp_size as i32, st,
                                                 );
                                             }
                                             run_hc_mix(&final_hc, mi, false);
@@ -4447,7 +5181,7 @@ mod cuda_impl {
                                     do_allreduce(mi, ar_step); ar_step = ar_step.wrapping_add(1); unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
                                     run_hc_mix(&lg.mlp_hc, mi, true);
                                     let moe_in = cur_ar_src(ar_step);
-                                    run_moe(&lg.moe, m, moe_in);
+                                    run_moe(l, &lg.moe, m, moe_in);
                                     do_allreduce(mi, ar_step); ar_step = ar_step.wrapping_add(1); unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
                                 }
                                 run_hc_mix(&final_hc, mi, false);
@@ -4462,7 +5196,7 @@ mod cuda_impl {
                                     }
                                 }
                             }
-                            if srv_mtp.is_some() {
+                            if spec_enabled {
                                 unsafe {
                                     for bi in 0..m {
                                         let sidx = slots[bi] as usize;
@@ -4502,6 +5236,18 @@ mod cuda_impl {
                                 }
                             }
                             bar.wait();
+                            if offload_moe_layers > 0 {
+                                offload_decode_steps += 1;
+                                if r == 0 && (moe_cache_trace || offload_decode_steps == 8 || offload_decode_steps == 24 || (offload_decode_steps % 64) == 0) {
+                                    let (th, tm) = cache_tot_stats.get();
+                                    let tot_hr = if th + tm > 0 { (th as f64) * 100.0 / ((th + tm) as f64) } else { 0.0 };
+                                    let (ce, cp) = cpu_cold_stats.get();
+                                    eprintln!(
+                                        "[Lucy Offload LRU] step={} | cache_hits={} misses={} ({:.1}%) | mode=decode batch={} | cpu_cold={} promos={}",
+                                        offload_decode_steps, th, tm, tot_hr, m, ce, cp
+                                    );
+                                }
+                            }
                             if r == 0 {
                                 if let Some(t0) = step_t0 {
                                     if ran_graph && !just_captured_dec && m >= 2 && m <= 32 {
@@ -4515,8 +5261,30 @@ mod cuda_impl {
                                     let si = slots[bi] as usize;
                                     let mut remove_slot = false;
                                     if let Some(st_s) = active_slots[si].as_mut() {
-                                        let nt = if use_topk && !st_s.sampling.is_greedy() {
-                                            let mut cands = Vec::with_capacity(64);
+                                        let nt = if let Some(ref mut jg) = st_s.json_guide {
+                                            let mut cands = Vec::with_capacity(16 * tp_size);
+                                            for kr in 0..tp_size {
+                                                for tk in 0..16 {
+                                                    let p = topk_slots[bi][kr][tk].load(Ordering::Acquire);
+                                                    let v = f32::from_bits((p >> 32) as u32);
+                                                    let id = (p & 0xFFFF_FFFF) as i32;
+                                                    cands.push((id, v));
+                                                }
+                                            }
+                                            let filtered = vocab_guide.filter_candidates(jg, &cands);
+                                            let chosen = if !filtered.is_empty() {
+                                                if st_s.sampling.is_greedy() {
+                                                    filtered.iter().copied().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).unwrap().0
+                                                } else {
+                                                    sample_from_candidates(&filtered, &st_s.sampling, &mut st_s.rng_state)
+                                                }
+                                            } else {
+                                                vocab_guide.fallback_token(jg)
+                                            };
+                                            vocab_guide.advance_token(jg, chosen);
+                                            chosen
+                                        } else if use_topk && !st_s.sampling.is_greedy() {
+                                            let mut cands = Vec::with_capacity(16 * tp_size);
                                             for kr in 0..tp_size {
                                                 for tk in 0..16 {
                                                     let p = topk_slots[bi][kr][tk].load(Ordering::Acquire);
@@ -4546,6 +5314,7 @@ mod cuda_impl {
                                             best
                                         };
                                         st_s.pos += 1;
+                                        st_s.spec_stats.record_decode_step();
                                         st_s.has_last_hyper = true;
                                         let nt = if let Some(tb) = &mut st_s.think_budget { tb.filter(nt).0 } else { nt };
                                         let is_eos = nt as i64 == EOS_ID || nt == 248046;
@@ -4556,6 +5325,7 @@ mod cuda_impl {
                                                 completion_tokens: st_s.generated.len(),
                                                 reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                 think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                spec_stats: st_s.spec_stats,
                                             });
                                             remove_slot = true;
                                         } else {
@@ -4591,6 +5361,7 @@ mod cuda_impl {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: st_s.spec_stats,
                                                 });
                                                 remove_slot = true;
                                             } else if !remove_slot && (hit_max_new(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new, st_s.think_budget.as_ref()) || st_s.pos + 1 >= max_seq) {
@@ -4600,6 +5371,7 @@ mod cuda_impl {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: st_s.spec_stats,
                                                 });
                                                 remove_slot = true;
                                             }
@@ -4616,17 +5388,20 @@ mod cuda_impl {
                                 active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
                             }
                         }
-                        StepCmd::DecodeMtp { slot, pos, cur_tok, ple_prev2, suf_drafts, max_k, sampling, draft_seed } => {
-                            let mtp = srv_mtp.as_ref().unwrap();
+                        StepCmd::DecodeMtp { slot, pos, cur_tok, ple_prev2, suf_drafts, max_k, sampling, draft_seed, guided } => {
+                            cache_step_stats.set((0, 0));
+                            let vscr = verify_scratch.as_ref().unwrap();
                             let step_use_df = use_dflash2 && suf_drafts.is_none();
                             let step_df_needs_mtp = step_use_df && df_state.as_ref().map(|d| d.has_t1).unwrap_or(true);
-                            let mtp_k: usize = if let Some(ref sv) = suf_drafts { sv.len().max(1).min(mtp_vm_cap.saturating_sub(1)) } else if step_use_df { max_k.min(df_k_model).min(mtp_vm_cap.saturating_sub(1)) } else if use_adaptive_k && mtp_k_max >= 2 { adaptive_k.current_k.min(max_k) } else { max_k };
+                            let mtp_k: usize = if let Some(ref sv) = suf_drafts { sv.len().max(1).min(mtp_vm_cap.saturating_sub(1)) } else if step_use_df { max_k.min(df_c1_max_k).min(mtp_vm_cap.saturating_sub(1)) } else if use_adaptive_k && mtp_k_max >= 2 { adaptive_k.current_k.min(max_k) } else { max_k };
                             let mtp_vm: usize = 1 + mtp_k;
-                            if mtp_kv_owner != Some(slot) || mtp_kv_pos + mtp_vm >= mtp.max_kv {
-                                mtp_kv_owner = Some(slot);
-                                mtp_kv_pos = 0;
+                            if let Some(ref mtp) = srv_mtp {
+                                if mtp_kv_owner != Some(slot) || mtp_kv_pos + mtp_vm >= mtp.max_kv {
+                                    mtp_kv_owner = Some(slot);
+                                    mtp_kv_pos = 0;
+                                }
                             }
-                            let mut run_mtp_step_srv = |tok_id: i64, d_in_h: *const c_void, mpos: usize, do_sample: bool, ar_s: &mut u32| -> i32 {
+                            let mut run_mtp_step_srv = |mtp: &SrvMtpWeights, tok_id: i64, d_in_h: *const c_void, mpos: usize, do_sample: bool, ar_s: &mut u32| -> i32 {
                                 let idx = (tok_id as usize).min(VOCAB - 1);
                                 let emb = &embed_host[idx * H..(idx + 1) * H];
                                 let b0 = (*ar_s & 1) as i32;
@@ -4641,8 +5416,8 @@ mod cuda_impl {
                                 let mut ran_dg = false;
                                 if use_serve_graph && mtp_draft_warmed.contains(&gkey) {
                                     if !mtp_draft_graphs.contains_key(&gkey) {
-                                        let ar_b0 = if b0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
-                                        let ar_b1 = if b1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                        let ar_b0 = if b0 == 0 { d_ar_vram0 } else { d_ar_vram1 };
+                                        let ar_b1 = if b1 == 0 { d_ar_vram0 } else { d_ar_vram1 };
                                         let mut exec: *mut c_void = std::ptr::null_mut();
                                         let cap_ok = unsafe {
                                             if v100_sm70_q4_graph_begin_capture(st) == 0 {
@@ -4664,18 +5439,18 @@ mod cuda_impl {
                                                     GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                                 );
                                                 v100_sm70_w8a16_linear_f16(d_gqa_out, mtp.gqa.o_proj.i8p, mtp.gqa.o_proj.sc, ar_b0, 1, H as i32, (gqa_nqh_rank * GQA_HD) as i32, st);
-                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
-                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, 1, b0, r as i32, tp_size as i32, st,
+                                                v100_sm70_p2p128_hc_inject_2048_vram_graph(
+                                                    d_hyper, d_hc_inj, ar_b0, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, 1, b0, -1, r as i32, tp_size as i32, st,
                                                 );
                                                 run_hc_mix(&mtp.mlp_hc, 1, true);
                                                 v100_sm70_w8a16_router_topk256_f16(d_mixed, mtp.router.i8p, mtp.router.sc, d_topk_ids, d_topk_w, 1, H as i32, st);
                                                 v100_sm70_w4a8_g128_moe_ep4_f16(d_mixed, mtp.gate_qw, mtp.gate_sc, mtp.up_qw, mtp.up_sc, mtp.down_qw, mtp.down_sc, d_topk_ids, d_topk_w, ar_b1, 1, TOP_K as i32, e_start as i32, experts_per_rank as i32, H as i32, MOE_INTER as i32, st);
                                                 v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, mtp.sh_g.i8p, mtp.sh_g.sc, mtp.sh_u.i8p, mtp.sh_u.sc, mtp.sh_gs, d_sh_g, d_sh_gs, 1, shared_inter_rank as i32, H as i32, st);
                                                 v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_gs, ar_b1, 1, H as i32, shared_inter_rank as i32, st);
-                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
-                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, 1, b1, r as i32, tp_size as i32, st,
+                                                v100_sm70_p2p128_hc_inject_2048_vram_graph(
+                                                    d_hyper, d_hc_inj, ar_b1, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, 1, b1, -1, r as i32, tp_size as i32, st,
                                                 );
                                                 if do_sample {
                                                     run_hc_mix(&mtp.final_hc, 1, false);
@@ -4762,13 +5537,26 @@ mod cuda_impl {
                             } else if step_use_df {
                                 let t1: i64 = if step_df_needs_mtp {
                                     let slot_last_h = unsafe { (d_last_hyper_slots as *const u8).add(slot * HC_H * 2) as *const c_void };
-                                    run_mtp_step_srv(cur_tok, slot_last_h, mtp_kv_pos, true, &mut ar_step) as i64
+                                    run_mtp_step_srv(srv_mtp.as_ref().unwrap(), cur_tok, slot_last_h, mtp_kv_pos, true, &mut ar_step) as i64
                                 } else { 0 };
                                 if r == 0 { if let Some(ref df) = df_state {
                                     let df_k_max = mtp_k.min(df.block_size - 1);
-                                    let b_eff = df.block_size;
+                                    if active_slots[slot].as_ref().map(|s| s.spec_stats.spec_steps == 0).unwrap_or(false) {
+                                        c1_df_ema_acc[slot] = 6.0;
+                                        c1_df_steps[slot] = 0;
+                                    }
+                                    let c1_k_lim: usize = if is_sm60 && df_trunc_blk && !guided && c1_df_steps[slot] >= 3 && c1_df_ema_acc[slot] < 2.8 {
+                                        df_k_max.min(3)
+                                    } else {
+                                        df_k_max
+                                    };
+                                    let b_eff: usize = if df_trunc_blk {
+                                        if c1_k_lim + 1 <= 4 { 4 } else if c1_k_lim + 1 <= 8 { 8 } else { df.block_size }
+                                    } else {
+                                        df.block_size
+                                    }.min(df.block_size);
                                     let m_pred_slot = b_eff - df.pred_start;
-                                    let m_pred_run = if df.has_t1 { df_k_max.saturating_sub(1).min(m_pred_slot) } else { df_k_max.min(m_pred_slot) };
+                                    let m_pred_run = if df.has_t1 { c1_k_lim.saturating_sub(1).min(m_pred_slot) } else { c1_k_lim.min(m_pred_slot) };
                                     let has_ctx = df_slot_ctx_start[slot] <= pos && df_slot_ctx_end[slot] > df_slot_ctx_start[slot];
                                     let lo = if has_ctx { df_slot_ctx_start[slot].max(pos.saturating_sub(DF_MAX_CTX - 1)) } else { pos };
                                     let c_len = if has_ctx { df_slot_ctx_end[slot].min(pos).saturating_sub(lo) } else { 0 };
@@ -4824,15 +5612,34 @@ mod cuda_impl {
                                     }
                                     let mut hp = [0.0f32; 16 * 256];
                                     for i in 0..(m_pred_run * 256) { hp[i] = f16_to_f32(hp_u16[i]); }
-                                    let mut pred = if df.has_t1 { (t1 as usize).min(VOCAB - 1) } else { cidx };
+                                    let mut jg_draft: Option<JsonGuideState> = if guided {
+                                        active_slots[slot].as_ref().and_then(|s| s.json_guide.clone())
+                                    } else {
+                                        None
+                                    };
+                                    let mut pred = cidx;
                                     let mut path = Vec::with_capacity(df_k_max);
                                     let mut q_dists: Vec<Vec<(i32, f32)>> = if !sampling.is_greedy() { Vec::with_capacity(df_k_max) } else { Vec::new() };
                                     let mut d_rng = draft_seed;
-                                    if df.has_t1 { path.push(t1); }
+                                    let mut stop_draft_eos = false;
+                                    if df.has_t1 {
+                                        let t1_eff: i32 = if let Some(ref mut jg) = jg_draft {
+                                            let cand_t1 = t1 as i32;
+                                            let eff = if vocab_guide.allows_token(jg, cand_t1) { cand_t1 } else { vocab_guide.fallback_token(jg) };
+                                            vocab_guide.advance_token(jg, eff);
+                                            if eff as i64 == EOS_ID || eff == 248046 { stop_draft_eos = true; }
+                                            eff
+                                        } else {
+                                            t1 as i32
+                                        };
+                                        pred = (t1_eff.max(0) as usize).min(VOCAB - 1);
+                                        path.push(t1_eff as i64);
+                                    }
                                     let mut surv = 1.0f32;
                                     let mut surv_cut: Option<usize> = None;
                                     let need_prob = df_surv_thresh > 0.0 || df_conf_thresh > 0.0;
                                     for i in 0..m_pred_run {
+                                        if stop_draft_eos { break; }
                                         let a_row = &df.sel_a[pred * 256..(pred + 1) * 256];
                                         let hp_row = &hp[i * 256..(i + 1) * 256];
                                         let mut ah = [0.0f32; 256];
@@ -4842,11 +5649,15 @@ mod cuda_impl {
                                         let mut scs = [-1e30f32; 16];
                                         let mut best_sc = -1e30f32;
                                         let mut best_id = top_i[i * 16];
-                                        let mut cand16: Vec<(i32, f32)> = if !sampling.is_greedy() { Vec::with_capacity(16) } else { Vec::new() };
+                                        let mut has_allowed = false;
+                                        let mut cand16: Vec<(i32, f32)> = if !sampling.is_greedy() || jg_draft.is_some() { Vec::with_capacity(16) } else { Vec::new() };
                                         for j in 0..16 {
                                             let unary = top_v[i * 16 + j];
                                             let cid = top_i[i * 16 + j];
                                             if cid < 0 || (cid as usize) >= VOCAB { continue; }
+                                            if let Some(ref jg) = jg_draft {
+                                                if !vocab_guide.allows_token(jg, cid) { continue; }
+                                            }
                                             let b_row = &df.sel_b[(cid as usize) * 256..(cid as usize + 1) * 256];
                                             let (mut d0, mut d1, mut d2, mut d3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
                                             let mut d = 0usize;
@@ -4859,16 +5670,23 @@ mod cuda_impl {
                                             }
                                             let sc = unary + (d0 + d1) + (d2 + d3);
                                             scs[j] = sc;
-                                            if !sampling.is_greedy() { cand16.push((cid, sc)); }
-                                            if sc > best_sc { best_sc = sc; best_id = cid; }
+                                            if !sampling.is_greedy() || jg_draft.is_some() { cand16.push((cid, sc)); }
+                                            if !has_allowed || sc > best_sc { best_sc = sc; best_id = cid; has_allowed = true; }
                                         }
-                                        if need_prob {
+                                        if let Some(ref jg) = jg_draft {
+                                            if !has_allowed {
+                                                best_id = vocab_guide.fallback_token(jg);
+                                                best_sc = 0.0;
+                                                cand16.push((best_id, 0.0));
+                                            }
+                                        }
+                                        if need_prob && jg_draft.is_none() {
                                             let mut sum_e = 0.0f32;
                                             for j in 0..16 {
                                                 if scs[j] > -1e20 { sum_e += (scs[j] - best_sc).exp(); }
                                             }
                                             let best_p = 1.0f32 / sum_e.max(1.0);
-                                            let step_p = if sampling.is_greedy() { best_p } else { best_p.sqrt() };
+                                            let step_p = if sampling.is_greedy() || is_sm60 { best_p } else { best_p.sqrt() };
                                             if df_surv_thresh > 0.0 {
                                                 surv *= step_p;
                                                 if surv_cut.is_none() && !path.is_empty() && surv < df_surv_thresh {
@@ -4887,13 +5705,23 @@ mod cuda_impl {
                                             q_dists.push(q_i);
                                             tok
                                         };
+                                        if let Some(ref mut jg) = jg_draft {
+                                            vocab_guide.advance_token(jg, chosen_id);
+                                            if chosen_id as i64 == EOS_ID || chosen_id == 248046 {
+                                                stop_draft_eos = true;
+                                            }
+                                        }
                                         pred = (chosen_id.max(0) as usize).min(VOCAB - 1);
                                         path.push(chosen_id as i64);
                                         if df_bucket {
                                             if let Some(cut) = surv_cut {
-                                                let target_k = if cut <= 3 { 3 } else if cut <= 7 { 7 } else if cut <= 11 { 11 } else { df_k_max };
-                                                if path.len() >= target_k.min(df_k_max) {
-                                                    let lim = target_k.min(df_k_max);
+                                                let target_k = if is_sm60 && df_c1_max_k <= 7 {
+                                                    if cut <= 2 { 2 } else if cut <= 3 { 3 } else if cut <= 5 { 5 } else { c1_k_lim }
+                                                } else {
+                                                    if cut <= 3 { 3 } else if cut <= 7 { 7 } else if cut <= 11 { 11 } else { c1_k_lim }
+                                                };
+                                                let lim = target_k.min(c1_k_lim);
+                                                if path.len() >= lim {
                                                     path.truncate(lim);
                                                     if !q_dists.is_empty() { q_dists.truncate(lim); }
                                                     break;
@@ -4901,9 +5729,14 @@ mod cuda_impl {
                                             }
                                         }
                                     }
-                                    if df_bucket && surv_cut.is_some() && path.len() > 3 {
+                                    let min_bk = if is_sm60 && df_c1_max_k <= 7 { 2 } else { 3 };
+                                    if df_bucket && surv_cut.is_some() && path.len() > min_bk {
                                         let cut = surv_cut.unwrap();
-                                        let target_k = if cut <= 3 { 3 } else if cut <= 7 { 7 } else if cut <= 11 { 11 } else { df_k_max };
+                                        let target_k = if is_sm60 && df_c1_max_k <= 7 {
+                                            if cut <= 2 { 2 } else if cut <= 3 { 3 } else if cut <= 5 { 5 } else { c1_k_lim }
+                                        } else {
+                                            if cut <= 3 { 3 } else if cut <= 7 { 7 } else if cut <= 11 { 11 } else { c1_k_lim }
+                                        };
                                         if path.len() > target_k {
                                             path.truncate(target_k);
                                             if !q_dists.is_empty() { q_dists.truncate(target_k); }
@@ -4920,7 +5753,7 @@ mod cuda_impl {
                                 let slot_last_h = unsafe { (d_last_hyper_slots as *const u8).add(slot * HC_H * 2) as *const c_void };
                                 for k in 0..mtp_k {
                                     let in_h = if k == 0 { slot_last_h } else { d_hyper as *const c_void };
-                                    let dt = run_mtp_step_srv(d_tok, in_h, mtp_kv_pos + k, true, &mut ar_step);
+                                    let dt = run_mtp_step_srv(srv_mtp.as_ref().unwrap(), d_tok, in_h, mtp_kv_pos + k, true, &mut ar_step);
                                     dv.push(dt as i64);
                                     d_tok = dt as i64;
                                 }
@@ -4933,13 +5766,13 @@ mod cuda_impl {
                             let gdn_c_bytes = 3 * gdn_conv_ch_rank * 2;
                             let gdn_r_bytes = gdn_nvh_rank * 128 * 128 * 4;
                             let slot_ple_ptr = unsafe { (d_ple_conv_st as *mut u8).add(slot * ple_st_bytes) as *mut c_void };
-                            let c1_ro_gdn = bmtp_state.is_some() && mtp_vm <= BMTP_MAX_M;
+                            let c1_ro_gdn = bmtp_state.is_some() && mtp_vm <= bmtp_max_m;
                             unsafe {
                                 if let Some(ref bmtp) = bmtp_state.as_ref().filter(|_| c1_ro_gdn) {
                                     let slot_i32 = slot as i32;
                                     v100_sm70_memcpy_h2d(bmtp.d_slot_c as *mut c_void, &slot_i32 as *const i32 as *const c_void, 4, st);
                                 } else {
-                                    v100_sm70_memcpy_d2d(mtp.d_ple_conv, slot_ple_ptr, ple_st_bytes, st);
+                                    v100_sm70_memcpy_d2d(vscr.d_ple_conv, slot_ple_ptr, ple_st_bytes, st);
                                     v100_sm70_batch_copy_slot_u4(d_mtp_conv_ptrs as *const *mut c_void, d_gdn_conv_ptrs as *const *mut c_void, 30, gdn_c_bytes as i32, 0, slot as i32, st);
                                     v100_sm70_batch_copy_slot_u4(d_mtp_rec_ptrs as *const *mut c_void, d_gdn_rec_ptrs as *const *mut c_void, 30, gdn_r_bytes as i32, 0, slot as i32, st);
                                 }
@@ -4964,12 +5797,12 @@ mod cuda_impl {
                             }
                             let bank0 = (ar_step & 1) as i32;
                             let bank1 = bank0 ^ 1;
-                            let need_topk = mtp_use_relax || !sampling.is_greedy();
+                            let need_topk = mtp_use_relax || !sampling.is_greedy() || guided;
                             let mut ran_vg = false;
                             let vg_key = (mtp_k, bank0, need_topk); if use_serve_graph && mtp_vm <= GQA_SPLITK_MAX_M && mtp_verify_warmed.contains(&vg_key) {
                                 if !mtp_verify_graphs.contains_key(&vg_key) {
-                                    let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
-                                    let ar_buf1 = if bank1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                    let ar_buf0 = if bank0 == 0 { d_ar_vram0 } else { d_ar_vram1 };
+                                    let ar_buf1 = if bank1 == 0 { d_ar_vram0 } else { d_ar_vram1 };
                                     let mut exec: *mut c_void = std::ptr::null_mut();
                                     let cap_ok = unsafe {
                                         if v100_sm70_q4_graph_begin_capture(st) == 0 {
@@ -4987,7 +5820,7 @@ mod cuda_impl {
                                                     if let Some(ref bmtp) = bmtp_state.as_ref().filter(|_| c1_ro_gdn) {
                                                         v100_sm70_qwen4_ple_dilated_conv_verify_batch_f16(d_ple_gv, d_ple_gn, d_ple_conv_st, ple.conv1d, d_hyper, bmtp.d_slot_c, 1, mtp_vmi, HC_H as i32, st);
                                                     } else {
-                                                        v100_sm70_qwen4_ple_dilated_conv_add_f16(d_ple_gv, d_ple_gn, mtp.d_ple_conv, ple.conv1d, d_hyper, mtp_vmi, HC_H as i32, 1, st);
+                                                        v100_sm70_qwen4_ple_dilated_conv_add_f16(d_ple_gv, d_ple_gn, vscr.d_ple_conv, ple.conv1d, d_hyper, mtp_vmi, HC_H as i32, 1, st);
                                                     }
                                                 }
                                                 run_hc_mix(&lg.attn_hc, mtp_vmi, true);
@@ -5005,10 +5838,10 @@ mod cuda_impl {
                                                             v100_sm70_gdn_conv1d_silu_verify_batch_f16(bmtp.saved_qkv_in[gi], gdn_conv_st[gi], g.conv1d, bmtp.saved_qkv_out[gi], bmtp.d_slot_c, 1, mtp_vmi, gdn_conv_ch_rank as i32, st);
                                                             v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(bmtp.saved_qkv_out[gi], d_z, bmtp.saved_dec[gi], bmtp.saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, bmtp.d_slot_c, 1, mtp_vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
                                                         } else {
-                                                            v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, mtp.saved_qkv[gi], gdn_conv_ch_rank as i32, g.in_z.i8p, g.in_z.sc, d_z, gdn_z_rank as i32, mtp_vmi, H as i32, st);
-                                                            v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, mtp.saved_dec[gi], mtp.saved_beta[gi], mtp_vmi, gdn_nvh_rank as i32, H as i32, st);
-                                                            v100_sm70_gdn_conv1d_silu_prefill_f16(mtp.saved_qkv[gi], mtp.gdn_conv[gi], g.conv1d, d_qkv_out, mtp_vmi, gdn_conv_ch_rank as i32, st);
-                                                            v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, mtp.saved_dec[gi], mtp.saved_beta[gi], g.norm_w, mtp.gdn_rec[gi], d_gdn_out, mtp_vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
+                                                            v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, vscr.saved_qkv[gi], gdn_conv_ch_rank as i32, g.in_z.i8p, g.in_z.sc, d_z, gdn_z_rank as i32, mtp_vmi, H as i32, st);
+                                                            v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, vscr.saved_dec[gi], vscr.saved_beta[gi], mtp_vmi, gdn_nvh_rank as i32, H as i32, st);
+                                                            v100_sm70_gdn_conv1d_silu_prefill_f16(vscr.saved_qkv[gi], vscr.gdn_conv[gi], g.conv1d, d_qkv_out, mtp_vmi, gdn_conv_ch_rank as i32, st);
+                                                            v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, vscr.saved_dec[gi], vscr.saved_beta[gi], g.norm_w, vscr.gdn_rec[gi], d_gdn_out, mtp_vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
                                                         }
                                                         v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_buf0, mtp_vmi, H as i32, gdn_z_rank as i32, st);
                                                         gi += 1;
@@ -5046,18 +5879,18 @@ mod cuda_impl {
                                                         qi += 1;
                                                     }
                                                 }
-                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
-                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mtp_vmi, bank0, r as i32, tp_size as i32, st,
+                                                v100_sm70_p2p128_hc_inject_2048_vram_graph(
+                                                    d_hyper, d_hc_inj, ar_buf0, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mtp_vmi, bank0, ((l & 1) * 2) as i32, r as i32, tp_size as i32, st,
                                                 );
                                                 run_hc_mix(&lg.mlp_hc, mtp_vmi, true);
-                                                run_moe(&lg.moe, mtp_vm, ar_buf1);
-                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
-                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mtp_vmi, bank1, r as i32, tp_size as i32, st,
+                                                run_moe(l, &lg.moe, mtp_vm, ar_buf1);
+                                                v100_sm70_p2p128_hc_inject_2048_vram_graph(
+                                                    d_hyper, d_hc_inj, ar_buf1, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mtp_vmi, bank1, ((l & 1) * 2 + 1) as i32, r as i32, tp_size as i32, st,
                                                 );
                                             }
-                                            v100_sm70_memcpy_d2d(mtp.d_verify_hyper, d_hyper, mtp_vm * HC_H * 2, st);
+                                            v100_sm70_memcpy_d2d(vscr.d_verify_hyper, d_hyper, mtp_vm * HC_H * 2, st);
                                             run_hc_mix(&final_hc, mtp_vmi, false);
                                             v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, mtp_vmi, vocab_rank as i32, H as i32, st);
                                             if need_topk {
@@ -5098,7 +5931,7 @@ mod cuda_impl {
                                             if let Some(ref bmtp) = bmtp_state.as_ref().filter(|_| c1_ro_gdn) {
                                                 v100_sm70_qwen4_ple_dilated_conv_verify_batch_f16(d_ple_gv, d_ple_gn, d_ple_conv_st, ple.conv1d, d_hyper, bmtp.d_slot_c, 1, mtp_vmi, HC_H as i32, st);
                                             } else {
-                                                v100_sm70_qwen4_ple_dilated_conv_add_f16(d_ple_gv, d_ple_gn, mtp.d_ple_conv, ple.conv1d, d_hyper, mtp_vmi, HC_H as i32, 1, st);
+                                                v100_sm70_qwen4_ple_dilated_conv_add_f16(d_ple_gv, d_ple_gn, vscr.d_ple_conv, ple.conv1d, d_hyper, mtp_vmi, HC_H as i32, 1, st);
                                             }
                                         }
                                     }
@@ -5119,10 +5952,10 @@ mod cuda_impl {
                                                     v100_sm70_gdn_conv1d_silu_verify_batch_f16(bmtp.saved_qkv_in[gi], gdn_conv_st[gi], g.conv1d, bmtp.saved_qkv_out[gi], bmtp.d_slot_c, 1, mtp_vmi, gdn_conv_ch_rank as i32, st);
                                                     v100_sm70_gdn_delta_rule_verify_batch_sigmoid_f16(bmtp.saved_qkv_out[gi], d_z, bmtp.saved_dec[gi], bmtp.saved_beta[gi], g.norm_w, gdn_rec_st[gi], d_gdn_out, bmtp.d_slot_c, 1, mtp_vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
                                                 } else {
-                                                    v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, mtp.saved_qkv[gi], gdn_conv_ch_rank as i32, g.in_z.i8p, g.in_z.sc, d_z, gdn_z_rank as i32, mtp_vmi, H as i32, st);
-                                                    v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, mtp.saved_dec[gi], mtp.saved_beta[gi], mtp_vmi, gdn_nvh_rank as i32, H as i32, st);
-                                                    v100_sm70_gdn_conv1d_silu_prefill_f16(mtp.saved_qkv[gi], mtp.gdn_conv[gi], g.conv1d, d_qkv_out, mtp_vmi, gdn_conv_ch_rank as i32, st);
-                                                    v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, mtp.saved_dec[gi], mtp.saved_beta[gi], g.norm_w, mtp.gdn_rec[gi], d_gdn_out, mtp_vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
+                                                    v100_sm70_w8a16_dual_linear_f16(d_mixed, g.in_qkv.i8p, g.in_qkv.sc, vscr.saved_qkv[gi], gdn_conv_ch_rank as i32, g.in_z.i8p, g.in_z.sc, d_z, gdn_z_rank as i32, mtp_vmi, H as i32, st);
+                                                    v100_sm70_gdn_ab_batch_f16(d_mixed, g.in_a, g.in_b, g.a_log, g.dt_bias, vscr.saved_dec[gi], vscr.saved_beta[gi], mtp_vmi, gdn_nvh_rank as i32, H as i32, st);
+                                                    v100_sm70_gdn_conv1d_silu_prefill_f16(vscr.saved_qkv[gi], vscr.gdn_conv[gi], g.conv1d, d_qkv_out, mtp_vmi, gdn_conv_ch_rank as i32, st);
+                                                    v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, vscr.saved_dec[gi], vscr.saved_beta[gi], g.norm_w, vscr.gdn_rec[gi], d_gdn_out, mtp_vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
                                                 }
                                                 v100_sm70_w8a16_linear_f16(d_gdn_out, g.out_proj.i8p, g.out_proj.sc, ar_in, mtp_vmi, H as i32, gdn_z_rank as i32, st);
                                             }
@@ -5167,11 +6000,11 @@ mod cuda_impl {
                                     unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mtp_vmi, HC as i32, H as i32, st); }
                                     run_hc_mix(&lg.mlp_hc, mtp_vmi, true);
                                     let moe_in = cur_ar_src(ar_step);
-                                    run_moe(&lg.moe, mtp_vm, moe_in);
+                                    run_moe(l, &lg.moe, mtp_vm, moe_in);
                                     do_allreduce(mtp_vmi, ar_step); ar_step = ar_step.wrapping_add(1);
                                     unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mtp_vmi, HC as i32, H as i32, st); }
                                 }
-                                unsafe { v100_sm70_memcpy_d2d(mtp.d_verify_hyper, d_hyper, mtp_vm * HC_H * 2, st); }
+                                unsafe { v100_sm70_memcpy_d2d(vscr.d_verify_hyper, d_hyper, mtp_vm * HC_H * 2, st); }
                                 run_hc_mix(&final_hc, mtp_vmi, false);
                                 unsafe {
                                     v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, mtp_vmi, vocab_rank as i32, H as i32, st);
@@ -5182,7 +6015,7 @@ mod cuda_impl {
                                     }
                                 }
                             }
-                            let (n_accept, bonus): (usize, i32) = if !sampling.is_greedy() {
+                            let (n_accept, bonus): (usize, i32) = if guided || !sampling.is_greedy() {
                                 let mut loc_tids = vec![0i32; mtp_vm * 16];
                                 let mut loc_tvals = vec![-1e30f32; mtp_vm * 16];
                                 unsafe {
@@ -5198,22 +6031,65 @@ mod cuda_impl {
                                 }
                                 bar.wait();
                                 if r == 0 {
-                                    let mut target_dists: Vec<Vec<(i32, f32)>> = Vec::with_capacity(mtp_vm);
-                                    for bi in 0..mtp_vm {
-                                        let mut cands: Vec<(i32, f32)> = Vec::with_capacity(32);
-                                        for kr in 0..tp_size {
-                                            for tk in 0..16 {
-                                                let pv = topk_slots[bi][kr][tk].load(Ordering::Acquire);
-                                                cands.push(((pv & 0xFFFF_FFFF) as i32, f32::from_bits((pv >> 32) as u32)));
+                                    let (na, b_tok) = if guided && sampling.is_greedy() {
+                                        let mut jg_ver = active_slots[slot].as_ref().unwrap().json_guide.clone().unwrap();
+                                        let mut na_acc = 0usize;
+                                        let mut bonus_tok = EOS_ID as i32;
+                                        for bi in 0..mtp_vm {
+                                            let mut cands: Vec<(i32, f32)> = Vec::with_capacity(16 * tp_size);
+                                            for kr in 0..tp_size {
+                                                for tk in 0..16 {
+                                                    let pv = topk_slots[bi][kr][tk].load(Ordering::Acquire);
+                                                    cands.push(((pv & 0xFFFF_FFFF) as i32, f32::from_bits((pv >> 32) as u32)));
+                                                }
+                                            }
+                                            let filtered = vocab_guide.filter_candidates(&jg_ver, &cands);
+                                            let target_tok = if !filtered.is_empty() {
+                                                filtered.iter().copied().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).unwrap().0
+                                            } else {
+                                                vocab_guide.fallback_token(&jg_ver)
+                                            };
+                                            if bi < mtp_k && target_tok as i64 == drafts[bi] {
+                                                vocab_guide.advance_token(&mut jg_ver, target_tok);
+                                                na_acc += 1;
+                                            } else {
+                                                bonus_tok = target_tok;
+                                                break;
                                             }
                                         }
-                                        target_dists.push(build_candidate_dist(&cands, &sampling));
-                                    }
-                                    let draft_dists = df_draft_dists_shared.lock().unwrap().clone();
-                                    let (na, b_tok) = verify_speculative_sampling(
-                                        &drafts, &draft_dists, &target_dists,
-                                        &mut active_slots[slot].as_mut().unwrap().rng_state,
-                                    );
+                                        (na_acc, bonus_tok)
+                                    } else {
+                                        let mut jg_ver_opt = if guided {
+                                            active_slots[slot].as_ref().and_then(|s| s.json_guide.clone())
+                                        } else {
+                                            None
+                                        };
+                                        let mut target_dists: Vec<Vec<(i32, f32)>> = Vec::with_capacity(mtp_vm);
+                                        for bi in 0..mtp_vm {
+                                            let mut cands: Vec<(i32, f32)> = Vec::with_capacity(16 * tp_size);
+                                            for kr in 0..tp_size {
+                                                for tk in 0..16 {
+                                                    let pv = topk_slots[bi][kr][tk].load(Ordering::Acquire);
+                                                    cands.push(((pv & 0xFFFF_FFFF) as i32, f32::from_bits((pv >> 32) as u32)));
+                                                }
+                                            }
+                                            if let Some(ref mut jg_ver) = jg_ver_opt {
+                                                let filtered = vocab_guide.filter_candidates(jg_ver, &cands);
+                                                let eff = if !filtered.is_empty() { filtered } else { vec![(vocab_guide.fallback_token(jg_ver), 0.0)] };
+                                                target_dists.push(build_candidate_dist(&eff, &sampling));
+                                                if bi < mtp_k {
+                                                    vocab_guide.advance_token(jg_ver, drafts[bi] as i32);
+                                                }
+                                            } else {
+                                                target_dists.push(build_candidate_dist(&cands, &sampling));
+                                            }
+                                        }
+                                        let draft_dists = df_draft_dists_shared.lock().unwrap().clone();
+                                        verify_speculative_sampling(
+                                            &drafts, &draft_dists, &target_dists,
+                                            &mut active_slots[slot].as_mut().unwrap().rng_state,
+                                        )
+                                    };
                                     spec_accept_slots[0].store(((na as u64) << 32) | ((b_tok as u32) as u64), Ordering::Release);
                                 }
                                 bar.wait();
@@ -5287,7 +6163,7 @@ mod cuda_impl {
                                 }
                                 v100_sm70_memcpy_d2d(
                                     (d_last_hyper_slots as *mut u8).add(slot * HC_H * 2) as *mut c_void,
-                                    (mtp.d_verify_hyper as *const u8).add(n_accept * HC_H * 2) as *const c_void,
+                                    (vscr.d_verify_hyper as *const u8).add(n_accept * HC_H * 2) as *const c_void,
                                     HC_H * 2, st,
                                 );
                                 if let Some(ref bmtp) = bmtp_state.as_ref().filter(|_| c1_ro_gdn) {
@@ -5297,7 +6173,7 @@ mod cuda_impl {
                                     v100_sm70_gdn_conv_commit_all30_f16(bmtp.d_saved_qkv_in_ptrs, d_gdn_conv_ptrs as *const *mut c_void, bmtp.d_slot_c, bmtp.d_keep_k, 1, mtp_vmi, gdn_conv_ch_rank as i32, 30, st);
                                     v100_sm70_gdn_rec_commit_all30_f16(bmtp.d_saved_qkv_out_ptrs, bmtp.d_saved_dec_ptrs, bmtp.d_saved_beta_ptrs, d_gdn_rec_ptrs as *const *mut f32, bmtp.d_slot_c, bmtp.d_keep_k, 1, mtp_vmi, gdn_nkh_rank as i32, gdn_nvh_rank as i32, 30, st);
                                 } else if n_accept == mtp_k {
-                                    v100_sm70_memcpy_d2d(slot_ple_ptr, mtp.d_ple_conv, ple_st_bytes, st);
+                                    v100_sm70_memcpy_d2d(slot_ple_ptr, vscr.d_ple_conv, ple_st_bytes, st);
                                     v100_sm70_batch_copy_slot_u4(d_gdn_conv_ptrs as *const *mut c_void, d_mtp_conv_ptrs as *const *mut c_void, 30, gdn_c_bytes as i32, slot as i32, 0, st);
                                     v100_sm70_batch_copy_slot_u4(d_gdn_rec_ptrs as *const *mut c_void, d_mtp_rec_ptrs as *const *mut c_void, 30, gdn_r_bytes as i32, slot as i32, 0, st);
                                 } else {
@@ -5316,8 +6192,8 @@ mod cuda_impl {
                                                     if let SrvW8Attn::Gdn(g) = &layers[l].attn {
                                                         let dc = (gdn_conv_st[gi] as *mut u8).add(slot * gdn_c_bytes) as *mut c_void;
                                                         let dr = (gdn_rec_st[gi] as *mut u8).add(slot * gdn_r_bytes) as *mut f32;
-                                                        v100_sm70_gdn_conv1d_silu_prefill_f16(mtp.saved_qkv[gi], dc, g.conv1d, d_qkv_out, keep_m, gdn_conv_ch_rank as i32, st);
-                                                        v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, mtp.saved_dec[gi], mtp.saved_beta[gi], g.norm_w, dr, d_gdn_out, keep_m, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
+                                                        v100_sm70_gdn_conv1d_silu_prefill_f16(vscr.saved_qkv[gi], dc, g.conv1d, d_qkv_out, keep_m, gdn_conv_ch_rank as i32, st);
+                                                        v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, vscr.saved_dec[gi], vscr.saved_beta[gi], g.norm_w, dr, d_gdn_out, keep_m, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
                                                         gi += 1;
                                                     }
                                                 }
@@ -5339,8 +6215,8 @@ mod cuda_impl {
                                             if let SrvW8Attn::Gdn(g) = &layers[l].attn {
                                                 let dc = (gdn_conv_st[gi] as *mut u8).add(slot * gdn_c_bytes) as *mut c_void;
                                                 let dr = (gdn_rec_st[gi] as *mut u8).add(slot * gdn_r_bytes) as *mut f32;
-                                                v100_sm70_gdn_conv1d_silu_prefill_f16(mtp.saved_qkv[gi], dc, g.conv1d, d_qkv_out, keep_m, gdn_conv_ch_rank as i32, st);
-                                                v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, mtp.saved_dec[gi], mtp.saved_beta[gi], g.norm_w, dr, d_gdn_out, keep_m, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
+                                                v100_sm70_gdn_conv1d_silu_prefill_f16(vscr.saved_qkv[gi], dc, g.conv1d, d_qkv_out, keep_m, gdn_conv_ch_rank as i32, st);
+                                                v100_sm70_gdn_delta_rule_prefill_smem64k_sigmoid_f16(d_qkv_out, d_z, vscr.saved_dec[gi], vscr.saved_beta[gi], g.norm_w, dr, d_gdn_out, keep_m, gdn_nkh_rank as i32, gdn_nvh_rank as i32, st);
                                                 gi += 1;
                                             }
                                         }
@@ -5359,21 +6235,40 @@ mod cuda_impl {
                                 df_slot_ctx_end[slot] = pos + na_tot;
                             }
                             if !step_use_df || step_df_needs_mtp {
-                                if !used_suf {
-                                    if n_accept > 0 {
-                                        run_mtp_kv_batch_srv(mtp, &drafts[..n_accept], mtp.d_verify_hyper as *const c_void, mtp_kv_pos + 1, true);
+                                if let Some(ref mtp) = srv_mtp {
+                                    if !used_suf {
+                                        if n_accept > 0 {
+                                            run_mtp_kv_batch_srv(mtp, &drafts[..n_accept], vscr.d_verify_hyper as *const c_void, mtp_kv_pos + 1, true);
+                                        }
+                                        mtp_kv_pos += n_accept + 1;
+                                    } else {
+                                        run_mtp_kv_batch_srv(mtp, &[cur_tok], d_mtp_in_h as *const c_void, mtp_kv_pos, false);
+                                        if n_accept > 0 {
+                                            run_mtp_kv_batch_srv(mtp, &drafts[..n_accept], vscr.d_verify_hyper as *const c_void, mtp_kv_pos + 1, true);
+                                        }
+                                        mtp_kv_pos += n_accept + 1;
                                     }
-                                    mtp_kv_pos += n_accept + 1;
-                                } else {
-                                    run_mtp_kv_batch_srv(mtp, &[cur_tok], d_mtp_in_h as *const c_void, mtp_kv_pos, false);
-                                    if n_accept > 0 {
-                                        run_mtp_kv_batch_srv(mtp, &drafts[..n_accept], mtp.d_verify_hyper as *const c_void, mtp_kv_pos + 1, true);
-                                    }
-                                    mtp_kv_pos += n_accept + 1;
                                 }
                             }
                             unsafe { v100_sm70_stream_sync(st); }
                             if !used_suf && use_adaptive_k && mtp_k_max >= 2 { adaptive_k.observe_step(mtp_k, n_accept, 1); }
+                            if offload_moe_layers > 0 {
+                                offload_decode_steps += 1;
+                                let (sh, sm) = cache_step_stats.get();
+                                let step_hr = if sh + sm > 0 { Some((sh as f32) / ((sh + sm) as f32)) } else { None };
+                                if step_use_df && !used_suf {
+                                    offload_df_ctrl.observe_step(mtp_k, n_accept, step_hr);
+                                }
+                                if r == 0 && (moe_cache_trace || offload_decode_steps == 8 || offload_decode_steps == 24 || (offload_decode_steps % 64) == 0) {
+                                    let (th, tm) = cache_tot_stats.get();
+                                    let tot_hr = if th + tm > 0 { (th as f64) * 100.0 / ((th + tm) as f64) } else { 0.0 };
+                                    let (ce, cp) = cpu_cold_stats.get();
+                                    eprintln!(
+                                        "[Lucy Offload LRU] step={} | cache_hits={} misses={} ({:.1}%) | df_k={} accept={} -> next_k={} (B={}, ema_p={:.2}) | cpu_cold={} promos={}",
+                                        offload_decode_steps, th, tm, tot_hr, mtp_k, n_accept, offload_df_ctrl.current_k(), offload_df_ctrl.current_k() + 1, offload_df_ctrl.ema_p, ce, cp
+                                    );
+                                }
+                            }
                             if r == 0 {
                                 let mut remove_slot = false;
                                 if let Some(st_s) = active_slots[slot].as_mut() {
@@ -5384,6 +6279,19 @@ mod cuda_impl {
                                     HostPleTable35::advance_prev2(&mut p2_new, &cand[0..=n_accept]);
                                     st_s.ple_prev2 = p2_new;
                                     st_s.pos += n_accept + 1;
+                                    st_s.spec_stats.record_spec_step(n_accept + 1);
+                                    if step_use_df && !used_suf {
+                                        let acc_f = (n_accept + 1) as f32;
+                                        if c1_df_steps[slot] == 0 {
+                                            c1_df_ema_acc[slot] = acc_f;
+                                        } else {
+                                            c1_df_ema_acc[slot] = c1_df_ema_acc[slot] * 0.65 + acc_f * 0.35;
+                                        }
+                                        if n_accept >= mtp_k && mtp_k <= 3 {
+                                            c1_df_ema_acc[slot] = c1_df_ema_acc[slot].max(4.0);
+                                        }
+                                        c1_df_steps[slot] = c1_df_steps[slot].saturating_add(1);
+                                    }
                                     st_s.has_last_hyper = true;
                                     for &raw_nt in &emitted_list {
                                         let nt = if let Some(tb) = &mut st_s.think_budget { tb.filter(raw_nt).0 } else { raw_nt };
@@ -5395,9 +6303,13 @@ mod cuda_impl {
                                                 completion_tokens: st_s.generated.len(),
                                                 reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                 think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                spec_stats: st_s.spec_stats,
                                             });
                                             remove_slot = true;
                                             break;
+                                        }
+                                        if let Some(ref mut jg) = st_s.json_guide {
+                                            vocab_guide.advance_token(jg, nt);
                                         }
                                         st_s.generated.push(nt);
                                         observe_tok(&mut st_s.in_thinking, &mut st_s.answer_tokens, &mut st_s.think_tokens, nt);
@@ -5431,6 +6343,7 @@ mod cuda_impl {
                                                 completion_tokens: st_s.generated.len(),
                                                 reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                 think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                spec_stats: st_s.spec_stats,
                                             });
                                             remove_slot = true;
                                             break;
@@ -5442,6 +6355,7 @@ mod cuda_impl {
                                                 completion_tokens: st_s.generated.len(),
                                                 reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                 think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                spec_stats: st_s.spec_stats,
                                             });
                                             remove_slot = true;
                                             break;
@@ -5460,10 +6374,10 @@ mod cuda_impl {
                             bar.wait();
                         }
                         StepCmd::DecodeMtpBatch { slots, pos, cur_toks, ple_prev2s, bmtp_k, samplings, draft_seeds, use_topk } => {
+                            cache_step_stats.set((0, 0));
                             let step_t0 = if r == 0 { Some(std::time::Instant::now()) } else { None };
                             let mut step_bdf_graphed = true;
                             let mut just_captured_any = false;
-                            let mtp = srv_mtp.as_ref().unwrap();
                             let bmtp = bmtp_state.as_ref().unwrap();
                             let c = slots.len();
                             let ci = c as i32;
@@ -5489,6 +6403,7 @@ mod cuda_impl {
                             let mut h_e_step = vec![0u16; c * H];
                             let mut pos_step = vec![0i32; c];
                             for dk in 0..mtp_draft_steps {
+                                let mtp = srv_mtp.as_ref().unwrap();
                                 for bi in 0..c {
                                     let idx = (cur_d[bi] as usize).min(VOCAB - 1);
                                     h_e_step[bi * H..(bi + 1) * H].copy_from_slice(&embed_host[idx * H..(idx + 1) * H]);
@@ -5508,8 +6423,8 @@ mod cuda_impl {
                                 if use_serve_graph && *bmtp_draft_warmed.get(&dg_key).unwrap_or(&0) >= 4 {
                                     if !bmtp_draft_graphs.contains_key(&dg_key) {
                                         just_captured_any = true;
-                                        let ar_b0 = if b0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
-                                        let ar_b1 = if b1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                        let ar_b0 = if b0 == 0 { d_ar_vram0 } else { d_ar_vram1 };
+                                        let ar_b1 = if b1 == 0 { d_ar_vram0 } else { d_ar_vram1 };
                                         let can_cap = sync_both_ok(bmtp_draft_graphs.len() < 48 && unsafe { v100_sm70_mem_free_mb() } >= 128);
                                         let mut exec: *mut c_void = std::ptr::null_mut();
                                         let cap_ok = if can_cap { unsafe {
@@ -5533,9 +6448,9 @@ mod cuda_impl {
                                                     gqa_nqh_rank as i32, gqa_nkvh_rank as i32, GQA_HD as i32, (GQA_HD as f32).powf(-0.5), st,
                                                 );
                                                 v100_sm70_w8a16_linear_f16(d_gqa_out, mtp.gqa.o_proj.i8p, mtp.gqa.o_proj.sc, ar_b0, ci, H as i32, (gqa_nqh_rank * GQA_HD) as i32, st);
-                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
-                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, ci, b0, r as i32, tp_size as i32, st,
+                                                v100_sm70_p2p128_hc_inject_2048_vram_graph(
+                                                    d_hyper, d_hc_inj, ar_b0, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, ci, b0, -1, r as i32, tp_size as i32, st,
                                                 );
                                                 run_hc_mix(&mtp.mlp_hc, ci, true);
                                                 if c <= 8 && NUM_EXPERTS == 256 && TOP_K == 8 {
@@ -5556,9 +6471,9 @@ mod cuda_impl {
                                                     v100_sm70_w8a16_linear_f16(d_sh_g, mtp.sh_d.i8p, mtp.sh_d.sc, d_sh_o, ci, H as i32, shared_inter_rank as i32, st);
                                                     v100_sm70_qwen4_shared_gate_add_f16(ar_b1, d_sh_o, d_sh_gs, ci, H as i32, st);
                                                 }
-                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
-                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, ci, b1, r as i32, tp_size as i32, st,
+                                                v100_sm70_p2p128_hc_inject_2048_vram_graph(
+                                                    d_hyper, d_hc_inj, ar_b1, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, ci, b1, -1, r as i32, tp_size as i32, st,
                                                 );
                                                 run_hc_mix(&mtp.final_hc, ci, false);
                                                 v100_sm70_w8a16_linear_f16(d_mixed, lm_head.i8p, lm_head.sc, d_logits, ci, vocab_rank as i32, H as i32, st);
@@ -5657,9 +6572,12 @@ mod cuda_impl {
                             }
                             if step_use_bdf {
                                 let df = df_state.as_ref().unwrap();
-                                let mid = (c + 1) / 2;
-                                let start_bi = if r == 0 { 0 } else { mid };
-                                let end_bi = if r == 0 { mid } else { c };
+                                let (start_bi, end_bi) = if tp_size == 1 {
+                                    (0usize, c)
+                                } else {
+                                    let chunk = (c + tp_size - 1) / tp_size;
+                                    ((r * chunk).min(c), ((r + 1) * chunk).min(c))
+                                };
                                 let c_loc = end_bi - start_bi;
                                 if c_loc > 0 {
                                     let b_eff: usize = if df_trunc_blk {
@@ -5829,8 +6747,8 @@ mod cuda_impl {
                             if use_serve_graph && m <= GQA_SPLITK_MAX_M && *bmtp_verify_warmed.get(&vg_key).unwrap_or(&0) >= 2 {
                                 if !bmtp_verify_graphs.contains_key(&vg_key) {
                                     just_captured_any = true;
-                                    let ar_buf0 = if bank0 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
-                                    let ar_buf1 = if bank1 == 0 { ring.s0[r] as *mut c_void } else { ring.s1[r] as *mut c_void };
+                                    let ar_buf0 = if bank0 == 0 { d_ar_vram0 } else { d_ar_vram1 };
+                                    let ar_buf1 = if bank1 == 0 { d_ar_vram0 } else { d_ar_vram1 };
                                     let can_cap = sync_both_ok(bmtp_verify_graphs.len() < 64 && unsafe { v100_sm70_mem_free_mb() } >= 256);
                                     let mut exec: *mut c_void = std::ptr::null_mut();
                                     let cap_ok = if can_cap { unsafe {
@@ -5897,15 +6815,15 @@ mod cuda_impl {
                                                         qi += 1;
                                                     }
                                                 }
-                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
-                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank0, r as i32, tp_size as i32, st,
+                                                v100_sm70_p2p128_hc_inject_2048_vram_graph(
+                                                    d_hyper, d_hc_inj, ar_buf0, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank0, ((l & 1) * 2) as i32, r as i32, tp_size as i32, st,
                                                 );
                                                 run_hc_mix(&lg.mlp_hc, mi, true);
-                                                run_moe(&lg.moe, m, ar_buf1);
-                                                v100_sm70_p2p128_hc_inject_2048_smallm_graph(
-                                                    d_hyper, d_hc_inj, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
-                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank1, r as i32, tp_size as i32, st,
+                                                run_moe(l, &lg.moe, m, ar_buf1);
+                                                v100_sm70_p2p128_hc_inject_2048_vram_graph(
+                                                    d_hyper, d_hc_inj, ar_buf1, d_ps0 as *const *mut c_void, d_ps1 as *const *mut c_void,
+                                                    pf_host[r], d_pf as *const *mut u32, d_pdf as *const *mut u32, d_ar_seq, mi, bank1, ((l & 1) * 2 + 1) as i32, r as i32, tp_size as i32, st,
                                                 );
                                             }
                                             v100_sm70_memcpy_d2d(bmtp.d_verify_hyper, d_hyper, m * HC_H * 2, st);
@@ -6009,7 +6927,7 @@ mod cuda_impl {
                                     unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
                                     run_hc_mix(&lg.mlp_hc, mi, true);
                                     let ar_in2 = cur_ar_src(ar_step);
-                                    run_moe(&lg.moe, m, ar_in2);
+                                    run_moe(l, &lg.moe, m, ar_in2);
                                     do_allreduce(mi, ar_step); ar_step = ar_step.wrapping_add(1);
                                     unsafe { v100_sm70_qwen4_hc_inject_f16(d_hyper, d_ar_out, d_hc_inj, mi, HC as i32, H as i32, st); }
                                 }
@@ -6066,7 +6984,7 @@ mod cuda_impl {
                                             let mut target_dists: Vec<Vec<(i32, f32)>> = Vec::with_capacity(vm);
                                             for k in 0..vm {
                                                 let row = bi * vm + k;
-                                                let mut cands: Vec<(i32, f32)> = Vec::with_capacity(32);
+                                                let mut cands: Vec<(i32, f32)> = Vec::with_capacity(16 * tp_size);
                                                 for kr in 0..tp_size {
                                                     for tk in 0..16 {
                                                         let pv = topk_slots[row][kr][tk].load(Ordering::Acquire);
@@ -6179,6 +7097,7 @@ mod cuda_impl {
                             }
                             let n_ref = ref_rows.len();
                             if n_ref > 0 {
+                                let mtp = srv_mtp.as_ref().unwrap();
                                 let nri = n_ref as i32;
                                 unsafe {
                                     v100_sm70_memcpy_h2d(bmtp.d_ref_idx as *mut c_void, ref_rows.as_ptr() as *const c_void, n_ref * 4, st);
@@ -6213,6 +7132,19 @@ mod cuda_impl {
                                 }
                             }
                             unsafe { v100_sm70_stream_sync(st); }
+                            if offload_moe_layers > 0 {
+                                offload_decode_steps += 1;
+                                if r == 0 && (moe_cache_trace || offload_decode_steps == 8 || offload_decode_steps == 24 || (offload_decode_steps % 64) == 0) {
+                                    let (th, tm) = cache_tot_stats.get();
+                                    let tot_hr = if th + tm > 0 { (th as f64) * 100.0 / ((th + tm) as f64) } else { 0.0 };
+                                    let avg_acc = if c > 0 { na_vec.iter().sum::<usize>() as f64 / (c as f64) } else { 0.0 };
+                                    let (ce, cp) = cpu_cold_stats.get();
+                                    eprintln!(
+                                        "[Lucy Offload LRU] step={} | cache_hits={} misses={} ({:.1}%) | mode=batch c={} df_k={} avg_accept={:.2} | cpu_cold={} promos={}",
+                                        offload_decode_steps, th, tm, tot_hr, c, bmtp_k, avg_acc, ce, cp
+                                    );
+                                }
+                            }
                             if r == 0 {
                                 if let Some(t0) = step_t0 {
                                     if ran_vg && !just_captured_any && (!step_use_bdf || step_bdf_graphed) && c >= 2 && c <= 32 && bmtp_k <= 15 {
@@ -6236,6 +7168,7 @@ mod cuda_impl {
                                         HostPleTable35::advance_prev2(&mut p2_new, &cand_per_slot[bi][0..=n_accept]);
                                         st_s.ple_prev2 = p2_new;
                                         st_s.pos += n_accept + 1;
+                                        st_s.spec_stats.record_spec_step(n_accept + 1);
                                         st_s.has_last_hyper = true;
                                         let trials = (n_accept + 1).min(bmtp_k) as f32;
                                         st_s.bmtp_acc_num = st_s.bmtp_acc_num * 0.65 + (n_accept as f32);
@@ -6250,6 +7183,7 @@ mod cuda_impl {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: st_s.spec_stats,
                                                 });
                                                 remove_slot = true;
                                                 break;
@@ -6286,6 +7220,7 @@ mod cuda_impl {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: st_s.spec_stats,
                                                 });
                                                 remove_slot = true;
                                                 break;
@@ -6297,6 +7232,7 @@ mod cuda_impl {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: st_s.spec_stats,
                                                 });
                                                 remove_slot = true;
                                                 break;
@@ -6330,4 +7266,4 @@ mod cuda_impl {
 }
 
 #[cfg(feature = "cuda")]
-pub use cuda_impl::{run_q35_tp1_serve, run_q35_tp2_mtp_generate, run_q35_tp2_serve};
+pub use cuda_impl::{run_q35_tp1_serve, run_q35_tp2_mtp_generate, run_q35_tp2_serve, run_q35_tp4_serve};

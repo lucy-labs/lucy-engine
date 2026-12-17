@@ -3526,7 +3526,7 @@ mod cuda_rt {
         }
     }
 
-    use crate::serve_http::{build_candidate_dist, handle_openai_conn, sample_from_candidates, sample_from_dist, splitmix64, verify_speculative_sampling, SamplingParams, ServeReq, TokEvent};
+    use crate::serve_http::{build_candidate_dist, handle_openai_conn, sample_from_candidates, sample_from_dist, splitmix64, verify_speculative_sampling, SamplingParams, ServeReq, SpecStats, TokEvent};
     use crate::think_budget::{clamp_room, ThinkBudget, ThinkMarkers};
     use crate::speculative::{verify_topk_sequence, RelaxConfig};
     #[derive(Clone)]
@@ -3705,10 +3705,12 @@ mod cuda_rt {
                 quant: quant_tag,
                 gpu_moe_layers: 48,
                 host_moe_layers: 0,
+                expert_cache_slots_per_layer: 0,
                 kv_pool_gb,
                 ram_prefix_gb: prefix_cfg.capacity_gb(),
                 drafter: drafter_tag,
                 mtp_k,
+                mtp_weights_loaded: mtp_k > 0,
                 max_slots,
                 max_seq,
             };
@@ -4662,6 +4664,7 @@ mod cuda_rt {
                     suffix_hist: Vec<i64>,
                     bmtp_acc_num: f32,
                     bmtp_acc_den: f32,
+                    spec_stats: SpecStats,
                 }
                 let init_rng_state = |seed: u64, salt: u64| -> u64 {
                     let x = if seed != 0 { seed } else { 0x9E37_79B9_7F4A_7C15u64 ^ salt.wrapping_mul(0xBF58_476D_1CE4_E5B9) };
@@ -5039,6 +5042,7 @@ mod cuda_rt {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: st_s.spec_stats,
                                                 });
                                                 kv_pool.free_slot(si, &mut pt);
                                                 pt_changed = true;
@@ -5337,6 +5341,7 @@ mod cuda_rt {
                                         completion_tokens: generated.len(),
                                         reasoning_tokens: think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(think_tokens),
                                         think_budget_forced: think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                        spec_stats: SpecStats::default(),
                                     });
                                     let mut pt = shared_page_table.lock().unwrap();
                                     kv_pool.free_slot(pf.slot, &mut pt);
@@ -5360,6 +5365,7 @@ mod cuda_rt {
                                         suffix_hist: { let mut sh = pf.req.prompt_ids.clone(); sh.push(nt as i64); sh },
                                         bmtp_acc_num: 0.0,
                                         bmtp_acc_den: 0.0,
+                                        spec_stats: SpecStats::default(),
                                     });
                                     active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
                                 }
@@ -5610,6 +5616,7 @@ mod cuda_rt {
                                             completion_tokens: generated.len(),
                                             reasoning_tokens: think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(think_tokens),
                                             think_budget_forced: think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                            spec_stats: SpecStats::default(),
                                         });
                                         let mut pt = shared_page_table.lock().unwrap();
                                         kv_pool.free_slot(pf.slot, &mut pt);
@@ -5632,6 +5639,7 @@ mod cuda_rt {
                                             suffix_hist: { let mut sh = pf.req.prompt_ids.clone(); sh.push(nt as i64); sh },
                                             bmtp_acc_num: 0.0,
                                             bmtp_acc_den: 0.0,
+                                            spec_stats: SpecStats::default(),
                                         });
                                         active_count.store(active_slots.iter().filter(|s| s.is_some()).count(), Ordering::Relaxed);
                                     }
@@ -5992,6 +6000,7 @@ mod cuda_rt {
                                             best
                                         };
                                         st_s.pos += 1;
+                                        st_s.spec_stats.record_decode_step();
                                         st_s.has_last_hyper = true;
                                         let nt = if let Some(tb) = &mut st_s.think_budget { tb.filter(nt).0 } else { nt };
                                         let is_eos = nt as i64 == EOS_ID || nt == 248046;
@@ -6002,6 +6011,7 @@ mod cuda_rt {
                                                 completion_tokens: st_s.generated.len(),
                                                 reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                 think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                spec_stats: st_s.spec_stats,
                                             });
                                             remove_slot = true;
                                         } else {
@@ -6034,6 +6044,7 @@ mod cuda_rt {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: st_s.spec_stats,
                                                 });
                                                 remove_slot = true;
                                             } else if !remove_slot && (hit_max_new(st_s.in_thinking, st_s.answer_tokens, st_s.generated.len(), st_s.max_new, st_s.think_budget.as_ref()) || st_s.pos + 1 >= max_seq) {
@@ -6043,6 +6054,7 @@ mod cuda_rt {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: st_s.spec_stats,
                                                 });
                                                 remove_slot = true;
                                             }
@@ -6731,6 +6743,7 @@ mod cuda_rt {
                                     let _ = ple_host.lookup_sequence(&mut p2_new, &cand[0..=n_accept]);
                                     st_s.ple_prev2 = p2_new;
                                     st_s.pos += n_accept + 1;
+                                    st_s.spec_stats.record_spec_step(n_accept + 1);
                                     st_s.has_last_hyper = true;
                                     for &raw_nt in &emitted_list {
                                         let nt = if let Some(tb) = &mut st_s.think_budget { tb.filter(raw_nt).0 } else { raw_nt };
@@ -6742,6 +6755,7 @@ mod cuda_rt {
                                                 completion_tokens: st_s.generated.len(),
                                                 reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                 think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                spec_stats: st_s.spec_stats,
                                             });
                                             remove_slot = true;
                                             break;
@@ -6776,6 +6790,7 @@ mod cuda_rt {
                                                 completion_tokens: st_s.generated.len(),
                                                 reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                 think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                spec_stats: st_s.spec_stats,
                                             });
                                             remove_slot = true;
                                             break;
@@ -6787,6 +6802,7 @@ mod cuda_rt {
                                                 completion_tokens: st_s.generated.len(),
                                                 reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                 think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                spec_stats: st_s.spec_stats,
                                             });
                                             remove_slot = true;
                                             break;
@@ -7349,6 +7365,7 @@ mod cuda_rt {
                                         let _ = ple_host.lookup_sequence(&mut p2_new, &cand_per_slot[bi][0..=n_accept]);
                                         st_s.ple_prev2 = p2_new;
                                         st_s.pos += n_accept + 1;
+                                        st_s.spec_stats.record_spec_step(n_accept + 1);
                                         st_s.has_last_hyper = true;
                                         let trials = (n_accept + 1).min(bmtp_k) as f32;
                                         st_s.bmtp_acc_num = st_s.bmtp_acc_num * 0.65 + (n_accept as f32);
@@ -7363,6 +7380,7 @@ mod cuda_rt {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: st_s.spec_stats,
                                                 });
                                                 remove_slot = true;
                                                 break;
@@ -7397,6 +7415,7 @@ mod cuda_rt {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: st_s.spec_stats,
                                                 });
                                                 remove_slot = true;
                                                 break;
@@ -7408,6 +7427,7 @@ mod cuda_rt {
                                                     completion_tokens: st_s.generated.len(),
                                                     reasoning_tokens: st_s.think_budget.as_ref().map(|tb| tb.total_think_tokens()).unwrap_or(st_s.think_tokens),
                                                     think_budget_forced: st_s.think_budget.as_ref().map(|tb| tb.forced_count > 0).unwrap_or(false),
+                                                    spec_stats: st_s.spec_stats,
                                                 });
                                                 remove_slot = true;
                                                 break;

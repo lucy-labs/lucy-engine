@@ -375,6 +375,34 @@ impl BpeTokenizer {
         flush_bytes(&mut bytes, &mut out);
         out
     }
+
+    pub fn id_table_len(&self) -> usize {
+        self.id_to_token.len()
+    }
+
+    pub fn is_special_id(&self, id: i32) -> bool {
+        self.special_ids.contains_key(&id)
+    }
+
+    pub fn token_bytes(&self, id: i32) -> Option<Vec<u8>> {
+        if id < 0 || self.special_ids.contains_key(&id) {
+            return None;
+        }
+        let u = id as usize;
+        if u >= self.id_to_token.len() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for ch in self.id_to_token[u].chars() {
+            if let Some(&b) = self.u2b.get(&ch) {
+                out.push(b);
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        Some(out)
+    }
 }
 
 // ---- 최소 JSON 파서 (tokenizer.json 전용, 외부 크레이트 0개) ----

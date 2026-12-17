@@ -28,7 +28,7 @@
 
 - **4× V100 32GB · Qwen4-35B-A3B (`TP2x2`)**: 단일 사용자 최대 **`625.1 tok/s`** (`C=1`), 배치 최대 **`2,737.0 tok/s`** (`C=64` 정형 JSON)
 - **4× V100 32GB · Qwen3.8-Flash-Next 125B (`TP4`)**: 4-랭크 분산 배치 투기 디코딩 **`623.7 tok/s`** (`C=16`)
-- **4× P100 16GB · Qwen4-35B-A3B (`TP2x2`)**: Pascal `sm_60` 네이티브 `__hfma2` 커널 **`453.8 tok/s`** (`C=64`)
+- **4× P100 16GB · Qwen4-35B-A3B (`TP4` / `TP2x2`)**: PCIe Gen3 네이티브 `sm_60` 커널 + DFlash2로 단독 최대 **`303.9 tok/s`** (`2× P100` `252.7 tok/s`), 배치 최대 **`913.0 tok/s`** (`C=64`, 무손실 `T=0.7` **`846.0 tok/s`**)
 - **장문 프리필 & 무손실 `T=0.7`**: 32K 콜드 프리필 **`6.90초`** (**2.09×** 가속), 32K 웜 프리픽스 캐시 **`62.4 ms`** (**115×**, 비트 일치), 무손실 `T=0.7` 투기 샘플링 **평균 `386.7` / 피크 `587.3 tok/s`** (비투기 대비 **2.88×**)
 
 <a id="live-demos"></a>
@@ -62,6 +62,7 @@
 
 ## 최근 업데이트
 
+- **2026-12-18** — 공식 `RadixArk/Qwen4-35B-A3B-Dflash2` 기반 클린 증류 **`B=16` DFlash2 드래프터**(`Apache-2.0`, `606 MB` `.tar.gz`, [GitHub Releases `v1.5.1`](https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.1))를 공개했습니다(`2× V100` 10도메인 평균 **`323.6 tok/s`** `+8.7%` · 한글 **`+14.0%`** · 피크 **`552.0`**, 순정 AWQ 그대로 호환 **`331.3` / 피크 `592.2 tok/s`**). 아울러 **P100 `sm_60` 최대 최적화**(`2× P100` 평균 `140.7` / 피크 `252.7`, `4× P100 TP4` 평균 `176.0` / 피크 `303.9`, `4× P100 TP2x2 C=64` **`913.0 tok/s`** · 무손실 `T=0.7` **`846.0 tok/s`**), 순수 Rust **JSON Schema PDA**(`json_guided.rs`), 레이어별 **LRU VRAM 전문가 캐시 + CPU SIMD 콜드 전문가 오프로드**(`moe_cache.rs`, `moe_cpu_simd.rs`), **Blackwell `sm_100a/120a/121a`** 스트리밍 로드(`sm121_blackwell.cuh`), 표준 벤치마크 스위트(`benchmarks/lucy_bench.py`, `docs/BENCHMARK_SPEC.md`)를 반영했습니다.
 - **2026-12-17** — GPU·VRAM·호스트 RAM·NVLink/PCIe 토폴로지를 자동 감지하는 통합 **`lucy-engine serve`** CLI(`--plan`, `--dry-run`, `--profile auto|speed|low-vram|pcie`), 잠금 TOML 입출력(`--emit-config` / `--config`), 64종 **`--check-env`** 오타 감사, `/health` `"config"` 스냅샷을 추가했습니다. 아울러 **멀티아키텍처 빌드**(`./build.sh auto`, `sm_70..sm_90` 33 MB `fatbin`, `sm_60+sm_61` 8.4 MB `pascal` fatbin), **단일 GPU `--serve-q35-tp1`** 및 하이브리드 GPU/Pinned Host-RAM MoE 오프로딩(`0/40` GPU MoE 시 VRAM `5.2 GiB`, 단일 V100 `DFlash2` 최대 **`184.0 tok/s`**), 런타임 **PCIe DDIO Zero-Copy AllReduce** 폴백(`sm_70+` 시스템 스코프 `release/acquire`, 2× V100 TP2 **`113.1 tok/s`**)을 반영했습니다.
 - **2026-12-16** — 웜 프리픽스 캐시 히트 시 `DFlash2` 드래프터 컨텍스트를 최대 `2,048`토큰 전체까지 복원할 수 있는 **`LUCY_DF_SNAP_MAX`**(`1..=2048`, 기본 `512`) 옵션을 추가하고(`1K–2.4K` 웜 프롬프트 기준 단일 **+7.7%~+11.5%** · `C=8` **+19.9%** 향상, 추가 GPU VRAM `0 MiB`), 엄격 **1× 실시간 라이브 데모 3종**(`636.1 tok/s` 정형 JSON 추출, `280.5 tok/s` 애니메이션 SVG+JS, `286.0 tok/s` Canvas 물리)을 공개했습니다.
 
@@ -166,7 +167,7 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 | --- | --- | ---: | ---: | ---: | ---: |
 | **V100 4×32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + 파이프라인 `sm_70` WMMA + `B=16` DFlash2 | 169.6 / 474.3 / **625.1** | 2,036.8 | 1,780.4 / 2,472.3 | **2,737.0 tok/s** (`C=64` 정형) |
 | **V100 4×32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-랭크 분산 배치 DFlash2 | 106.2 / 108.0 / **155.3** | **623.7** | 433.5 / 594.6 | **623.7 tok/s** (`C=16` 정형) |
-| **P100 4×16GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_60` 네이티브 `__hfma2` + cuBLAS | 69.1 / 99.7 / **107.7** | 316.3 | 409.4 / 408.6 | **453.8 tok/s** (`C=64` 정형) |
+| **P100 4×16GB** · Qwen4-35B-A3B (`TP4` / `TP2x2`) | `FITQ 5.1bpw` + `sm_60` 네이티브 `__hfma2` + DFlash2 + 적응형 배치 | `TP2` 140.7 / `TP4` 176.0 / **303.9** | 590+ | 747.4 (`T=0.7` 한글) / 847.4 | **913.0 tok/s** (`C=64` 코드, `T=0.7` **846.0**) |
 
 ### 장문 프리필 및 무손실 `T=0.7` 샘플링
 
@@ -205,6 +206,16 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 | **AWQ Safetensors (`W4A16` / `W4A8-g128`)** | `--serve-q35-tp2` / `--serve-fn`에 `<model_dir>` 직접 전달 | 추가 환경변수 없이 즉시 기동 가능. P100에서 AWQ 단독 실행 시 `LUCY_SM60_NO_FAST_MOE=1` 지정. |
 | **Lucy-VQ (`.lvq`, `LQ5` 5.125 bpw / `L2D4` 4.125 bpw)** | `cuda/tools/lucy_quant.py`로 FP8 MoE safetensors 변환 후 `LUCY_VQ_FILE=./model.lvq` 지정 | 저장소에 포함된 내장 GPU 양자화기로 직접 생성(아래 명령 참고). |
 | **FITQ 5.1bpw GGUF + 선택형 DFlash2 드래프터** | `LUCY_FITQ_GGUF_DIR=...` 및 선택적으로 `LUCY_DFLASH2_DIR=...` 지정 | 위 실측 벤치마크의 최고 성능 구성(`B=8/16` 배치 투기 디코딩 포함). |
+
+### 자체 증류 `B=16` DFlash2 드래프터 (`Qwen4-35B-A3B`, Apache-2.0)
+
+[GitHub Releases (`v1.5.1`)](https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.1)에서 `lucy-qwen4-35b-a3b-dflash2-b16.tar.gz` (`606 MB`, 압축 해제 시 `755 MB`, 자체 생성 `64K` / `128K` 어휘표 포함)를 내려받아 `--drafter ./lucy-qwen4-35b-a3b-dflash2-b16`(또는 `LUCY_DFLASH2_DIR=...`)로 지정하면 됩니다. `FITQ 5.1bpw`뿐 아니라 순정 AWQ 체크포인트에도 그대로 호환됩니다(`2× V100 TP2`, 10개 도메인 `T=0.0`, 오답·불일치 `0건`):
+
+| 드래프터 · 타깃 모델 (`2× V100 TP2`) | 오프라인 `E[τ]` | 10도메인 평균 | 한글 5종 | 영문 5종 | 단독 피크 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 공식 `RadixArk B=8` + FITQ 5.1bpw | `3.40` | `297.7 tok/s` | `277.4 tok/s` | `318.0 tok/s` | `510.1 tok/s` |
+| **자체 `B=16` + FITQ 5.1bpw** | **`4.63` (+36.2%)** | **`323.6` (+8.7%)** | **`316.2` (+14.0%)** | `330.9` (+4.1%) | **`552.0 tok/s`** |
+| **자체 `B=16` + 순정 AWQ** | **`4.17` (+22.6%)** | **`331.3` (+11.3%)** | **`300.4` (+8.3%)** | **`362.3` (+13.9%)** | **`592.2 tok/s`** |
 
 ### FP8 MoE 모델을 Lucy-VQ (`.lvq`)로 직접 양자화하기
 

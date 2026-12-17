@@ -28,7 +28,7 @@
 
 - **4× V100 32GB · Qwen4-35B-A3B (`TP2x2`)**: up to **`625.1 tok/s`** single-user (`C=1`), **`2,737.0 tok/s`** batched (`C=64` sJSON)
 - **4× V100 32GB · Qwen3.8-Flash-Next 125B (`TP4`)**: **`623.7 tok/s`** (`C=16`) with 4-rank sharded batched speculation
-- **4× P100 16GB · Qwen4-35B-A3B (`TP2x2`)**: **`453.8 tok/s`** (`C=64`) using native Pascal `sm_60` `__hfma2` kernels
+- **4× P100 16GB · Qwen4-35B-A3B (`TP4` / `TP2x2`)**: up to **`303.9 tok/s`** (`C=1` `TP4`, `2× P100` `252.7 tok/s`), **`913.0 tok/s`** batched (`C=64`, lossless `T=0.7` **`846.0 tok/s`**) on PCIe Gen3 with native Pascal `sm_60` kernels + DFlash2
 - **Long Context & Lossless `T=0.7`**: **`6.90 s`** cold 32K prefill (**2.09×** speedup), **`62.4 ms`** warm 32K prefix cache hit (**115×**, bit-exact), and **`386.7 tok/s` avg / `587.3 tok/s` peak** lossless `T=0.7` speculation (**2.88×** over non-speculative decoding)
 
 <a id="live-demos"></a>
@@ -62,6 +62,7 @@ All recordings below are strict **1× real-time** playback from unedited SSE tim
 
 ## Latest Updates
 
+- **2026-12-18** — Released clean-room **`B=16` DFlash2 drafter** for `Qwen4-35B-A3B` (`Apache-2.0`, `606 MB` `.tar.gz` on [GitHub Releases](https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.1), distilled from official `RadixArk/Qwen4-35B-A3B-Dflash2`: `2× V100` 10-domain **`323.6 tok/s`** `+8.7%` / KO **`+14.0%`** / peak **`552.0`**, and drop-in compatible with stock AWQ at **`331.3` avg / `592.2 tok/s` peak**). Also landed **Pascal `sm_60` max optimization** (`2× P100` `140.7` avg / `252.7` peak, `4× P100 TP4` `176.0` avg / `303.9` peak, `4× P100 TP2x2 C=64` **`913.0 tok/s`** / lossless `T=0.7` **`846.0 tok/s`**), pure-Rust **JSON Schema PDA** (`json_guided.rs`), per-layer **LRU VRAM expert cache + CPU SIMD cold-expert offload** (`moe_cache.rs`, `moe_cpu_simd.rs`), **Blackwell `sm_100a/120a/121a`** streaming loads (`sm121_blackwell.cuh`), and the reproducible benchmark suite (`benchmarks/lucy_bench.py`, `docs/BENCHMARK_SPEC.md`).
 - **2026-12-17** — Added unified **`lucy-engine serve`** CLI with automatic GPU/VRAM/RAM/NVLink hardware planning (`--plan`, `--dry-run`, `--profile auto|speed|low-vram|pcie`), locked TOML round-trip (`--emit-config` / `--config`), 64-variable **`--check-env`** typo audit, and `/health` `"config"` snapshot; **multi-arch builds** (`./build.sh auto`, `sm_70..sm_90` 33 MB `fatbin`, `sm_60+sm_61` 8.4 MB `pascal` fatbin); **single-GPU `--serve-q35-tp1`** with hybrid GPU / Pinned Host-RAM MoE offloading (`5.2 GiB` VRAM at `0/40` GPU MoE, up to **`184.0 tok/s`** single-V100 with `DFlash2`); and runtime **PCIe DDIO Zero-Copy AllReduce** fallback (`sm_70+` system-scope `release/acquire`, **`113.1 tok/s`** on 2× V100 TP2).
 - **2026-12-16** — Added configurable **`LUCY_DF_SNAP_MAX`** (`1..=2048`, default `512`) so warm prefix-cache hits restore up to the full `2,048`-token `DFlash2` drafter context (**+7.7% to +11.5%** `C=1` and **+19.9%** `C=8` throughput on `1K–2.4K` warm prompts, `0 MiB` extra GPU VRAM), and added three strict **1× real-time live demos** (`636.1 tok/s` structured JSON extraction, `280.5 tok/s` animated SVG+JS, `286.0 tok/s` Canvas physics).
 
@@ -166,7 +167,7 @@ All results below were measured end-to-end against live OpenAI HTTP/SSE endpoint
 | --- | --- | ---: | ---: | ---: | ---: |
 | **V100 4×32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + Pipelined `sm_70` WMMA + `B=16` DFlash2 | 169.6 / 474.3 / **625.1** | 2,036.8 | 1,780.4 / 2,472.3 | **2,737.0 tok/s** (`C=64` sJSON) |
 | **V100 4×32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-Rank Sharded Batched DFlash2 | 106.2 / 108.0 / **155.3** | **623.7** | 433.5 / 594.6 | **623.7 tok/s** (`C=16` sJSON) |
-| **P100 4×16GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + `sm_60` Native `__hfma2` + cuBLAS | 69.1 / 99.7 / **107.7** | 316.3 | 409.4 / 408.6 | **453.8 tok/s** (`C=64` sJSON) |
+| **P100 4×16GB** · Qwen4-35B-A3B (`TP4` / `TP2x2`) | `FITQ 5.1bpw` + `sm_60` Native `__hfma2` + DFlash2 + Adaptive Batch | `TP2` 140.7 / `TP4` 176.0 / **303.9** | 590+ | 747.4 (`T=0.7` KO) / 847.4 | **913.0 tok/s** (`C=64` code, `T=0.7` **846.0**) |
 
 ### Long-Context Prefill & Lossless `T=0.7` Sampling
 
@@ -205,6 +206,16 @@ Lucy Engine supports three weight paths so you can start immediately on standard
 | **AWQ Safetensors (`W4A16` / `W4A8-g128`)** | Pass `<model_dir>` directly to `--serve-q35-tp2` / `--serve-fn` | Works out of the box with zero extra environment variables. On P100 AWQ-only setups, set `LUCY_SM60_NO_FAST_MOE=1`. |
 | **Lucy-VQ (`.lvq`, `LQ5` 5.125 bpw / `L2D4` 4.125 bpw)** | Quantize FP8 MoE safetensors with `cuda/tools/lucy_quant.py` and load via `LUCY_VQ_FILE=./model.lvq` | Self-contained GPU quantizer included in this repository (see below). |
 | **FITQ 5.1bpw GGUF + Optional DFlash2 Drafter** | Set `LUCY_FITQ_GGUF_DIR=...` and optionally `LUCY_DFLASH2_DIR=...` | Highest-throughput path used for the live benchmarks above (`B=8/16` batched speculation). |
+
+### Pre-Distilled `B=16` DFlash2 Drafter (`Qwen4-35B-A3B`, Apache-2.0)
+
+Download `lucy-qwen4-35b-a3b-dflash2-b16.tar.gz` (`606 MB`, expands to `755 MB`, includes clean-room `64K` / `128K` vocab shortlists) from [GitHub Releases (`v1.5.1`)](https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.1) and pass `--drafter ./lucy-qwen4-35b-a3b-dflash2-b16` (or `LUCY_DFLASH2_DIR=...`). Works with both `FITQ 5.1bpw` and stock AWQ checkpoints (`2× V100 TP2`, 10 domains `T=0.0`, `0` bad outputs / `0` mismatches):
+
+| Drafter + Target (`2× V100 TP2`) | Offline `E[τ]` | 10-Domain Avg | KO 5-Domain | EN 5-Domain | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Official `RadixArk B=8` + FITQ 5.1bpw | `3.40` | `297.7 tok/s` | `277.4 tok/s` | `318.0 tok/s` | `510.1 tok/s` |
+| **Clean `B=16` + FITQ 5.1bpw** | **`4.63` (+36.2%)** | **`323.6` (+8.7%)** | **`316.2` (+14.0%)** | `330.9` (+4.1%) | **`552.0 tok/s`** |
+| **Clean `B=16` + Stock AWQ** | **`4.17` (+22.6%)** | **`331.3` (+11.3%)** | **`300.4` (+8.3%)** | **`362.3` (+13.9%)** | **`592.2 tok/s`** |
 
 ### Quantize Your Own FP8 MoE Model to Lucy-VQ (`.lvq`)
 

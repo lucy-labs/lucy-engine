@@ -17,14 +17,17 @@ Profiles:
   v100-pcie     Tesla V100 PCIe (sm_70, PCIe DDIO Zero-Copy - TP1 / TP2 / TP4)
   p100          Tesla P100 PCIe (sm_60, native FP16 HFMA2 + PCIe DDIO)
   p40           Tesla P40 / GTX 1080 Ti (sm_61, native dp4a + PCIe DDIO, no WMMA)
-  sm75          Turing  (T4 / RTX 20 series, sm_75)
-  sm80          Ampere  (A100 / A30, sm_80)
-  sm86          Ampere  (RTX 30 / A10 / A40, sm_86)
-  sm89          Ada     (RTX 40 / L40 / L4, sm_89)
-  sm90          Hopper  (H100 / H200, sm_90)
+  sm75          Turing    (T4 / RTX 20 series, sm_75)
+  sm80          Ampere    (A100 / A30, sm_80)
+  sm86          Ampere    (RTX 30 / A10 / A40, sm_86)
+  sm89          Ada       (RTX 40 / L40 / L4, sm_89)
+  sm90          Hopper    (H100 / H200, sm_90)
+  sm100         Blackwell (B200 / B100, sm_100)
+  sm120         Blackwell (RTX 50 series, sm_120)
+  sm121         Blackwell (GB10 Grace Blackwell, sm_121)
 
 Optional second argument:
-  pcie          Force PCIe DDIO Zero-Copy AllReduce default (for sm75/sm80/sm86/sm89/sm90)
+  pcie          Force PCIe DDIO Zero-Copy AllReduce default (for sm75..sm121)
 EOF
 }
 
@@ -43,7 +46,7 @@ detect_auto_arch_ddio() {
   local major="${cap%%.*}" minor="${cap#*.}"
   local arch="sm_${major}${minor}"
   case "$arch" in
-    sm_60|sm_61|sm_70|sm_75|sm_80|sm_86|sm_87|sm_89|sm_90) ;;
+    sm_60|sm_61|sm_70|sm_75|sm_80|sm_86|sm_87|sm_89|sm_90|sm_100|sm_120|sm_121) ;;
     sm_62) arch="sm_61" ;;
     sm_72) arch="sm_70" ;;
     *)
@@ -112,6 +115,15 @@ case "$PROFILE" in
     ;;
   sm90|sm_90)
     "$ROOT_DIR/cuda/build_arch.sh" sm_90 "$DDIO_FLAG"
+    ;;
+  sm100|sm_100)
+    "$ROOT_DIR/cuda/build_arch.sh" sm_100 "$DDIO_FLAG"
+    ;;
+  sm120|sm_120)
+    "$ROOT_DIR/cuda/build_arch.sh" sm_120 "$DDIO_FLAG"
+    ;;
+  sm121|sm_121)
+    "$ROOT_DIR/cuda/build_arch.sh" sm_121 "$DDIO_FLAG"
     ;;
   *)
     usage

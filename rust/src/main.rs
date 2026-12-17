@@ -135,9 +135,15 @@ fn main() {
                     )
                 }
                 (lucy_engine::config::ModelFamily::Qwen4_35B, 4) => {
-                    lucy_engine::qwen4_35b_tp4::run_q35_tp4_serve(
-                        &plan.model_dir, [plan.devices[0], plan.devices[1], plan.devices[2], plan.devices[3]], &plan.bind, &plan.model_name, plan.max_slots, plan.max_seq
-                    )
+                    if std::env::var("LUCY_LEGACY_TP4").map(|v| v == "1").unwrap_or(false) {
+                        lucy_engine::qwen4_35b_tp4::run_q35_tp4_serve(
+                            &plan.model_dir, [plan.devices[0], plan.devices[1], plan.devices[2], plan.devices[3]], &plan.bind, &plan.model_name, plan.max_slots, plan.max_seq
+                        )
+                    } else {
+                        lucy_engine::qwen4_35b_tp2::run_q35_tp4_serve(
+                            &plan.model_dir, [plan.devices[0], plan.devices[1], plan.devices[2], plan.devices[3]], &plan.bind, &plan.model_name, plan.max_slots, plan.max_seq
+                        )
+                    }
                 }
                 (lucy_engine::config::ModelFamily::Qwen38FlashNext125B, 4) => {
                     lucy_engine::fn_qwen4_tp4::run_fn_tp4_serve(
@@ -217,7 +223,14 @@ fn main() {
         let max_seq: usize = cli_args.get(pos + 5).and_then(|s| s.parse().ok()).unwrap_or(8192);
         let model_name = cli_args.get(pos + 6).map(|s| s.as_str()).unwrap_or("lucy-qwen4-35b-a3b");
         #[cfg(feature = "cuda")]
-        if let Err(e) = lucy_engine::qwen4_35b_tp4::run_q35_tp4_serve(dir, devs, bind, model_name, max_slots, max_seq) { eprintln!("ERR: {}", e); std::process::exit(1); }
+        {
+            let res = if std::env::var("LUCY_LEGACY_TP4").map(|v| v == "1").unwrap_or(false) {
+                lucy_engine::qwen4_35b_tp4::run_q35_tp4_serve(dir, devs, bind, model_name, max_slots, max_seq)
+            } else {
+                lucy_engine::qwen4_35b_tp2::run_q35_tp4_serve(dir, devs, bind, model_name, max_slots, max_seq)
+            };
+            if let Err(e) = res { eprintln!("ERR: {}", e); std::process::exit(1); }
+        }
         return;
     }
     if let Some(pos) = cli_args.iter().position(|a| a == "--serve-fn") {
