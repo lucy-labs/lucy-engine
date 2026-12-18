@@ -165,15 +165,25 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 
 ## Live Benchmarks
 
+![Lucy Engine v1.5.2 Multi-Architecture Live Benchmarks](docs/lucy_v152_benchmarks.png)
+
+All results below were measured end-to-end against live OpenAI HTTP/SSE endpoints (`0 NaN`, `0` corrupt outputs, `0` CUDA Xid), with explicit **model & weight sizes** and **`tok/s`** units:
+
+| Hardware & Configuration | Model (Weight Size) | Quantization / Kernel Path | `C=1` Avg / Peak (`tok/s`) | Batched Peak (`tok/s`) | Warm Prefix Cache |
+| --- | --- | --- | ---: | ---: | ---: |
+| **4× V100 32GB** (`sm_70` `TP2×2`) | **Qwen4-35B-A3B** (`35B · 22 GB`) | `FITQ 5.1bpw` + Pipelined WMMA + `B=16` DFlash2 | `323.6` (`T=0.7` `386.7`) / **`625.1 tok/s`** | **`2,737.0 tok/s`** (`C=64` sJSON) | `32K`: **`62.4 ms`** (`115×`) |
+| **4× V100 32GB** (`sm_70` `TP4`) | **Qwen3.8-Flash-Next 125B** (`125B · 111 GB`) | `FITQ 5.1bpw` + 4-Rank Sharded Batched DFlash2 | `106.2–108.0` / **`155.3 tok/s`** | **`623.7 tok/s`** (`C=16` sJSON) | GPU-packed KV |
+| **4× P100 16GB** (`sm_60` `TP4`/`TP2×2`) | **Qwen4-35B-A3B** (`35B · 22 GB`) | `FITQ 5.1bpw` + Native `__hfma2` + DFlash2 | `140.7` (`TP2`) · `176.0` (`TP4`) / **`303.9 tok/s`** | **`913.0 tok/s`** (`C=64`, `T=0.7` **`846.0`**) | PCIe Gen3 DDIO |
+| **1× GB10 128GB** (`sm_121a` `TP1`) | **Qwen4-35B-A3B** (`35B · 22 GB`, `~25 GiB`) | `FITQ 5.1bpw` + `B=16` DFlash2 | `123.7` (`T=0.7` **`138.9`**) / **`271.5 tok/s`** | `16`-slot serving | `57K`: **`21.3 ms`** (`1,335×`) |
+| **1× GB10 128GB** (`sm_121a` `TP1`) | **Qwen3.8-Flash-Next 125B** (`125B · 111 GB`, `98 GiB`) | Pure-GGUF `FITQ 5.1bpw` + Batched DFlash2 | `62.4` (`T=0.7` **`66.0`**) / **`108.8 tok/s`** | **`227.6 tok/s`** (`C=8` code) / **`218.0`** (sJSON) | `29K`: **`13.9 ms`** (`2,495×`) |
+| **1× RTX 4060 Ti 8GB** (`Win11` `sm_89` `TP1`) | **Qwen4-35B-A3B** (`35B · 22 GB` in `6.7 GiB` VRAM) | `0/40` GPU MoE + `20/256` LRU + 16T AVX2-VNNI + Pure DFlash2 + 3-Way | **`82.8–83.8`** (`T=0.7` `81.8`) / **`158.0 tok/s`** | **`83.9 tok/s`** (`C=2`, local `C=1` bound) | `29K`: **`47.5 ms`** (`1,351×`) |
+
+<details>
+<summary><b>4-GPU V100/P100 Detailed 3-Way Chart (Legacy Reference)</b></summary>
+
 ![Lucy Engine v1.5 Live 4-GPU Benchmark Report](docs/lucy_v15_3way_report.png)
 
-All results below were measured end-to-end against live OpenAI HTTP/SSE endpoints (`0 NaN`, `0` corrupt outputs, `0` CUDA Xid) and normalized to a uniform **4-GPU basis** (8× V100 hosts scale linearly via `TP2x4` or `TP4x2`).
-
-| Configuration (4-GPU Basis) | Quantization / Kernel Path | `C=1` Prose / sJSON / Code Peak | `C=16` sJSON | `C=32` Prose / sJSON | Peak Aggregate |
-| --- | --- | ---: | ---: | ---: | ---: |
-| **V100 4×32GB** · Qwen4-35B-A3B (`TP2x2`) | `FITQ 5.1bpw` + Pipelined `sm_70` WMMA + `B=16` DFlash2 | 169.6 / 474.3 / **625.1** | 2,036.8 | 1,780.4 / 2,472.3 | **2,737.0 tok/s** (`C=64` sJSON) |
-| **V100 4×32GB** · Qwen3.8-Flash-Next 125B (`TP4`) | `FITQ 5.1bpw` + 4-Rank Sharded Batched DFlash2 | 106.2 / 108.0 / **155.3** | **623.7** | 433.5 / 594.6 | **623.7 tok/s** (`C=16` sJSON) |
-| **P100 4×16GB** · Qwen4-35B-A3B (`TP4` / `TP2x2`) | `FITQ 5.1bpw` + `sm_60` Native `__hfma2` + DFlash2 + Adaptive Batch | `TP2` 140.7 / `TP4` 176.0 / **303.9** | 590+ | 747.4 (`T=0.7` KO) / 847.4 | **913.0 tok/s** (`C=64` code, `T=0.7` **846.0**) |
+</details>
 
 ### Long-Context Prefill & Lossless `T=0.7` Sampling
 
