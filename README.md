@@ -181,7 +181,7 @@ All results below were measured end-to-end against live OpenAI HTTP/SSE endpoint
 | **2× P100 16GB** (`sm_60` `TP2` PCIe Gen3) | Native `__hfma2` | `82.2 tok/s` | `140.7` (`T=0.7` **`143.6`**) `tok/s` | **`252.7 tok/s`** | — | Native Pascal `sm_60` (`+50.9%`) |
 | **1× GB10 128GB** (`sm_121a` `TP1` + `B=16`) | `~25 GiB` Unified (`40/40`) | `54.7 tok/s` | `123.7` (`T=0.7` **`138.9`**) `tok/s` | **`271.5 tok/s`** | **`717.4 tok/s`** (`C=16` sJSON) | `57K`: **`21.3 ms`** (`1,335×`) · `C=8` `633.1` · code `513.0` |
 | **2× V100 32GB** (`sm_70` `TP2` PCIe DDIO, No NVLink) | `16.3 GiB/GPU` (`40/40`) | — | **`113.1 tok/s`** | — | — | Zero-copy pinned AllReduce |
-| **1× RTX 4060 Ti 8GB** (`Win11` `sm_89` `TP1` Offload) | `6.7 GiB` + `20/256` LRU + DDR5 | `33.5 tok/s` | **`82.8–83.8`** (`T=0.7` `81.8`) `tok/s` | **`158.0 tok/s`** | **`83.9 tok/s`** (`C=2`, local) | `29K`: **`47.5 ms`** (`1,351×`) · 3-Way overlap |
+| **1× RTX 4060 Ti 8GB** (`Win11` `sm_89` `TP1` Offload) | `6.7 GiB` + `20/256` LRU + DDR5 | `33.5 tok/s` | **`82.8–83.8`** (`T=0.7` `81.8`) `tok/s` | **`158.0 tok/s`** | **`83.9 tok/s`** (`C=2`) | `29K`: **`47.5 ms`** (`1,351×`) · 3-Way overlap |
 
 ### Model 2 — `Qwen3.8-Flash-Next 125B` (`125B MoE · 111 GB FITQ 5.1bpw`)
 
@@ -189,6 +189,20 @@ All results below were measured end-to-end against live OpenAI HTTP/SSE endpoint
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | **4× V100 32GB** (`sm_70` `TP4` 4-Rank Sharded) | `4× 32GB` HBM2 (`48/48`) | — | **`106.2–108.0 tok/s`** | **`155.3 tok/s`** | **`623.7 tok/s`** (`C=16` sJSON) | `C=32` `594.6 tok/s` · GPU-packed KV |
 | **1× GB10 128GB** (`sm_121a` `TP1` Pure-GGUF) | `98 GiB` Unified (`48/48`) | `29.4 tok/s` | `62.4` (`T=0.7` **`66.0`**) `tok/s` | **`108.8 tok/s`** | **`227.6 tok/s`** (`C=8` code) | `29K`: **`13.9 ms`** (`2,495×`) · sJSON `218.0` |
+
+### Per-Domain Breakdown (`C=1`, `T=0.0` · Korean/English Prose, Code, JSON & Structured)
+
+Measured with the standard 10-domain suite (`benchmarks/lucy_bench.py`) so natural prose and coding speed are transparent alongside structured-output peaks:
+
+| Hardware & Model | Korean Prose (`ko_prose`) | Korean Code (`ko_code`) | Korean JSON (Free / Schema) | Korean Struct / EN Code | 10-Domain Avg (KO / EN) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **2× V100 32GB** · 35B FITQ + `B=16` | **`170.6 tok/s`** (EN `185.9`) | **`256.5 tok/s`** | `260.1` / `341.9 tok/s` | **`552.0`** / `290.1 tok/s` | **`323.6 tok/s`** (`316.2` / `330.9`) |
+| **2× V100 32GB** · 35B Stock AWQ + `B=16` | **`157.6 tok/s`** (EN `178.5`) | **`210.2 tok/s`** | `206.0` / `335.8 tok/s` | **`592.2`** / `308.9 tok/s` | **`331.3 tok/s`** (`300.4` / `362.3`) |
+| **4× P100 16GB** · 35B `TP4` PCIe | **`93.1 tok/s`** (`T=0.7` `94.9`) | **`127.9 tok/s`** | `137.6` / `175.7 tok/s` | **`298.2`** / `164.8 tok/s` | **`172.1 tok/s`** (`T=0.7` `176.0`) |
+| **2× P100 16GB** · 35B `TP2` PCIe | **`88.2 tok/s`** (EN `79.1`) | **`116.6 tok/s`** | `127.3` / `136.4 tok/s` | **`249.4`** / `118.6 tok/s` | **`140.7 tok/s`** (`T=0.7` `143.6`) |
+| **1× GB10 128GB** · 35B `TP1` + `B=16` | **`73.8 tok/s`** (`T=0.7` `64.4`) | **`94.6 tok/s`** | `96.9` / `120.5 tok/s` | **`271.5`** / `112.4 tok/s` | **`123.7 tok/s`** (`T=0.7` `138.9`) |
+| **1× RTX 4060 Ti 8GB** · 35B Win11 (`6.7 GiB`) | **`55.2 tok/s`** (`T=0.7` `48.6`) | **`60.9 tok/s`** (`T=0.7` `63.4`) | `64.7` / `84.6 tok/s` | **`147.4`** (EN `158.0`) / `67.7` | **`83.8 tok/s`** (`82.6` / `85.1`) |
+| **1× GB10 128GB** · **125B `TP1` Pure-GGUF** | **`22.9 tok/s`** (EN `35.7`) | **`54.5 tok/s`** | `43.5` / `79.6 tok/s` | **`103.5`** (EN `108.8`) / `56.0` | **`62.4 tok/s`** (`T=0.7` `66.0`) |
 
 <details>
 <summary><b>4-GPU V100/P100 Detailed 3-Way Chart (Legacy Reference)</b></summary>
