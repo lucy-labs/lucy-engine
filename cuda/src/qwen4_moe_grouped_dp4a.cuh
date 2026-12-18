@@ -54,15 +54,15 @@ __global__ void __launch_bounds__(256) sm70_moe_ep4_build_groups_kernel(
     int32_t* __restrict__ d_num_groups,
     int32_t M, int32_t top_k, int32_t e_start, int32_t e_local
 ) {
-    __shared__ int32_t s_cnt[256];
-    __shared__ int32_t s_grp_off[256];
-    __shared__ int32_t s_cur[256];
+    __shared__ int32_t s_cnt[512];
+    __shared__ int32_t s_grp_off[512];
+    __shared__ int32_t s_cur[512];
     const int32_t tid = threadIdx.x;
     const int32_t total_slots = M * top_k;
 
-    if (tid < e_local) {
-        s_cnt[tid] = 0;
-        s_cur[tid] = 0;
+    for (int32_t e = tid; e < e_local; e += 256) {
+        s_cnt[e] = 0;
+        s_cur[e] = 0;
     }
     __syncthreads();
 
@@ -85,13 +85,13 @@ __global__ void __launch_bounds__(256) sm70_moe_ep4_build_groups_kernel(
     }
     __syncthreads();
 
-    if (tid < e_local) {
-        int32_t c = s_cnt[tid];
+    for (int32_t e = tid; e < e_local; e += 256) {
+        int32_t c = s_cnt[e];
         int32_t ng = (c + 3) >> 2;
-        int32_t base = s_grp_off[tid];
+        int32_t base = s_grp_off[e];
         for (int32_t k = 0; k < ng; ++k) {
             int32_t rem = c - (k << 2);
-            groups[base + k].le = tid;
+            groups[base + k].le = e;
             groups[base + k].count = rem > 4 ? 4 : rem;
         }
     }

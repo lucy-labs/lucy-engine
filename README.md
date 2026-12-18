@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/Runtime-Zero%20Python%20%C2%B7%203%20MB%20Binary-0284C7?style=flat-square" alt="Zero Python 3 MB Binary">
   <img src="https://img.shields.io/badge/API-OpenAI%20HTTP%2FSSE-10B981?style=flat-square" alt="OpenAI API">
   <a href="https://github.com/lucy-labs/lucy-engine/actions/workflows/ci.yml"><img src="https://github.com/lucy-labs/lucy-engine/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.1"><img src="https://img.shields.io/github/v/release/lucy-labs/lucy-engine?style=flat-square&color=0ea5e9" alt="Release"></a>
+  <a href="https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.2"><img src="https://img.shields.io/github/v/release/lucy-labs/lucy-engine?style=flat-square&color=0ea5e9" alt="Release"></a>
   <img src="https://img.shields.io/badge/License-MIT-slate?style=flat-square" alt="MIT License">
 </p>
 
@@ -31,6 +31,7 @@
 - **4× V100 32GB · Qwen4-35B-A3B (`TP2x2`)**: up to **`625.1 tok/s`** single-user (`C=1`), **`2,737.0 tok/s`** batched (`C=64` sJSON)
 - **4× V100 32GB · Qwen3.8-Flash-Next 125B (`TP4`)**: **`623.7 tok/s`** (`C=16`) with 4-rank sharded batched speculation
 - **4× P100 16GB · Qwen4-35B-A3B (`TP4` / `TP2x2`)**: up to **`303.9 tok/s`** (`C=1` `TP4`, `2× P100` `252.7 tok/s`), **`913.0 tok/s`** batched (`C=64`, lossless `T=0.7` **`846.0 tok/s`**) on PCIe Gen3 with native Pascal `sm_60` kernels + DFlash2
+- **Single-GPU `TP1` (Blackwell GB10 & 8 GB RTX)**: **GB10 128GB** Qwen4-35B-A3B **`138.9` avg / `271.5 tok/s` peak** (`57K` warm **`21.3 ms`**) and **Qwen3.8-Flash-Next 125B `TP1`** Pure-GGUF **`66.0` avg / `108.8 tok/s` peak** (`C=8` **`227.6 tok/s`**, `29K` warm **`13.9 ms`**); **Windows 11 RTX 4060 Ti 8GB** (`0/40` GPU MoE + 20-slot LRU + AVX2-VNNI) **`82.8–83.8` avg / `158.0 tok/s` peak** (`29K` warm **`47.5 ms`**)
 - **Long Context & Lossless `T=0.7`**: **`6.90 s`** cold 32K prefill (**2.09×** speedup), **`62.4 ms`** warm 32K prefix cache hit (**115×**, bit-exact), and **`386.7 tok/s` avg / `587.3 tok/s` peak** lossless `T=0.7` speculation (**2.88×** over non-speculative decoding)
 
 <a id="live-demos"></a>
@@ -64,7 +65,8 @@ All recordings below are strict **1× real-time** playback from unedited SSE tim
 
 ## Latest Updates
 
-- **2026-12-18** — Released clean-room **`B=16` DFlash2 drafter** for `Qwen4-35B-A3B` (`Apache-2.0`, `606 MB` `.tar.gz` on [GitHub Releases](https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.1), distilled from official `RadixArk/Qwen4-35B-A3B-Dflash2`: `2× V100` 10-domain **`323.6 tok/s`** `+8.7%` / KO **`+14.0%`** / peak **`552.0`**, and drop-in compatible with stock AWQ at **`331.3` avg / `592.2 tok/s` peak**). Also landed **Pascal `sm_60` max optimization** (`2× P100` `140.7` avg / `252.7` peak, `4× P100 TP4` `176.0` avg / `303.9` peak, `4× P100 TP2x2 C=64` **`913.0 tok/s`** / lossless `T=0.7` **`846.0 tok/s`**), pure-Rust **JSON Schema PDA** (`json_guided.rs`), per-layer **LRU VRAM expert cache + CPU SIMD cold-expert offload** (`moe_cache.rs`, `moe_cpu_simd.rs`), **Blackwell `sm_100a/120a/121a`** streaming loads (`sm121_blackwell.cuh`), and the reproducible benchmark suite (`benchmarks/lucy_bench.py`, `docs/BENCHMARK_SPEC.md`).
+- **2026-12-18 (`v1.5.2`)** — Added single-GPU **Qwen3.8-Flash-Next 125B Pure-GGUF `TP1`** backend (`fn_qwen4_tp1.rs`, `--serve-fn-tp1` & automatic `serve` dispatch for `TP1`: loads `FITQ 5.1bpw` MoE + `Q8_0` dense + `IQ4_NL` PLE directly from sharded GGUF with batched `DFlash2` and lossless `T>0`, delivering **`66.0` avg / `108.8` peak / `C=8` `227.6 tok/s`** and **`13.9 ms`** warm `29K` prefix hit on a single Blackwell GB10 128GB). Fixed four verified cross-platform and scaling bugs: (1) **512-expert `TP1` shared-memory OOB** in `FITQ T5` & `grouped_dp4a` group-builder kernels (`[256] → [512]` with strided `256`-thread loops), (2) **`ColdMoeThreadPool` `SeqCst` lost-wakeup deadlock** + `phase_barrier` yield under high-thread CPU offload, (3) **Pure DFlash2 offload auto-enable** + GB10 unified-memory `nvidia-smi` `[N/A]` VRAM fallback in `config.rs`, and (4) **native Windows 11 portability** (`GlobalMemoryStatusEx`, `seek_read`, `#ifndef _WIN32` guards, generic `LUCY_CUDA_LIB_DIR` / `CUDA_PATH` linking in `build.rs`) plus **3-Way Shared Expert / GPU Hot / CPU Cold overlap** (**`82.8–83.8` avg / `158.0 tok/s` peak** on RTX 4060 Ti 8GB at `0/40` GPU MoE, **`2.5×`** vs `33.5 tok/s` non-speculative).
+- **2026-12-18 (`v1.5.1`)** — Released clean-room **`B=16` DFlash2 drafter** for `Qwen4-35B-A3B` (`Apache-2.0`, `606 MB` `.tar.gz` on [GitHub Releases](https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.1), distilled from official `RadixArk/Qwen4-35B-A3B-Dflash2`: `2× V100` 10-domain **`323.6 tok/s`** `+8.7%` / KO **`+14.0%`** / peak **`552.0`**, and drop-in compatible with stock AWQ at **`331.3` avg / `592.2 tok/s` peak**). Also landed **Pascal `sm_60` max optimization** (`2× P100` `140.7` avg / `252.7` peak, `4× P100 TP4` `176.0` avg / `303.9` peak, `4× P100 TP2x2 C=64` **`913.0 tok/s`** / lossless `T=0.7` **`846.0 tok/s`**), pure-Rust **JSON Schema PDA** (`json_guided.rs`), per-layer **LRU VRAM expert cache + CPU SIMD cold-expert offload** (`moe_cache.rs`, `moe_cpu_simd.rs`), **Blackwell `sm_100a/120a/121a`** streaming loads (`sm121_blackwell.cuh`), and the reproducible benchmark suite (`benchmarks/lucy_bench.py`, `docs/BENCHMARK_SPEC.md`).
 - **2026-12-17** — Added unified **`lucy-engine serve`** CLI with automatic GPU/VRAM/RAM/NVLink hardware planning (`--plan`, `--dry-run`, `--profile auto|speed|low-vram|pcie`), locked TOML round-trip (`--emit-config` / `--config`), 64-variable **`--check-env`** typo audit, and `/health` `"config"` snapshot; **multi-arch builds** (`./build.sh auto`, `sm_70..sm_90` 33 MB `fatbin`, `sm_60+sm_61` 8.4 MB `pascal` fatbin); **single-GPU `--serve-q35-tp1`** with hybrid GPU / Pinned Host-RAM MoE offloading (`5.2 GiB` VRAM at `0/40` GPU MoE, up to **`184.0 tok/s`** single-V100 with `DFlash2`); and runtime **PCIe DDIO Zero-Copy AllReduce** fallback (`sm_70+` system-scope `release/acquire`, **`113.1 tok/s`** on 2× V100 TP2).
 - **2026-12-16** — Added configurable **`LUCY_DF_SNAP_MAX`** (`1..=2048`, default `512`) so warm prefix-cache hits restore up to the full `2,048`-token `DFlash2` drafter context (**+7.7% to +11.5%** `C=1` and **+19.9%** `C=8` throughput on `1K–2.4K` warm prompts, `0 MiB` extra GPU VRAM), and added three strict **1× real-time live demos** (`636.1 tok/s` structured JSON extraction, `280.5 tok/s` animated SVG+JS, `286.0 tok/s` Canvas physics).
 
@@ -74,7 +76,7 @@ All recordings below are strict **1× real-time** playback from unedited SSE tim
 
 ## Quickstart
 
-**Prerequisites**: Linux (`x86_64`), NVIDIA Driver `>= 535`, CUDA Toolkit `12.x` (`nvcc`, `cuBLAS`), Rust `1.75+` (`cargo`).
+**Prerequisites**: Linux (`x86_64` / `aarch64`) or Windows 11 (`x86_64`), NVIDIA Driver `>= 535`, CUDA Toolkit `12.x` (`nvcc`, `cuBLAS`), Rust `1.75+` (`cargo`).
 
 ### 1. Clone & Build
 
@@ -197,7 +199,12 @@ Measured live on **Tesla V100 32GB** with the portable `sm70plus` multi-arch fat
 | **`2× V100`** (`serve --config` `--profile pcie` DDIO) | `40/40` GPU · `0` RAM | `16.3 GiB/GPU` | **`113.1 tok/s`** | Runtime zero-copy pinned AllReduce (`KV=4.0 GiB`) |
 | **`1× V100`** (`TP1` Pure AWQ `W4A8-g128` Offload) | `16/40` GPU · `24` RAM | `12.3 GiB` | **`20.4 tok/s`** | Fits on `16 GB` GPU (`KV=2.0 GiB`) |
 | **`1× V100`** (`TP1` FITQ Hybrid Offload) | `16/40` GPU · `24` RAM | `14.1 GiB` | **`15.5–17.2 tok/s`** | Fits on `16 GB` GPU (`KV=2.0 GiB`) |
-| **`1× V100`** (`TP1` Full Host-RAM MoE Offload) | `0/40` GPU · `40` RAM | `5.2 GiB` | **`11.9 tok/s`** | Fits on `8 GB` GPU (`KV=1.0 GiB`) |
+| **`1× V100`** (`TP1` Full Host-RAM MoE Offload) | `0/40` GPU · `40` RAM | `5.2 GiB` | **`11.9 tok/s`** | Fits on `8 GB` GPU (`KV=1.0 GiB`, PCIe direct streaming) |
+| **`1× RTX 4060 Ti 8GB`** (`Win11` `sm_89` No-Spec) | `0/40` GPU · `20/256` LRU | `6.1 GiB` | **`33.5 tok/s`** | 16T AVX2-VNNI cold MoE, `ALL_PASS` (`bad=0`, peak `38.0`) |
+| **`1× RTX 4060 Ti 8GB`** (`Win11` `sm_89` Pure `DFlash2` + 3-Way Overlap) | `0/40` GPU · `20/256` LRU | `6.7 GiB` | **`82.8–83.8` / `158.0` pk** | `T=0.7` **`81.0–81.8`** · `C=2` **`83.9`** · `29K` warm **`47.5 ms`** (`1,351×`) |
+| **`1× GB10 128GB`** (`sm_121a` `35B TP1` `DFlash2 B=16`) | `40/40` Unified | `~25 GiB` | **`123.7–138.9` / `271.5` pk** | `T=0.0 123.7` / `T=0.7 138.9` · `57K` warm **`21.3 ms`** (`1,335×`) |
+| **`1× GB10 128GB`** (`sm_121a` `125B TP1` Pure-GGUF No-Spec) | `48/48` Unified | `97 GiB` | **`29.4 tok/s`** | `en 29.2 / ko 29.7` · `ALL_PASS` (`bad=0`, `85s` cold load) |
+| **`1× GB10 128GB`** (`sm_121a` `125B TP1` Pure-GGUF `DFlash2`) | `48/48` Unified | `98 GiB` | **`62.4–66.0` / `108.8` pk** | `C=8` **`227.6`** (code) / **`218.0`** (sJSON) · `29K` warm **`13.9 ms`** (`2,495×`) |
 
 > **Test Conditions & Transparency**: V100 measurements were taken on **Tesla V100 SXM2 32GB** at **300W power limit** with **1012 MHz HBM2 OC** (vs 877 MHz default HBM2); P100 measurements were taken on **Tesla P100 PCIe 16GB** at **1328 MHz**. All serving numbers measure full client wall-clock throughput over OpenAI HTTP/SSE. Built-in CLI micro-benchmarks are included (`--gen-q35-tp2`, `--bench-fn-tp4`, `--bench-fn-long`).
 
@@ -249,7 +256,8 @@ Run `./rust/target/release/lucy-engine --help` to inspect all CLI modes and envi
 | **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2x2` / `TP2x4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1`, `LUCY_DF_SNAP_MAX=2048` |
 | **V100 PCIe 2×/4×32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
 | **P100 PCIe 2×/4×16GB** | `p100` / `pascal` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `serve --profile pcie` (or `--serve-q35-tp2`), `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
-| **Single GPU 1×8–32GB** | `auto` / `fatbin` / `pascal` | Qwen4-35B-A3B | `TP1` + Offload | `serve --gpus 0` (or `--serve-q35-tp1`), `LUCY_GPU_MOE_LAYERS=auto\|0..40`, optional `--profile low-vram` |
+| **Blackwell GB10 128GB** | `sm121` | Qwen3.8-Flash-Next 125B / Qwen4-35B-A3B | `TP1` Pure-GGUF | `--serve-fn-tp1` (or `serve --gpus 0`), `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_KV_POOL_GB=4.0` |
+| **Single GPU 1×8–32GB (Linux / Win11)** | `auto` / `fatbin` / `sm89` / `pascal` | Qwen4-35B-A3B | `TP1` + LRU/CPU Offload | `serve --gpus 0` (or `--serve-q35-tp1`), `LUCY_GPU_MOE_LAYERS=auto\|0..40`, `LUCY_MOE_LRU_SLOTS=20`, `LUCY_CPU_MOE_THREADS=16` |
 
 > Place each 2-GPU TP2 pair on the same CPU socket / PCIe root for lowest DDIO AllReduce latency. For PCIe-only 4-GPU 125B hosts (`--serve-fn`), `serve --profile pcie` or `LUCY_FORCE_DDIO=1` enables the runtime 4-rank zero-copy DDIO fallback automatically.
 
@@ -264,6 +272,15 @@ LUCY_DFLASH2_DIR=./models/fn-dflash2-drafter \
 LUCY_BATCH_DFLASH2=1 LUCY_HYBRID_DFLASH2=1 LUCY_SUFFIX_DRAFT=1 \
 LUCY_KV_POOL_GB=5.0 LUCY_SERVE_MTP_K=7 \
   ./rust/target/release/lucy-engine --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
+```
+
+#### Blackwell GB10 128GB Single-GPU 125B TP1 Serving (Pure-GGUF `FITQ 5.1bpw` + Batched DFlash2)
+```bash
+CUDA_MODULE_LOADING=EAGER \
+LUCY_DFLASH2_DIR=./models/fn-dflash2-drafter \
+LUCY_BATCH_DFLASH2=1 LUCY_HYBRID_DFLASH2=1 LUCY_SUFFIX_DRAFT=1 \
+LUCY_KV_POOL_GB=4.0 LUCY_RAM_PREFIX_GB=4 LUCY_SERVE_MTP_K=7 \
+  ./rust/target/release/lucy-engine --serve-fn-tp1 ./models/fn-fitq-5.1bpw 0 0.0.0.0:18089 8 65536 lucy-qwen4-flash-next-tp1
 ```
 
 #### V100 35B TP2 Serving (`FITQ 5.1bpw` + Batched `B=16` DFlash2)
@@ -302,7 +319,7 @@ LUCY_ROUTER_READ_SECS=0 ./rust/target/release/lucy-engine --serve-router 0.0.0.0
 
 ## Thinking Budget & Reasoning Effort Control
 
-All serving backends (`serve`, `--serve-fn`, `--serve-q35`, `--serve-q35-tp1`, `--serve-q35-tp2`) and `--serve-router` enforce per-request thinking limits with speculative-safe `</think>` clamping:
+All serving backends (`serve`, `--serve-fn`, `--serve-fn-tp1`, `--serve-q35`, `--serve-q35-tp1`, `--serve-q35-tp2`) and `--serve-router` enforce per-request thinking limits with speculative-safe `</think>` clamping:
 
 - **JSON fields**: `thinking_token_budget` (`>= 0` or `-1` unlimited), `reasoning_effort` (`off`/`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), `enable_thinking`, `thinking: { type, budget_tokens }`, `reasoning: { effort }`, `output_config: { effort }`, and `chat_template_kwargs`.
 - **HTTP headers**: `X-Lucy-Thinking-Budget` and `X-Lucy-Reasoning-Effort` (responses emit `X-Lucy-Think-Budget`, `X-Lucy-Reasoning-Effort`, `X-Lucy-Think-Tokens`, `X-Lucy-Think-Forced`, plus `usage.completion_tokens_details.reasoning_tokens`).

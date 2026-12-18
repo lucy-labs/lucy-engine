@@ -1,7 +1,26 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
+#[cfg(unix)]
+fn read_exact_at_compat(f: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    f.read_exact_at(buf, offset)
+}
+#[cfg(windows)]
+fn read_exact_at_compat(f: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = f.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+        }
+        offset += n as u64;
+        let tmp = buf;
+        buf = &mut tmp[n..];
+    }
+    Ok(())
+}
+
 use std::path::{Path, PathBuf};
 
 use crate::safetensors::SafetensorsIndex;
@@ -344,7 +363,7 @@ impl HostPleTable {
                         continue;
                     }
                 }
-                self.shard_files[shard_id].read_exact_at(&mut row_buf, byte_off).map_err(|e| e.to_string())?;
+                read_exact_at_compat(&self.shard_files[shard_id], &mut row_buf, byte_off).map_err(|e| e.to_string())?;
                 for d in 0..PLE_HEAD_DIM {
                     out[dst_base + d] = lut[row_buf[d] as usize];
                 }

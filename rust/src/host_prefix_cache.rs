@@ -49,6 +49,36 @@ pub struct HostPrefixConfig {
 
 /// Reads Linux `/proc/meminfo` and returns `(mem_total_bytes, mem_available_bytes)`.
 pub fn detect_host_ram_bytes() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut ms = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0, ull_total_phys: 0, ull_avail_phys: 0,
+            ull_total_page_file: 0, ull_avail_page_file: 0,
+            ull_total_virtual: 0, ull_avail_virtual: 0, ull_avail_extended_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 && ms.ull_total_phys > 0 {
+            return Some((ms.ull_total_phys, ms.ull_avail_phys));
+        }
+        return None;
+    }
+    #[cfg(not(windows))]
+    {
     let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
     let mut total_kb: Option<u64> = None;
     let mut avail_kb: Option<u64> = None;
@@ -67,6 +97,7 @@ pub fn detect_host_ram_bytes() -> Option<(u64, u64)> {
     let t = total_kb? * 1024;
     let a = avail_kb.or(free_kb).unwrap_or(total_kb.unwrap_or(0)) * 1024;
     Some((t, a))
+    }
 }
 
 /// Computes a safe default KV pool size (GiB) from GPU VRAM when `LUCY_KV_POOL_GB` is unset.

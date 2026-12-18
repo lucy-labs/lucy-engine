@@ -1,7 +1,26 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
+#[cfg(unix)]
+fn read_exact_at_compat(f: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    f.read_exact_at(buf, offset)
+}
+#[cfg(windows)]
+fn read_exact_at_compat(f: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = f.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+        }
+        offset += n as u64;
+        let tmp = buf;
+        buf = &mut tmp[n..];
+    }
+    Ok(())
+}
+
 use std::path::{Path, PathBuf};
 
 use crate::safetensors::SafetensorsIndex;
@@ -378,7 +397,7 @@ impl HostPleTable35 {
                         continue;
                     }
                 }
-                self.shard_files[shard_id].read_exact_at(&mut row_buf, byte_off).map_err(|e| e.to_string())?;
+                read_exact_at_compat(&self.shard_files[shard_id], &mut row_buf, byte_off).map_err(|e| e.to_string())?;
                 for d in 0..PLE_HEAD_DIM {
                     dst[d] = lut[row_buf[d] as usize];
                 }
@@ -2900,6 +2919,7 @@ mod cuda_impl {
                 let cpu_cold_stats = std::cell::Cell::new((0u64, 0u64));
                 let run_moe = |layer_idx: usize, moe: &SrvW8Moe, m: usize, out_buf: *mut c_void| unsafe {
                     let mi = m as i32;
+                    let mut sh_precomputed = false;
                     let rtr_ok = m <= 64 && NUM_EXPERTS == 256 && TOP_K == 8
                         && v100_sm70_w8a16_router_topk256_f16(d_mixed, moe.router.i8p, moe.router.sc, d_topk_ids, d_topk_w, mi, H as i32, st) == 0;
                     if !rtr_ok {
@@ -3060,6 +3080,23 @@ mod cuda_impl {
                                             if !lc.promo_done_ev.is_null() {
                                                 v100_sm70_event_record(lc.promo_done_ev, stg.copy_stream);
                                             }
+                                        }
+                                        // T=2.5: Overlap GPU Shared Expert (sh_gate/up/swiglu/down -> d_sh_o) with CPU Cold MoE!
+                                        if cpu_submitted && off == 0 && sub == m {
+                                            let sh_ok = m <= 64
+                                                && v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(
+                                                    d_mixed, moe.sh_gate.i8p, moe.sh_gate.sc,
+                                                    moe.sh_up.i8p, moe.sh_up.sc, moe.sh_gate_scalar,
+                                                    d_sh_g, d_sh_gs, mi, shared_inter_rank as i32, H as i32, st,
+                                                ) == 0;
+                                            if !sh_ok {
+                                                v100_sm70_w8a16_linear_f16(d_mixed, moe.sh_gate.i8p, moe.sh_gate.sc, d_sh_g, mi, shared_inter_rank as i32, H as i32, st);
+                                                v100_sm70_w8a16_linear_f16(d_mixed, moe.sh_up.i8p, moe.sh_up.sc, d_sh_u, mi, shared_inter_rank as i32, H as i32, st);
+                                                v100_sm70_swiglu_f16(d_sh_g, d_sh_u, d_sh_g, mi * shared_inter_rank as i32, st);
+                                                v100_sm70_f16_linear_f16(d_mixed, moe.sh_gate_scalar, d_sh_gs, mi, 1, H as i32, st);
+                                            }
+                                            v100_sm70_w8a16_linear_f16(d_sh_g, moe.sh_down.i8p, moe.sh_down.sc, d_sh_o, mi, H as i32, shared_inter_rank as i32, st);
+                                            sh_precomputed = true;
                                         }
                                         // T=3: Caller thread joins CPU Cold spin-pool as worker 0
                                         if cpu_submitted {
@@ -3623,9 +3660,11 @@ mod cuda_impl {
                         }
                         v100_sm70_f32_to_f16(d_y_f32, out_buf, mi * H as i32, st);
                     }
-                    let sh_ok = m <= 64
-                        && v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, moe.sh_gate.i8p, moe.sh_gate.sc, moe.sh_up.i8p, moe.sh_up.sc, moe.sh_gate_scalar, d_sh_g, d_sh_gs, mi, shared_inter_rank as i32, H as i32, st) == 0;
-                    if sh_ok {
+                    if sh_precomputed {
+                        v100_sm70_qwen4_shared_gate_add_f16(out_buf, d_sh_o, d_sh_gs, mi, H as i32, st);
+                    } else if m <= 64
+                        && v100_sm70_w8a16_shared_gate_up_swiglu_gs_multim_f16(d_mixed, moe.sh_gate.i8p, moe.sh_gate.sc, moe.sh_up.i8p, moe.sh_up.sc, moe.sh_gate_scalar, d_sh_g, d_sh_gs, mi, shared_inter_rank as i32, H as i32, st) == 0
+                    {
                         v100_sm70_w8a16_sh_down_gate_add_f16(d_sh_g, moe.sh_down.i8p, moe.sh_down.sc, d_sh_gs, out_buf, mi, H as i32, shared_inter_rank as i32, st);
                     } else {
                         v100_sm70_w8a16_linear_f16(d_mixed, moe.sh_gate.i8p, moe.sh_gate.sc, d_sh_g, mi, shared_inter_rank as i32, H as i32, st);

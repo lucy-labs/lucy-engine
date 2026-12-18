@@ -482,12 +482,12 @@ sm70_moe_build_groups8_kernel(
     int32_t* __restrict__ d_num_groups,
     int32_t M, int32_t top_k, int32_t e_start, int32_t e_local
 ) {
-    __shared__ int32_t s_cnt[256];
-    __shared__ int32_t s_cur[256];
-    __shared__ int32_t s_goff[256];
+    __shared__ int32_t s_cnt[512];
+    __shared__ int32_t s_cur[512];
+    __shared__ int32_t s_goff[512];
     const int tid = threadIdx.x;
     const int total = M * top_k;
-    if (tid < e_local) { s_cnt[tid] = 0; s_cur[tid] = 0; }
+    for (int e = tid; e < e_local; e += 256) { s_cnt[e] = 0; s_cur[e] = 0; }
     __syncthreads();
     for (int s = tid; s < total; s += 256) {
         int le = topk_ids[s] - e_start;
@@ -1655,7 +1655,7 @@ static bool sm70_ensure_fitq_ws(sm70_fitq_ws& ws, int32_t M, int32_t top_k, int3
     if (cudaMalloc(&ws.x_rot_f16, (size_t)cm * (size_t)ch * sizeof(__half)) != cudaSuccess) return false;
     if (cudaMalloc(&ws.mid_rot_f16, (size_t)cs * (size_t)ci * sizeof(__half)) != cudaSuccess) return false;
 #endif
-    if (cudaMalloc(&ws.groups8, (size_t)(256 + (cs >> 3) + 256) * sizeof(sm70_moe_grp8_t)) != cudaSuccess) return false;
+    if (cudaMalloc(&ws.groups8, (size_t)(512 + (cs >> 3) + 256) * sizeof(sm70_moe_grp8_t)) != cudaSuccess) return false;
     if (cudaMalloc(&ws.d_num_groups8, sizeof(int32_t)) != cudaSuccess) return false;
     ws.cap_m = cm; ws.cap_slots = cs; ws.cap_h = ch; ws.cap_inter = ci;
     return true;
@@ -1682,13 +1682,13 @@ sm70_moe_build_hybrid_kernel(
     int32_t* __restrict__ d_ng64,
     int32_t M, int32_t top_k, int32_t e_start, int32_t e_local, int32_t thresh
 ) {
-    __shared__ int32_t s_cnt[256];
-    __shared__ int32_t s_cur[256];
-    __shared__ int32_t s_off[256];
-    __shared__ int32_t s_goff[256];
+    __shared__ int32_t s_cnt[512];
+    __shared__ int32_t s_cur[512];
+    __shared__ int32_t s_off[512];
+    __shared__ int32_t s_goff[512];
     const int tid = threadIdx.x;
     const int total = M * top_k;
-    if (tid < e_local) { s_cnt[tid] = 0; s_cur[tid] = 0; }
+    for (int e = tid; e < e_local; e += 256) { s_cnt[e] = 0; s_cur[e] = 0; }
     __syncthreads();
     for (int s = tid; s < total; s += 256) {
         int le = topk_ids[s] - e_start;
@@ -1762,13 +1762,13 @@ sm70_moe_build_groups64_kernel(
     int32_t* __restrict__ d_num_grps,
     int32_t M, int32_t top_k, int32_t e_start, int32_t e_local
 ) {
-    __shared__ int32_t s_cnt[256];
-    __shared__ int32_t s_off[256];
-    __shared__ int32_t s_cur[256];
-    __shared__ int32_t s_goff[256];
+    __shared__ int32_t s_cnt[512];
+    __shared__ int32_t s_off[512];
+    __shared__ int32_t s_cur[512];
+    __shared__ int32_t s_goff[512];
     const int tid = threadIdx.x;
     const int total = M * top_k;
-    if (tid < e_local) { s_cnt[tid] = 0; s_cur[tid] = 0; }
+    for (int e = tid; e < e_local; e += 256) { s_cnt[e] = 0; s_cur[e] = 0; }
     __syncthreads();
     for (int s = tid; s < total; s += 256) {
         int le = topk_ids[s] - e_start;
@@ -1796,14 +1796,14 @@ sm70_moe_build_groups64_kernel(
             g_w[pos] = topk_weights[s];
         }
     }
-    if (tid < e_local) {
-        int c = s_cnt[tid];
-        int off = s_off[tid];
-        int g0 = s_goff[tid];
+    for (int e = tid; e < e_local; e += 256) {
+        int c = s_cnt[e];
+        int off = s_off[e];
+        int g0 = s_goff[e];
         int ng = (c + 63) >> 6;
         for (int i = 0; i < ng; ++i) {
             int rem = c - (i << 6);
-            grps[g0 + i] = {tid, off + (i << 6), rem > 64 ? 64 : rem};
+            grps[g0 + i] = {e, off + (i << 6), rem > 64 ? 64 : rem};
         }
     }
 }
@@ -2529,7 +2529,7 @@ static bool sm70_ensure_fitq_wmma_ws(sm70_fitq_wmma_ws& ws, int32_t M, int32_t t
     if (cudaMalloc(&ws.g_tok, (size_t)cs * sizeof(int32_t)) != cudaSuccess) return false;
     if (cudaMalloc(&ws.g_slot, (size_t)cs * sizeof(int32_t)) != cudaSuccess) return false;
     if (cudaMalloc(&ws.g_w, (size_t)cs * sizeof(float)) != cudaSuccess) return false;
-    if (cudaMalloc(&ws.grps, (size_t)(256 + (cs >> 6) + 256) * sizeof(sm70_moe_grp64_t)) != cudaSuccess) return false;
+    if (cudaMalloc(&ws.grps, (size_t)(512 + (cs >> 6) + 256) * sizeof(sm70_moe_grp64_t)) != cudaSuccess) return false;
     if (cudaMalloc(&ws.d_num_grps, sizeof(int32_t)) != cudaSuccess) return false;
     ws.cap_m = cm; ws.cap_slots = cs; ws.cap_h = ch; ws.cap_inter = ci;
     return true;
@@ -2550,7 +2550,7 @@ static v100_status_t fitq_t5_moe_ep4_impl(
     int dev = 0; cudaGetDevice(&dev);
     if (dev < 0 || dev >= 8) return V100_ERR_CUDA;
 #ifndef LUCY_NO_WMMA
-    if (M >= 48 && M <= 256 && (H & 127) == 0 && (inter & 127) == 0 && (H & 1) == 0 && e_local <= 256) {
+    if (M >= 48 && M <= 256 && (H & 127) == 0 && (inter & 127) == 0 && (H & 1) == 0 && e_local <= 512) {
         sm70_w4a8_ws& ws = s_w4a8_ws[dev];
         sm70_fitq_ws& fws = s_fitq_ws[dev];
         sm70_fitq_wmma_ws& wws = s_fitq_wmma_ws[dev];
@@ -2599,7 +2599,7 @@ static v100_status_t fitq_t5_moe_ep4_impl(
         }
         return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
     }
-    if (M > 256 && (H & 127) == 0 && (inter & 127) == 0 && e_local <= 256) {
+    if (M > 256 && (H & 127) == 0 && (inter & 127) == 0 && e_local <= 512) {
         sm70_fitq_wmma_ws& wws = s_fitq_wmma_ws[dev];
         if (!sm70_ensure_fitq_wmma_ws(wws, M, top_k, H, inter)) return V100_ERR_CUDA;
         int32_t nb_h = H >> 7;
@@ -2656,7 +2656,7 @@ static v100_status_t fitq_t5_moe_ep4_impl(
         const char* env = getenv("LUCY_SM60_NO_HFMA2");
         sm60_no_hfma2 = (env && env[0] == '1') ? 1 : 0;
     }
-    if (!sm60_no_hfma2 && (H & 127) == 0 && (inter & 127) == 0 && (H & 1) == 0 && e_local <= 256) {
+    if (!sm60_no_hfma2 && (H & 127) == 0 && (inter & 127) == 0 && (H & 1) == 0 && e_local <= 512) {
         sm60_fitq_fwht128_f16_rows_kernel<<<(M * nb_h + 7) / 8, 256, 0, cst>>>((const __half*)x_f16, fws.x_rot_f16, M, H);
         if (!y_f32_ext && M <= 3) {
             sm70_moe_ep4_build_groups_kernel<<<1, 256, 0, cst>>>(topk_ids, topk_weights, ws.groups, ws.d_num_groups, M, top_k, e_start, e_local);
@@ -2709,7 +2709,7 @@ static v100_status_t fitq_t5_moe_ep4_impl(
     }
 #endif
     sm70_fitq_fwht128_q8_rows_kernel<<<(M * nb_h + 7) / 8, 256, 0, cst>>>((const __half*)x_f16, fws.x_fitq, M, H);
-    const bool can_g8pf = ((H & 127) == 0 && (inter & 127) == 0 && (H & 1) == 0 && e_local <= 256);
+    const bool can_g8pf = ((H & 127) == 0 && (inter & 127) == 0 && (H & 1) == 0 && e_local <= 512);
     const int32_t direct_max_m = can_g8pf ? 3 : 8;
     if ((!y_f32_ext && M <= direct_max_m) || !can_g8pf) {
         sm70_moe_ep4_build_groups_kernel<<<1, 256, 0, cst>>>(topk_ids, topk_weights, ws.groups, ws.d_num_groups, M, top_k, e_start, e_local);

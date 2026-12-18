@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/Runtime-Zero%20Python%20%C2%B7%203%20MB%20Binary-0284C7?style=flat-square" alt="Zero Python 3 MB Binary">
   <img src="https://img.shields.io/badge/API-OpenAI%20HTTP%2FSSE-10B981?style=flat-square" alt="OpenAI API">
   <a href="https://github.com/lucy-labs/lucy-engine/actions/workflows/ci.yml"><img src="https://github.com/lucy-labs/lucy-engine/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.1"><img src="https://img.shields.io/github/v/release/lucy-labs/lucy-engine?style=flat-square&color=0ea5e9" alt="Release"></a>
+  <a href="https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.2"><img src="https://img.shields.io/github/v/release/lucy-labs/lucy-engine?style=flat-square&color=0ea5e9" alt="Release"></a>
   <img src="https://img.shields.io/badge/License-MIT-slate?style=flat-square" alt="MIT License">
 </p>
 
@@ -31,6 +31,7 @@
 - **4× V100 32GB · Qwen4-35B-A3B (`TP2x2`)**: 단일 사용자 최대 **`625.1 tok/s`** (`C=1`), 배치 최대 **`2,737.0 tok/s`** (`C=64` 정형 JSON)
 - **4× V100 32GB · Qwen3.8-Flash-Next 125B (`TP4`)**: 4-랭크 분산 배치 투기 디코딩 **`623.7 tok/s`** (`C=16`)
 - **4× P100 16GB · Qwen4-35B-A3B (`TP4` / `TP2x2`)**: PCIe Gen3 네이티브 `sm_60` 커널 + DFlash2로 단독 최대 **`303.9 tok/s`** (`2× P100` `252.7 tok/s`), 배치 최대 **`913.0 tok/s`** (`C=64`, 무손실 `T=0.7` **`846.0 tok/s`**)
+- **단일 GPU `TP1` (Blackwell GB10 · 8GB RTX)**: **GB10 128GB**에서 Qwen4-35B-A3B **평균 `138.9` / 피크 `271.5 tok/s`**(`57K` 웜 **`21.3 ms`**) 및 **Qwen3.8-Flash-Next 125B `TP1`** 순수 GGUF **평균 `66.0` / 피크 `108.8 tok/s`**(`C=8` **`227.6 tok/s`**, `29K` 웜 **`13.9 ms`**); **Windows 11 RTX 4060 Ti 8GB**(`0/40` GPU MoE + 20-슬롯 LRU + AVX2-VNNI)에서 **평균 `82.8–83.8` / 피크 `158.0 tok/s`**(`29K` 웜 **`47.5 ms`**)
 - **장문 프리필 & 무손실 `T=0.7`**: 32K 콜드 프리필 **`6.90초`** (**2.09×** 가속), 32K 웜 프리픽스 캐시 **`62.4 ms`** (**115×**, 비트 일치), 무손실 `T=0.7` 투기 샘플링 **평균 `386.7` / 피크 `587.3 tok/s`** (비투기 대비 **2.88×**)
 
 <a id="live-demos"></a>
@@ -64,7 +65,8 @@
 
 ## 최근 업데이트
 
-- **2026-12-18** — 공식 `RadixArk/Qwen4-35B-A3B-Dflash2` 기반 클린 증류 **`B=16` DFlash2 드래프터**(`Apache-2.0`, `606 MB` `.tar.gz`, [GitHub Releases `v1.5.1`](https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.1))를 공개했습니다(`2× V100` 10도메인 평균 **`323.6 tok/s`** `+8.7%` · 한글 **`+14.0%`** · 피크 **`552.0`**, 순정 AWQ 그대로 호환 **`331.3` / 피크 `592.2 tok/s`**). 아울러 **P100 `sm_60` 최대 최적화**(`2× P100` 평균 `140.7` / 피크 `252.7`, `4× P100 TP4` 평균 `176.0` / 피크 `303.9`, `4× P100 TP2x2 C=64` **`913.0 tok/s`** · 무손실 `T=0.7` **`846.0 tok/s`**), 순수 Rust **JSON Schema PDA**(`json_guided.rs`), 레이어별 **LRU VRAM 전문가 캐시 + CPU SIMD 콜드 전문가 오프로드**(`moe_cache.rs`, `moe_cpu_simd.rs`), **Blackwell `sm_100a/120a/121a`** 스트리밍 로드(`sm121_blackwell.cuh`), 표준 벤치마크 스위트(`benchmarks/lucy_bench.py`, `docs/BENCHMARK_SPEC.md`)를 반영했습니다.
+- **2026-12-18 (`v1.5.2`)** — 단일 GPU **Qwen3.8-Flash-Next 125B 순수 GGUF `TP1`** 백엔드(`fn_qwen4_tp1.rs`, `--serve-fn-tp1` 및 `serve` 자동 분기)를 추가했습니다(`FITQ 5.1bpw` MoE + `Q8_0` Dense + `IQ4_NL` PLE를 분할 GGUF에서 직접 로드하며 배치 `DFlash2`·무손실 `T>0` 지원, 단일 Blackwell GB10 128GB 기준 **평균 `66.0` / 피크 `108.8` / `C=8` `227.6 tok/s`**, `29K` 웜 캐시 **`13.9 ms`**). 아울러 실기 검증된 버그 4건과 CPU 오프로드 가속을 반영했습니다: ① `FITQ T5`·`grouped_dp4a` 그룹 빌더 커널의 **512-전문가 `TP1` 공유메모리 OOB** 수정(`[256] → [512]` 및 256-스레드 스트라이드 루프), ② **`ColdMoeThreadPool` `SeqCst` 웨이크업 유실 데드락** 수정 및 `phase_barrier` 양보, ③ `config.rs`의 **Pure DFlash2 오프로드 자동 비활성화 오류** 및 GB10 통합 메모리 `nvidia-smi` `[N/A]` 폴백 수정, ④ **Windows 11 네이티브 포팅**(`GlobalMemoryStatusEx`, `seek_read`, `#ifndef _WIN32` 가드, `build.rs`의 `LUCY_CUDA_LIB_DIR`/`CUDA_PATH` 범용 링크) 및 **3-Way 공유 전문가/GPU 핫/CPU 콜드 중첩 실행**(RTX 4060 Ti 8GB `0/40` GPU MoE 기준 **평균 `82.8–83.8` / 피크 `158.0 tok/s`**, 비투기 `33.5 tok/s` 대비 **`2.5×`**).
+- **2026-12-18 (`v1.5.1`)** — 공식 `RadixArk/Qwen4-35B-A3B-Dflash2` 기반 클린 증류 **`B=16` DFlash2 드래프터**(`Apache-2.0`, `606 MB` `.tar.gz`, [GitHub Releases `v1.5.1`](https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.1))를 공개했습니다(`2× V100` 10도메인 평균 **`323.6 tok/s`** `+8.7%` · 한글 **`+14.0%`** · 피크 **`552.0`**, 순정 AWQ 그대로 호환 **`331.3` / 피크 `592.2 tok/s`**). 아울러 **P100 `sm_60` 최대 최적화**(`2× P100` 평균 `140.7` / 피크 `252.7`, `4× P100 TP4` 평균 `176.0` / 피크 `303.9`, `4× P100 TP2x2 C=64` **`913.0 tok/s`** · 무손실 `T=0.7` **`846.0 tok/s`**), 순수 Rust **JSON Schema PDA**(`json_guided.rs`), 레이어별 **LRU VRAM 전문가 캐시 + CPU SIMD 콜드 전문가 오프로드**(`moe_cache.rs`, `moe_cpu_simd.rs`), **Blackwell `sm_100a/120a/121a`** 스트리밍 로드(`sm121_blackwell.cuh`), 표준 벤치마크 스위트(`benchmarks/lucy_bench.py`, `docs/BENCHMARK_SPEC.md`)를 반영했습니다.
 - **2026-12-17** — GPU·VRAM·호스트 RAM·NVLink/PCIe 토폴로지를 자동 감지하는 통합 **`lucy-engine serve`** CLI(`--plan`, `--dry-run`, `--profile auto|speed|low-vram|pcie`), 잠금 TOML 입출력(`--emit-config` / `--config`), 64종 **`--check-env`** 오타 감사, `/health` `"config"` 스냅샷을 추가했습니다. 아울러 **멀티아키텍처 빌드**(`./build.sh auto`, `sm_70..sm_90` 33 MB `fatbin`, `sm_60+sm_61` 8.4 MB `pascal` fatbin), **단일 GPU `--serve-q35-tp1`** 및 하이브리드 GPU/Pinned Host-RAM MoE 오프로딩(`0/40` GPU MoE 시 VRAM `5.2 GiB`, 단일 V100 `DFlash2` 최대 **`184.0 tok/s`**), 런타임 **PCIe DDIO Zero-Copy AllReduce** 폴백(`sm_70+` 시스템 스코프 `release/acquire`, 2× V100 TP2 **`113.1 tok/s`**)을 반영했습니다.
 - **2026-12-16** — 웜 프리픽스 캐시 히트 시 `DFlash2` 드래프터 컨텍스트를 최대 `2,048`토큰 전체까지 복원할 수 있는 **`LUCY_DF_SNAP_MAX`**(`1..=2048`, 기본 `512`) 옵션을 추가하고(`1K–2.4K` 웜 프롬프트 기준 단일 **+7.7%~+11.5%** · `C=8` **+19.9%** 향상, 추가 GPU VRAM `0 MiB`), 엄격 **1× 실시간 라이브 데모 3종**(`636.1 tok/s` 정형 JSON 추출, `280.5 tok/s` 애니메이션 SVG+JS, `286.0 tok/s` Canvas 물리)을 공개했습니다.
 
@@ -74,7 +76,7 @@
 
 ## 빠른 시작
 
-**요구 환경**: Linux (`x86_64`), NVIDIA 드라이버 `>= 535`, CUDA Toolkit `12.x` (`nvcc`, `cuBLAS`), Rust `1.75+` (`cargo`).
+**요구 환경**: Linux (`x86_64` / `aarch64`) 또는 Windows 11 (`x86_64`), NVIDIA 드라이버 `>= 535`, CUDA Toolkit `12.x` (`nvcc`, `cuBLAS`), Rust `1.75+` (`cargo`).
 
 ### 1. 클론 및 빌드
 
@@ -197,7 +199,12 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 | **`2× V100`** (`serve --config` `--profile pcie` DDIO) | `40/40` GPU · `0` RAM | `16.3 GiB/GPU` | **`113.1 tok/s`** | 런타임 Zero-Copy 핀드 AllReduce (`KV=4.0 GiB`) |
 | **`1× V100`** (`TP1` 순수 AWQ `W4A8-g128` 오프로드) | `16/40` GPU · `24` RAM | `12.3 GiB` | **`20.4 tok/s`** | `16 GB` GPU 적재 가능 (`KV=2.0 GiB`) |
 | **`1× V100`** (`TP1` FITQ 하이브리드 오프로드) | `16/40` GPU · `24` RAM | `14.1 GiB` | **`15.5–17.2 tok/s`** | `16 GB` GPU 적재 가능 (`KV=2.0 GiB`) |
-| **`1× V100`** (`TP1` 전체 호스트 RAM 오프로드) | `0/40` GPU · `40` RAM | `5.2 GiB` | **`11.9 tok/s`** | `8 GB` GPU 적재 가능 (`KV=1.0 GiB`) |
+| **`1× V100`** (`TP1` 전체 호스트 RAM 오프로드) | `0/40` GPU · `40` RAM | `5.2 GiB` | **`11.9 tok/s`** | `8 GB` GPU 적재 가능 (`KV=1.0 GiB`, PCIe 직접 스트리밍) |
+| **`1× RTX 4060 Ti 8GB`** (`Win11` `sm_89` 비투기) | `0/40` GPU · `20/256` LRU | `6.1 GiB` | **`33.5 tok/s`** | 16T AVX2-VNNI 콜드 MoE, `ALL_PASS` (`bad=0`, 피크 `38.0`) |
+| **`1× RTX 4060 Ti 8GB`** (`Win11` `sm_89` Pure `DFlash2` + 3-Way 중첩) | `0/40` GPU · `20/256` LRU | `6.7 GiB` | **`82.8–83.8` / `158.0` pk** | `T=0.7` **`81.0–81.8`** · `C=2` **`83.9`** · `29K` 웜 **`47.5 ms`** (`1,351×`) |
+| **`1× GB10 128GB`** (`sm_121a` `35B TP1` `DFlash2 B=16`) | `40/40` 통합 메모리 | `~25 GiB` | **`123.7–138.9` / `271.5` pk** | `T=0.0 123.7` / `T=0.7 138.9` · `57K` 웜 **`21.3 ms`** (`1,335×`) |
+| **`1× GB10 128GB`** (`sm_121a` `125B TP1` 순수 GGUF 비투기) | `48/48` 통합 메모리 | `97 GiB` | **`29.4 tok/s`** | `en 29.2 / ko 29.7` · `ALL_PASS` (`bad=0`, 콜드 로드 `85초`) |
+| **`1× GB10 128GB`** (`sm_121a` `125B TP1` 순수 GGUF `DFlash2`) | `48/48` 통합 메모리 | `98 GiB` | **`62.4–66.0` / `108.8` pk** | `C=8` **`227.6`** (코드) / **`218.0`** (정형) · `29K` 웜 **`13.9 ms`** (`2,495×`) |
 
 > **측정 조건 공개**: V100 실측은 **Tesla V100 SXM2 32GB (300W 전력 제한, 1012 MHz HBM2 OC)** 환경이며(기본 HBM2 클럭 877 MHz), P100 실측은 **Tesla P100 PCIe 16GB (1328 MHz)** 환경입니다. 모든 수치는 클라이언트 기준 OpenAI HTTP/SSE 전체 시간으로 측정했으며, 내장 CLI 벤치마크(`--gen-q35-tp2`, `--bench-fn-tp4`, `--bench-fn-long`)도 함께 제공합니다.
 
@@ -249,7 +256,8 @@ python3 cuda/tools/lucy_quant.py \
 | **V100 SXM2 4×/8×32GB** | `v100-nvlink` | Qwen4-35B-A3B | `TP2x2` / `TP2x4` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_SERVE_MTP_K=15`, `LUCY_DF_SURV_THRESH=0.20`, `LUCY_DF_BUCKET=1`, `LUCY_DF_TRUNC_BLK=1`, `LUCY_DF_SNAP_MAX=2048` |
 | **V100 PCIe 2×/4×32GB** | `v100-pcie` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `--serve-q35-tp2`, `LUCY_FITQ_GGUF_DIR`, `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1` |
 | **P100 PCIe 2×/4×16GB** | `p100` / `pascal` | Qwen4-35B-A3B | `TP2` / `TP2x2` | `serve --profile pcie` (또는 `--serve-q35-tp2`), `LUCY_FITQ_GGUF_DIR`, `LUCY_KV_POOL_GB=1.3`, `LUCY_BATCH_DFLASH2=0`, `LUCY_BATCH_MTP=0` |
-| **단일 GPU 1×8–32GB** | `auto` / `fatbin` / `pascal` | Qwen4-35B-A3B | `TP1` + 오프로드 | `serve --gpus 0` (또는 `--serve-q35-tp1`), `LUCY_GPU_MOE_LAYERS=auto\|0..40`, 선택형 `--profile low-vram` |
+| **Blackwell GB10 128GB** | `sm121` | Qwen3.8-Flash-Next 125B / Qwen4-35B-A3B | `TP1` 순수 GGUF | `--serve-fn-tp1` (또는 `serve --gpus 0`), `LUCY_DFLASH2_DIR`, `LUCY_BATCH_DFLASH2=1`, `LUCY_KV_POOL_GB=4.0` |
+| **단일 GPU 1×8–32GB (Linux / Win11)** | `auto` / `fatbin` / `sm89` / `pascal` | Qwen4-35B-A3B | `TP1` + LRU/CPU 오프로드 | `serve --gpus 0` (또는 `--serve-q35-tp1`), `LUCY_GPU_MOE_LAYERS=auto\|0..40`, `LUCY_MOE_LRU_SLOTS=20`, `LUCY_CPU_MOE_THREADS=16` |
 
 > DDIO AllReduce 지연을 최소화하려면 TP2 2장씩 같은 CPU 소켓(같은 PCIe 루트)에 배치하는 것을 권장합니다. PCIe 전용 4장 125B 호스트(`--serve-fn`)에서도 `serve --profile pcie` 또는 `LUCY_FORCE_DDIO=1`로 런타임 4-랭크 Zero-Copy DDIO 폴백이 자동 활성화됩니다.
 
@@ -264,6 +272,15 @@ LUCY_DFLASH2_DIR=./models/fn-dflash2-drafter \
 LUCY_BATCH_DFLASH2=1 LUCY_HYBRID_DFLASH2=1 LUCY_SUFFIX_DRAFT=1 \
 LUCY_KV_POOL_GB=5.0 LUCY_SERVE_MTP_K=7 \
   ./rust/target/release/lucy-engine --serve-fn ./models/qwen38-flash-next-awq 0 0.0.0.0:18089 64 131072 lucy-qwen4-flash-next
+```
+
+#### Blackwell GB10 128GB 단일 GPU 125B TP1 서빙 (순수 GGUF `FITQ 5.1bpw` + 배치 DFlash2)
+```bash
+CUDA_MODULE_LOADING=EAGER \
+LUCY_DFLASH2_DIR=./models/fn-dflash2-drafter \
+LUCY_BATCH_DFLASH2=1 LUCY_HYBRID_DFLASH2=1 LUCY_SUFFIX_DRAFT=1 \
+LUCY_KV_POOL_GB=4.0 LUCY_RAM_PREFIX_GB=4 LUCY_SERVE_MTP_K=7 \
+  ./rust/target/release/lucy-engine --serve-fn-tp1 ./models/fn-fitq-5.1bpw 0 0.0.0.0:18089 8 65536 lucy-qwen4-flash-next-tp1
 ```
 
 #### V100 35B TP2 서빙 (`FITQ 5.1bpw` + 배치 `B=16` DFlash2)
@@ -302,7 +319,7 @@ LUCY_ROUTER_READ_SECS=0 ./rust/target/release/lucy-engine --serve-router 0.0.0.0
 
 ## 사고 길이 예산 및 추론 강도 제어
 
-모든 서빙 백엔드(`serve`, `--serve-fn`, `--serve-q35`, `--serve-q35-tp1`, `--serve-q35-tp2`)와 `--serve-router`에서 투기 디코딩 경계를 깨지 않는 요청별 사고 길이 제어를 지원합니다.
+모든 서빙 백엔드(`serve`, `--serve-fn`, `--serve-fn-tp1`, `--serve-q35`, `--serve-q35-tp1`, `--serve-q35-tp2`)와 `--serve-router`에서 투기 디코딩 경계를 깨지 않는 요청별 사고 길이 제어를 지원합니다.
 
 - **JSON 요청 필드**: `thinking_token_budget`(`>= 0` 또는 `-1` 무제한), `reasoning_effort`(`off`/`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), `enable_thinking`, `thinking: { type, budget_tokens }`, `reasoning: { effort }`, `output_config: { effort }`, `chat_template_kwargs`.
 - **HTTP 헤더**: 요청 `X-Lucy-Thinking-Budget` · `X-Lucy-Reasoning-Effort`, 응답 `X-Lucy-Think-Budget` · `X-Lucy-Reasoning-Effort` · `X-Lucy-Think-Tokens` · `X-Lucy-Think-Forced`, 그리고 `usage.completion_tokens_details.reasoning_tokens`.

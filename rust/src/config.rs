@@ -788,7 +788,12 @@ fn query_nvidia_smi_gpus() -> Option<Vec<GpuInfo>> {
         let cc_major = maj.parse::<i32>().unwrap_or(7);
         let cc_minor = min.parse::<i32>().unwrap_or(0);
         let mib = cols[3].parse::<f64>().unwrap_or(0.0);
-        let vram_gb = mib / 1024.0;
+        let mut vram_gb = mib / 1024.0;
+        if vram_gb <= 0.1 { // unified_fallback (e.g. NVIDIA GB10 / Grace-Blackwell reports [N/A])
+            if let Some((tot_b, _)) = crate::host_prefix_cache::detect_host_ram_bytes() {
+                vram_gb = (tot_b as f64) / (1024.0 * 1024.0 * 1024.0);
+            }
+        }
         gpus.push(GpuInfo {
             index,
             name,
@@ -1797,7 +1802,7 @@ pub fn resolve_plan(
                 let gpu_moe_layers = moe_plan.gpu_moe_layers;
                 let host_moe_layers = moe_plan.host_moe_layers;
                 let cache_slots = moe_plan.cache_slots_per_layer;
-                let mtp_k = explicit_mtp.unwrap_or(if host_moe_layers > 0 {
+                let mtp_k = explicit_mtp.unwrap_or(if host_moe_layers > 0 && !pure_dflash2 {
                     0
                 } else {
                     profile_mtp_default

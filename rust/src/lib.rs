@@ -333,6 +333,7 @@ pub mod q27_tp4_batch;
 pub mod fn_qwen4_prep;
 
 pub mod fn_qwen4_tp4;
+pub mod fn_qwen4_tp1;
 
 pub mod ds41_prep;
 

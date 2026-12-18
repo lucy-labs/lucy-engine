@@ -1043,8 +1043,10 @@ fn phase_barrier(shared: &PoolShared, idx: usize, expected_gen: u64) {
         shared.bar_arrive[idx].store(0, Ordering::Relaxed);
         shared.bar_gen[idx].store(expected_gen, Ordering::Release);
     } else {
+        let mut sp = 0u32;
         while shared.bar_gen[idx].load(Ordering::Acquire) != expected_gen {
-            std::hint::spin_loop();
+            sp = sp.wrapping_add(1);
+            if sp < 8192 { std::hint::spin_loop(); } else { std::thread::yield_now(); sp = 0; }
         }
     }
 }
@@ -1245,9 +1247,9 @@ impl ColdMoeThreadPool {
                             if spins < SPIN_BEFORE_PARK {
                                 std::hint::spin_loop();
                             } else {
-                                sh.sleeping.fetch_add(1, Ordering::AcqRel);
+                                sh.sleeping.fetch_add(1, Ordering::SeqCst);
                                 let mut g = sh.wake_mu.lock().unwrap();
-                                while sh.job_epoch.load(Ordering::Acquire) == seen
+                                while sh.job_epoch.load(Ordering::SeqCst) == seen
                                     && !sh.shutdown.load(Ordering::Acquire)
                                 {
                                     g = sh.wake_cv.wait(g).unwrap();
@@ -1401,8 +1403,8 @@ impl ColdMoeThreadPool {
 
         self.local_epoch += 1;
         self.in_flight = true;
-        self.shared.job_epoch.store(self.local_epoch, Ordering::Release);
-        if self.shared.sleeping.load(Ordering::Acquire) > 0 {
+        self.shared.job_epoch.store(self.local_epoch, Ordering::SeqCst);
+        if self.shared.sleeping.load(Ordering::SeqCst) > 0 {
             let _g = self.shared.wake_mu.lock().unwrap();
             self.shared.wake_cv.notify_all();
         }

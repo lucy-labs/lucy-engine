@@ -34,6 +34,8 @@ fn main() {
         println!("Direct Serving Modes (100% backward compatible):");
         println!("  --serve-fn <model_dir> <island(0|1)|g0,g1,g2,g3> <bind> <max_slots> <max_seq> <model_name>");
         println!("      Qwen3.8-Flash-Next 125B (TP4, 4x 32GB GPUs — NVLink or PCIe DDIO Zero-Copy)");
+        println!("  --serve-fn-tp1 <gguf_dir> <gpu_id> <bind> <max_slots> <max_seq> <model_name>");
+        println!("      Qwen3.8-Flash-Next 125B (TP1, 1x 96-128GB unified/large-VRAM GPU, Pure-GGUF FITQ + DFlash2)");
         println!("  --serve-q35 <model_dir> <island(0|1)|g0,g1,g2,g3> <bind> <max_slots> <max_seq> <model_name>");
         println!("      Qwen4-35B-A3B (TP4, 4 GPUs — NVLink or PCIe DDIO Zero-Copy)");
         println!("  --serve-q35-tp2 <model_dir> <g0,g1> <bind> <max_slots> <max_seq> <model_name>");
@@ -145,6 +147,9 @@ fn main() {
                         )
                     }
                 }
+                (lucy_engine::config::ModelFamily::Qwen38FlashNext125B, 1) => {
+                    lucy_engine::fn_qwen4_tp1::run_fn_tp1_serve(&plan.model_dir, plan.devices[0], &plan.bind, &plan.model_name, plan.max_slots, plan.max_seq)
+                }
                 (lucy_engine::config::ModelFamily::Qwen38FlashNext125B, 4) => {
                     lucy_engine::fn_qwen4_tp4::run_fn_tp4_serve(
                         &plan.model_dir, [plan.devices[0], plan.devices[1], plan.devices[2], plan.devices[3]], &plan.bind, &plan.model_name, plan.max_slots, plan.max_seq
@@ -231,6 +236,18 @@ fn main() {
             };
             if let Err(e) = res { eprintln!("ERR: {}", e); std::process::exit(1); }
         }
+        return;
+    }
+    if let Some(pos) = cli_args.iter().position(|a| a == "--serve-fn-tp1") {
+        lucy_engine::config::warn_unknown_env_vars();
+        let dir = cli_args.get(pos + 1).map(|s| s.as_str()).unwrap_or("./models/fn-fitq-5.1bpw");
+        let dev: i32 = cli_args.get(pos + 2).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        let bind = cli_args.get(pos + 3).map(|s| s.as_str()).unwrap_or("0.0.0.0:18089");
+        let max_slots: usize = cli_args.get(pos + 4).and_then(|s| s.parse().ok()).unwrap_or(16);
+        let max_seq: usize = cli_args.get(pos + 5).and_then(|s| s.parse().ok()).unwrap_or(32768);
+        let model_name = cli_args.get(pos + 6).map(|s| s.as_str()).unwrap_or("lucy-qwen4-flash-next-tp1");
+        #[cfg(feature = "cuda")]
+        if let Err(e) = lucy_engine::fn_qwen4_tp1::run_fn_tp1_serve(dir, dev, bind, model_name, max_slots, max_seq) { eprintln!("ERR: {}", e); std::process::exit(1); }
         return;
     }
     if let Some(pos) = cli_args.iter().position(|a| a == "--serve-fn") {

@@ -1,7 +1,9 @@
 #include <cuda.h>
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -657,6 +659,7 @@ void* v100_sm70_alloc_zero_copy(size_t bytes) {
             }
         }
     }
+#ifndef _WIN32
     if (numa_node >= 0) {
         void* h_ptr = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (h_ptr != MAP_FAILED) {
@@ -671,6 +674,7 @@ void* v100_sm70_alloc_zero_copy(size_t bytes) {
             munmap(h_ptr, aligned);
         }
     }
+#endif
     void* h_ptr = nullptr;
     if (cudaHostAlloc(&h_ptr, aligned, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return nullptr;
     std::memset(h_ptr, 0, aligned);
