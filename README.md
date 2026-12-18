@@ -31,7 +31,7 @@
 - **4× V100 32GB · Qwen4-35B-A3B (`TP2x2`)**: up to **`625.1 tok/s`** single-user (`C=1`), **`2,737.0 tok/s`** batched (`C=64` sJSON)
 - **4× V100 32GB · Qwen3.8-Flash-Next 125B (`TP4`)**: **`623.7 tok/s`** (`C=16`) with 4-rank sharded batched speculation
 - **4× P100 16GB · Qwen4-35B-A3B (`TP4` / `TP2x2`)**: up to **`303.9 tok/s`** (`C=1` `TP4`, `2× P100` `252.7 tok/s`), **`913.0 tok/s`** batched (`C=64`, lossless `T=0.7` **`846.0 tok/s`**) on PCIe Gen3 with native Pascal `sm_60` kernels + DFlash2
-- **Single-GPU `TP1` (Blackwell GB10 & 8 GB RTX)**: **GB10 128GB** Qwen4-35B-A3B **`138.9` avg / `271.5 tok/s` peak** (`57K` warm **`21.3 ms`**) and **Qwen3.8-Flash-Next 125B `TP1`** Pure-GGUF **`66.0` avg / `108.8 tok/s` peak** (`C=8` **`227.6 tok/s`**, `29K` warm **`13.9 ms`**); **Windows 11 RTX 4060 Ti 8GB** (`0/40` GPU MoE + 20-slot LRU + AVX2-VNNI) **`82.8–83.8` avg / `158.0 tok/s` peak** (`29K` warm **`47.5 ms`**)
+- **Single-GPU `TP1` (Blackwell GB10 & 8 GB RTX)**: **GB10 128GB** Qwen4-35B-A3B **`138.9` avg / `271.5 tok/s` peak** (`C=16` **`717.4 tok/s`**, `57K` warm **`21.3 ms`**) and **Qwen3.8-Flash-Next 125B `TP1`** Pure-GGUF **`66.0` avg / `108.8 tok/s` peak** (`C=8` **`227.6 tok/s`**, `29K` warm **`13.9 ms`**); **Windows 11 RTX 4060 Ti 8GB** (`0/40` GPU MoE + 20-slot LRU + AVX2-VNNI) **`82.8–83.8` avg / `158.0 tok/s` peak** (`29K` warm **`47.5 ms`**)
 - **Long Context & Lossless `T=0.7`**: **`6.90 s`** cold 32K prefill (**2.09×** speedup), **`62.4 ms`** warm 32K prefix cache hit (**115×**, bit-exact), and **`386.7 tok/s` avg / `587.3 tok/s` peak** lossless `T=0.7` speculation (**2.88×** over non-speculative decoding)
 
 <a id="live-demos"></a>
@@ -167,16 +167,28 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 
 ![Lucy Engine v1.5.2 Multi-Architecture Live Benchmarks](docs/lucy_v152_benchmarks.png)
 
-All results below were measured end-to-end against live OpenAI HTTP/SSE endpoints (`0 NaN`, `0` corrupt outputs, `0` CUDA Xid), with explicit **model & weight sizes** and **`tok/s`** units:
+All results below were measured end-to-end against live OpenAI HTTP/SSE endpoints (`0 NaN`, `0` corrupt outputs, `0` CUDA Xid), grouped by model with explicit **weight sizes** and **`tok/s`** units so every hardware configuration can be compared directly:
 
-| Hardware & Configuration | Model (Weight Size) | Quantization / Kernel Path | `C=1` Avg / Peak (`tok/s`) | Batched Peak (`tok/s`) | Warm Prefix Cache |
-| --- | --- | --- | ---: | ---: | ---: |
-| **4× V100 32GB** (`sm_70` `TP2×2`) | **Qwen4-35B-A3B** (`35B · 22 GB`) | `FITQ 5.1bpw` + Pipelined WMMA + `B=16` DFlash2 | `323.6` (`T=0.7` `386.7`) / **`625.1 tok/s`** | **`2,737.0 tok/s`** (`C=64` sJSON) | `32K`: **`62.4 ms`** (`115×`) |
-| **4× V100 32GB** (`sm_70` `TP4`) | **Qwen3.8-Flash-Next 125B** (`125B · 111 GB`) | `FITQ 5.1bpw` + 4-Rank Sharded Batched DFlash2 | `106.2–108.0` / **`155.3 tok/s`** | **`623.7 tok/s`** (`C=16` sJSON) | GPU-packed KV |
-| **4× P100 16GB** (`sm_60` `TP4`/`TP2×2`) | **Qwen4-35B-A3B** (`35B · 22 GB`) | `FITQ 5.1bpw` + Native `__hfma2` + DFlash2 | `140.7` (`TP2`) · `176.0` (`TP4`) / **`303.9 tok/s`** | **`913.0 tok/s`** (`C=64`, `T=0.7` **`846.0`**) | PCIe Gen3 DDIO |
-| **1× GB10 128GB** (`sm_121a` `TP1`) | **Qwen4-35B-A3B** (`35B · 22 GB`, `~25 GiB`) | `FITQ 5.1bpw` + `B=16` DFlash2 | `123.7` (`T=0.7` **`138.9`**) / **`271.5 tok/s`** | `16`-slot serving | `57K`: **`21.3 ms`** (`1,335×`) |
-| **1× GB10 128GB** (`sm_121a` `TP1`) | **Qwen3.8-Flash-Next 125B** (`125B · 111 GB`, `98 GiB`) | Pure-GGUF `FITQ 5.1bpw` + Batched DFlash2 | `62.4` (`T=0.7` **`66.0`**) / **`108.8 tok/s`** | **`227.6 tok/s`** (`C=8` code) / **`218.0`** (sJSON) | `29K`: **`13.9 ms`** (`2,495×`) |
-| **1× RTX 4060 Ti 8GB** (`Win11` `sm_89` `TP1`) | **Qwen4-35B-A3B** (`35B · 22 GB` in `6.7 GiB` VRAM) | `0/40` GPU MoE + `20/256` LRU + 16T AVX2-VNNI + Pure DFlash2 + 3-Way | **`82.8–83.8`** (`T=0.7` `81.8`) / **`158.0 tok/s`** | **`83.9 tok/s`** (`C=2`, local `C=1` bound) | `29K`: **`47.5 ms`** (`1,351×`) |
+### Model 1 — `Qwen4-35B-A3B` (`35B MoE · 22 GB FITQ 5.1bpw` / `20 GB AWQ`)
+
+| Hardware & Configuration | Memory / VRAM | No-Spec `C=1` | `DFlash2` `C=1` Avg (`tok/s`) | `C=1` Peak (`tok/s`) | Max Batched (`tok/s`) | Warm Prefix Cache / Notes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **4× V100 32GB** (`sm_70` `TP2×2` NVLink) | `20.4 GiB/GPU` (`40/40`) | `134.4 tok/s` | `323.6` (`T=0.7` **`386.7`**) `tok/s` | **`625.1 tok/s`** | **`2,737.0 tok/s`** (`C=64` sJSON) | `32K`: **`62.4 ms`** (`115×`) · `T=0.7` `2,031.8` |
+| **2× V100 32GB** (`sm_70` `TP2` Stock AWQ + `B=16`) | `20 GB` AWQ (`40/40`) | — | **`331.3 tok/s`** (10-dom) | **`592.2 tok/s`** | — | EN `362.3` / KO `300.4 tok/s` |
+| **2× V100 32GB** (`sm_70` `TP2` FITQ + `B=16`) | `20.4 GiB/GPU` (`40/40`) | `134.4 tok/s` | `323.6` (`T=0.7` **`386.7`**) `tok/s` | **`552.0 tok/s`** | — | `T=0.7` peak **`587.3`** · KO `+14.0%` |
+| **1× V100 32GB** (`sm_70` `TP1` Full GPU + `B=16`) | `28.7 GiB` (`40/40`) | — | **`184.0 tok/s`** | — | — | MTP-3 `140–164` · Offload `11.9–20.4` |
+| **4× P100 16GB** (`sm_60` `TP4` / `TP2×2` PCIe Gen3) | Native `__hfma2` | `76.9 tok/s` | `172.1` (`T=0.7` **`176.0`**) `tok/s` | **`303.9 tok/s`** | **`913.0 tok/s`** (`C=64`) | `T=0.7` batch **`846.0 tok/s`** (DDIO) |
+| **2× P100 16GB** (`sm_60` `TP2` PCIe Gen3) | Native `__hfma2` | `82.2 tok/s` | `140.7` (`T=0.7` **`143.6`**) `tok/s` | **`252.7 tok/s`** | — | Native Pascal `sm_60` (`+50.9%`) |
+| **1× GB10 128GB** (`sm_121a` `TP1` + `B=16`) | `~25 GiB` Unified (`40/40`) | `54.7 tok/s` | `123.7` (`T=0.7` **`138.9`**) `tok/s` | **`271.5 tok/s`** | **`717.4 tok/s`** (`C=16` sJSON) | `57K`: **`21.3 ms`** (`1,335×`) · `C=8` `633.1` · code `513.0` |
+| **2× V100 32GB** (`sm_70` `TP2` PCIe DDIO, No NVLink) | `16.3 GiB/GPU` (`40/40`) | — | **`113.1 tok/s`** | — | — | Zero-copy pinned AllReduce |
+| **1× RTX 4060 Ti 8GB** (`Win11` `sm_89` `TP1` Offload) | `6.7 GiB` + `20/256` LRU + DDR5 | `33.5 tok/s` | **`82.8–83.8`** (`T=0.7` `81.8`) `tok/s` | **`158.0 tok/s`** | **`83.9 tok/s`** (`C=2`, local) | `29K`: **`47.5 ms`** (`1,351×`) · 3-Way overlap |
+
+### Model 2 — `Qwen3.8-Flash-Next 125B` (`125B MoE · 111 GB FITQ 5.1bpw`)
+
+| Hardware & Configuration | Memory / VRAM | No-Spec `C=1` | `DFlash2` `C=1` Avg (`tok/s`) | `C=1` Peak (`tok/s`) | Max Batched (`tok/s`) | Warm Prefix Cache / Notes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **4× V100 32GB** (`sm_70` `TP4` 4-Rank Sharded) | `4× 32GB` HBM2 (`48/48`) | — | **`106.2–108.0 tok/s`** | **`155.3 tok/s`** | **`623.7 tok/s`** (`C=16` sJSON) | `C=32` `594.6 tok/s` · GPU-packed KV |
+| **1× GB10 128GB** (`sm_121a` `TP1` Pure-GGUF) | `98 GiB` Unified (`48/48`) | `29.4 tok/s` | `62.4` (`T=0.7` **`66.0`**) `tok/s` | **`108.8 tok/s`** | **`227.6 tok/s`** (`C=8` code) | `29K`: **`13.9 ms`** (`2,495×`) · sJSON `218.0` |
 
 <details>
 <summary><b>4-GPU V100/P100 Detailed 3-Way Chart (Legacy Reference)</b></summary>
@@ -212,7 +224,7 @@ Measured live across **Tesla V100 32GB (`sm_70`)**, **Windows 11 RTX 4060 Ti 8GB
 | **`1× V100`** (`TP1` Full Host-RAM MoE Offload) | Qwen4-35B-A3B (`35B · 22 GB`) | `0/40` GPU · `40` RAM | `5.2 GiB` | **`11.9 tok/s`** | Fits on `8 GB` GPU (`KV=1.0 GiB`, PCIe direct streaming) |
 | **`1× RTX 4060 Ti 8GB`** (`Win11` `sm_89` No-Spec) | **Qwen4-35B-A3B** (`35B · 22 GB`) | `0/40` GPU · `20/256` LRU | `6.1 GiB` | **`33.5 tok/s`** (pk `38.0 tok/s`) | 16T AVX2-VNNI cold MoE, `ALL_PASS` (`bad=0`) |
 | **`1× RTX 4060 Ti 8GB`** (`Win11` `sm_89` Pure `DFlash2` + 3-Way) | **Qwen4-35B-A3B** (`35B · 22 GB`) | `0/40` GPU · `20/256` LRU | `6.7 GiB` | **`82.8–83.8 tok/s`** (pk **`158.0 tok/s`**) | `T=0.7` **`81.0–81.8 tok/s`** · `C=2` **`83.9 tok/s`** · `29K` warm **`47.5 ms`** (`1,351×`) |
-| **`1× GB10 128GB`** (`sm_121a` `TP1` `DFlash2 B=16`) | **Qwen4-35B-A3B** (`35B · 22 GB`) | `40/40` Unified | `~25 GiB` | **`123.7–138.9 tok/s`** (pk **`271.5 tok/s`**) | `T=0.0 123.7` / `T=0.7 138.9 tok/s` · `57K` warm **`21.3 ms`** (`1,335×`) |
+| **`1× GB10 128GB`** (`sm_121a` `TP1` `DFlash2 B=16`) | **Qwen4-35B-A3B** (`35B · 22 GB`) | `40/40` Unified | `~25 GiB` | **`123.7–138.9 tok/s`** (pk **`271.5 tok/s`**) | `C=16` **`717.4 tok/s`** (sJSON) / `513.0` (code) · `57K` warm **`21.3 ms`** (`1,335×`) |
 | **`1× GB10 128GB`** (`sm_121a` `TP1` Pure-GGUF No-Spec) | **Qwen3.8-Flash-Next 125B** (`125B · 111 GB`) | `48/48` Unified | `97 GiB` | **`29.4 tok/s`** (pk `31.1 tok/s`) | `en 29.2 / ko 29.7 tok/s` · `ALL_PASS` (`bad=0`, `85s` cold load) |
 | **`1× GB10 128GB`** (`sm_121a` `TP1` Pure-GGUF `DFlash2`) | **Qwen3.8-Flash-Next 125B** (`125B · 111 GB`) | `48/48` Unified | `98 GiB` | **`62.4–66.0 tok/s`** (pk **`108.8 tok/s`**) | `C=8` **`227.6 tok/s`** (code) / **`218.0 tok/s`** (sJSON) · `29K` warm **`13.9 ms`** (`2,495×`) |
 
