@@ -189,24 +189,24 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 
 ### 단일 GPU (`TP1`), 하이브리드 호스트 RAM 오프로딩 및 PCIe DDIO
 
-휴대용 `sm70plus` 멀티아키텍처 fatbin으로 **Tesla V100 32GB**에서 실측한 결과입니다(비정상 출력 `0건`, CUDA `Xid 0건`, 활성 설정은 `/health`의 `"config"`에 실시간 노출):
+**Tesla V100 32GB (`sm_70`)**, **Windows 11 RTX 4060 Ti 8GB (`sm_89` + 16T AVX2-VNNI DDR5 오프로드)**, **Blackwell GB10 128GB (`sm_121a`)** 실측 결과입니다(비정상 출력 `0건`, CUDA `Xid 0건`, 활성 설정은 `/health`의 `"config"`에 실시간 노출):
 
-| 모드 (`Qwen4-35B-A3B`) | MoE 배치 (GPU / 호스트 RAM) | 실측 VRAM | `C=1` 생성 속도 | 비고 |
-| --- | --- | ---: | ---: | --- |
-| **`2× V100`** (`serve` 자동 NVLink + `DFlash2 B=16`) | `40/40` GPU · `0` RAM | `20.4 GiB/GPU` | **`206.6 tok/s`** | `TTFT 66.7 ms`, 자동 `KV=7.5 GiB` |
-| **`1× V100`** (`TP1` FITQ + `DFlash2 B=16`) | `40/40` GPU · `0` RAM | `28.7 GiB` | **`184.0 tok/s`** | `TTFT 80.3 ms`, 자동 `KV=4.6 GiB` |
-| **`1× V100`** (`TP1` FITQ + MTP-3) | `40/40` GPU · `0` RAM | `29.2 GiB` | **`140.0–164.4 tok/s`** | `512`토큰 웜 캐시 `TTFT 37.6 ms` (`KV=5.6 GiB`) |
-| **`2× V100`** (`serve --config` `--profile pcie` DDIO) | `40/40` GPU · `0` RAM | `16.3 GiB/GPU` | **`113.1 tok/s`** | 런타임 Zero-Copy 핀드 AllReduce (`KV=4.0 GiB`) |
-| **`1× V100`** (`TP1` 순수 AWQ `W4A8-g128` 오프로드) | `16/40` GPU · `24` RAM | `12.3 GiB` | **`20.4 tok/s`** | `16 GB` GPU 적재 가능 (`KV=2.0 GiB`) |
-| **`1× V100`** (`TP1` FITQ 하이브리드 오프로드) | `16/40` GPU · `24` RAM | `14.1 GiB` | **`15.5–17.2 tok/s`** | `16 GB` GPU 적재 가능 (`KV=2.0 GiB`) |
-| **`1× V100`** (`TP1` 전체 호스트 RAM 오프로드) | `0/40` GPU · `40` RAM | `5.2 GiB` | **`11.9 tok/s`** | `8 GB` GPU 적재 가능 (`KV=1.0 GiB`, PCIe 직접 스트리밍) |
-| **`1× RTX 4060 Ti 8GB`** (`Win11` `sm_89` 비투기) | `0/40` GPU · `20/256` LRU | `6.1 GiB` | **`33.5 tok/s`** | 16T AVX2-VNNI 콜드 MoE, `ALL_PASS` (`bad=0`, 피크 `38.0`) |
-| **`1× RTX 4060 Ti 8GB`** (`Win11` `sm_89` Pure `DFlash2` + 3-Way 중첩) | `0/40` GPU · `20/256` LRU | `6.7 GiB` | **`82.8–83.8` / `158.0` pk** | `T=0.7` **`81.0–81.8`** · `C=2` **`83.9`** · `29K` 웜 **`47.5 ms`** (`1,351×`) |
-| **`1× GB10 128GB`** (`sm_121a` `35B TP1` `DFlash2 B=16`) | `40/40` 통합 메모리 | `~25 GiB` | **`123.7–138.9` / `271.5` pk** | `T=0.0 123.7` / `T=0.7 138.9` · `57K` 웜 **`21.3 ms`** (`1,335×`) |
-| **`1× GB10 128GB`** (`sm_121a` `125B TP1` 순수 GGUF 비투기) | `48/48` 통합 메모리 | `97 GiB` | **`29.4 tok/s`** | `en 29.2 / ko 29.7` · `ALL_PASS` (`bad=0`, 콜드 로드 `85초`) |
-| **`1× GB10 128GB`** (`sm_121a` `125B TP1` 순수 GGUF `DFlash2`) | `48/48` 통합 메모리 | `98 GiB` | **`62.4–66.0` / `108.8` pk** | `C=8` **`227.6`** (코드) / **`218.0`** (정형) · `29K` 웜 **`13.9 ms`** (`2,495×`) |
+| 하드웨어 · 모드 | 모델 (가중치 크기) | MoE 배치 (GPU / RAM) | VRAM | `C=1` 생성 속도 (`tok/s`) | 비고 |
+| --- | --- | --- | ---: | ---: | --- |
+| **`2× V100`** (`serve` 자동 NVLink + `DFlash2 B=16`) | Qwen4-35B-A3B (`35B · 22 GB`) | `40/40` GPU · `0` RAM | `20.4 GiB/GPU` | **`206.6 tok/s`** | `TTFT 66.7 ms`, 자동 `KV=7.5 GiB` |
+| **`1× V100`** (`TP1` FITQ + `DFlash2 B=16`) | Qwen4-35B-A3B (`35B · 22 GB`) | `40/40` GPU · `0` RAM | `28.7 GiB` | **`184.0 tok/s`** | `TTFT 80.3 ms`, 자동 `KV=4.6 GiB` |
+| **`1× V100`** (`TP1` FITQ + MTP-3) | Qwen4-35B-A3B (`35B · 22 GB`) | `40/40` GPU · `0` RAM | `29.2 GiB` | **`140.0–164.4 tok/s`** | `512`토큰 웜 캐시 `TTFT 37.6 ms` (`KV=5.6 GiB`) |
+| **`2× V100`** (`serve --config` `--profile pcie` DDIO) | Qwen4-35B-A3B (`35B · 22 GB`) | `40/40` GPU · `0` RAM | `16.3 GiB/GPU` | **`113.1 tok/s`** | 런타임 Zero-Copy 핀드 AllReduce (`KV=4.0 GiB`) |
+| **`1× V100`** (`TP1` 순수 AWQ `W4A8-g128` 오프로드) | Qwen4-35B-A3B (`35B · 20 GB`) | `16/40` GPU · `24` RAM | `12.3 GiB` | **`20.4 tok/s`** | `16 GB` GPU 적재 가능 (`KV=2.0 GiB`) |
+| **`1× V100`** (`TP1` FITQ 하이브리드 오프로드) | Qwen4-35B-A3B (`35B · 22 GB`) | `16/40` GPU · `24` RAM | `14.1 GiB` | **`15.5–17.2 tok/s`** | `16 GB` GPU 적재 가능 (`KV=2.0 GiB`) |
+| **`1× V100`** (`TP1` 전체 호스트 RAM 오프로드) | Qwen4-35B-A3B (`35B · 22 GB`) | `0/40` GPU · `40` RAM | `5.2 GiB` | **`11.9 tok/s`** | `8 GB` GPU 적재 가능 (`KV=1.0 GiB`, PCIe 직접 스트리밍) |
+| **`1× RTX 4060 Ti 8GB`** (`Win11` `sm_89` 비투기) | **Qwen4-35B-A3B** (`35B · 22 GB`) | `0/40` GPU · `20/256` LRU | `6.1 GiB` | **`33.5 tok/s`** (피크 `38.0 tok/s`) | 16T AVX2-VNNI 콜드 MoE, `ALL_PASS` (`bad=0`) |
+| **`1× RTX 4060 Ti 8GB`** (`Win11` `sm_89` Pure `DFlash2` + 3-Way) | **Qwen4-35B-A3B** (`35B · 22 GB`) | `0/40` GPU · `20/256` LRU | `6.7 GiB` | **`82.8–83.8 tok/s`** (피크 **`158.0 tok/s`**) | `T=0.7` **`81.0–81.8 tok/s`** · `C=2` **`83.9 tok/s`** · `29K` 웜 **`47.5 ms`** (`1,351×`) |
+| **`1× GB10 128GB`** (`sm_121a` `TP1` `DFlash2 B=16`) | **Qwen4-35B-A3B** (`35B · 22 GB`) | `40/40` 통합 메모리 | `~25 GiB` | **`123.7–138.9 tok/s`** (피크 **`271.5 tok/s`**) | `T=0.0 123.7` / `T=0.7 138.9 tok/s` · `57K` 웜 **`21.3 ms`** (`1,335×`) |
+| **`1× GB10 128GB`** (`sm_121a` `TP1` 순수 GGUF 비투기) | **Qwen3.8-Flash-Next 125B** (`125B · 111 GB`) | `48/48` 통합 메모리 | `97 GiB` | **`29.4 tok/s`** (피크 `31.1 tok/s`) | `en 29.2 / ko 29.7 tok/s` · `ALL_PASS` (`bad=0`, 콜드 로드 `85초`) |
+| **`1× GB10 128GB`** (`sm_121a` `TP1` 순수 GGUF `DFlash2`) | **Qwen3.8-Flash-Next 125B** (`125B · 111 GB`) | `48/48` 통합 메모리 | `98 GiB` | **`62.4–66.0 tok/s`** (피크 **`108.8 tok/s`**) | `C=8` **`227.6 tok/s`** (코드) / **`218.0 tok/s`** (정형) · `29K` 웜 **`13.9 ms`** (`2,495×`) |
 
-> **측정 조건 공개**: V100 실측은 **Tesla V100 SXM2 32GB (300W 전력 제한, 1012 MHz HBM2 OC)** 환경이며(기본 HBM2 클럭 877 MHz), P100 실측은 **Tesla P100 PCIe 16GB (1328 MHz)** 환경입니다. 모든 수치는 클라이언트 기준 OpenAI HTTP/SSE 전체 시간으로 측정했으며, 내장 CLI 벤치마크(`--gen-q35-tp2`, `--bench-fn-tp4`, `--bench-fn-long`)도 함께 제공합니다.
+> **측정 조건 공개**: V100 실측은 **Tesla V100 SXM2 32GB (300W 전력 제한, 1012 MHz HBM2 OC)** 환경이며(기본 HBM2 클럭 877 MHz), P100 실측은 **Tesla P100 PCIe 16GB (1328 MHz)** 환경입니다. Ada `sm_89` 오프로드 실측은 **Windows 11 x86_64 + RTX 4060 Ti 8GB + 듀얼채널 DDR5 (16T AVX2-VNNI)** 환경에서 **35B 파라미터 `Qwen4-35B-A3B` (`22 GB` 가중치)** 전체를 `6.7 GiB` VRAM에 적재해 측정했으며, GB10 실측은 **NVIDIA GB10 128GB 통합 메모리(`sm_121a`)** 기준입니다. 모든 수치는 클라이언트 기준 OpenAI HTTP/SSE 전체 시간으로 측정했습니다.
 
 ## 지원 모델 및 내장 GPU 양자화기
 

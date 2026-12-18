@@ -189,24 +189,24 @@ Measured on **V100 · Qwen4-35B-A3B (`FITQ 5.1bpw`)**:
 
 ### Single-GPU (`TP1`), Hybrid Host-RAM Offload & PCIe DDIO
 
-Measured live on **Tesla V100 32GB** with the portable `sm70plus` multi-arch fatbin (`0` bad outputs, `0` CUDA Xid; active config exposed via `/health` `"config"`):
+Measured live across **Tesla V100 32GB (`sm_70`)**, **Windows 11 RTX 4060 Ti 8GB (`sm_89` + 16T AVX2-VNNI DDR5 offload)**, and **Blackwell GB10 128GB (`sm_121a`)** (`0` bad outputs, `0` CUDA Xid; active config exposed via `/health` `"config"`):
 
-| Mode (`Qwen4-35B-A3B`) | MoE Split (GPU / Host RAM) | Measured VRAM | `C=1` Gen Speed | Notes |
-| --- | --- | ---: | ---: | --- |
-| **`2× V100`** (`serve` Auto NVLink + `DFlash2 B=16`) | `40/40` GPU · `0` RAM | `20.4 GiB/GPU` | **`206.6 tok/s`** | `TTFT 66.7 ms`, auto `KV=7.5 GiB` |
-| **`1× V100`** (`TP1` FITQ + `DFlash2 B=16`) | `40/40` GPU · `0` RAM | `28.7 GiB` | **`184.0 tok/s`** | `TTFT 80.3 ms`, auto `KV=4.6 GiB` |
-| **`1× V100`** (`TP1` FITQ + MTP-3) | `40/40` GPU · `0` RAM | `29.2 GiB` | **`140.0–164.4 tok/s`** | `512`-tok warm hit `TTFT 37.6 ms` (`KV=5.6 GiB`) |
-| **`2× V100`** (`serve --config` `--profile pcie` DDIO) | `40/40` GPU · `0` RAM | `16.3 GiB/GPU` | **`113.1 tok/s`** | Runtime zero-copy pinned AllReduce (`KV=4.0 GiB`) |
-| **`1× V100`** (`TP1` Pure AWQ `W4A8-g128` Offload) | `16/40` GPU · `24` RAM | `12.3 GiB` | **`20.4 tok/s`** | Fits on `16 GB` GPU (`KV=2.0 GiB`) |
-| **`1× V100`** (`TP1` FITQ Hybrid Offload) | `16/40` GPU · `24` RAM | `14.1 GiB` | **`15.5–17.2 tok/s`** | Fits on `16 GB` GPU (`KV=2.0 GiB`) |
-| **`1× V100`** (`TP1` Full Host-RAM MoE Offload) | `0/40` GPU · `40` RAM | `5.2 GiB` | **`11.9 tok/s`** | Fits on `8 GB` GPU (`KV=1.0 GiB`, PCIe direct streaming) |
-| **`1× RTX 4060 Ti 8GB`** (`Win11` `sm_89` No-Spec) | `0/40` GPU · `20/256` LRU | `6.1 GiB` | **`33.5 tok/s`** | 16T AVX2-VNNI cold MoE, `ALL_PASS` (`bad=0`, peak `38.0`) |
-| **`1× RTX 4060 Ti 8GB`** (`Win11` `sm_89` Pure `DFlash2` + 3-Way Overlap) | `0/40` GPU · `20/256` LRU | `6.7 GiB` | **`82.8–83.8` / `158.0` pk** | `T=0.7` **`81.0–81.8`** · `C=2` **`83.9`** · `29K` warm **`47.5 ms`** (`1,351×`) |
-| **`1× GB10 128GB`** (`sm_121a` `35B TP1` `DFlash2 B=16`) | `40/40` Unified | `~25 GiB` | **`123.7–138.9` / `271.5` pk** | `T=0.0 123.7` / `T=0.7 138.9` · `57K` warm **`21.3 ms`** (`1,335×`) |
-| **`1× GB10 128GB`** (`sm_121a` `125B TP1` Pure-GGUF No-Spec) | `48/48` Unified | `97 GiB` | **`29.4 tok/s`** | `en 29.2 / ko 29.7` · `ALL_PASS` (`bad=0`, `85s` cold load) |
-| **`1× GB10 128GB`** (`sm_121a` `125B TP1` Pure-GGUF `DFlash2`) | `48/48` Unified | `98 GiB` | **`62.4–66.0` / `108.8` pk** | `C=8` **`227.6`** (code) / **`218.0`** (sJSON) · `29K` warm **`13.9 ms`** (`2,495×`) |
+| Hardware & Mode | Model (Weights) | MoE Split (GPU / RAM) | VRAM | `C=1` Gen Speed (`tok/s`) | Notes |
+| --- | --- | --- | ---: | ---: | --- |
+| **`2× V100`** (`serve` Auto NVLink + `DFlash2 B=16`) | Qwen4-35B-A3B (`35B · 22 GB`) | `40/40` GPU · `0` RAM | `20.4 GiB/GPU` | **`206.6 tok/s`** | `TTFT 66.7 ms`, auto `KV=7.5 GiB` |
+| **`1× V100`** (`TP1` FITQ + `DFlash2 B=16`) | Qwen4-35B-A3B (`35B · 22 GB`) | `40/40` GPU · `0` RAM | `28.7 GiB` | **`184.0 tok/s`** | `TTFT 80.3 ms`, auto `KV=4.6 GiB` |
+| **`1× V100`** (`TP1` FITQ + MTP-3) | Qwen4-35B-A3B (`35B · 22 GB`) | `40/40` GPU · `0` RAM | `29.2 GiB` | **`140.0–164.4 tok/s`** | `512`-tok warm hit `TTFT 37.6 ms` (`KV=5.6 GiB`) |
+| **`2× V100`** (`serve --config` `--profile pcie` DDIO) | Qwen4-35B-A3B (`35B · 22 GB`) | `40/40` GPU · `0` RAM | `16.3 GiB/GPU` | **`113.1 tok/s`** | Runtime zero-copy pinned AllReduce (`KV=4.0 GiB`) |
+| **`1× V100`** (`TP1` Pure AWQ `W4A8-g128` Offload) | Qwen4-35B-A3B (`35B · 20 GB`) | `16/40` GPU · `24` RAM | `12.3 GiB` | **`20.4 tok/s`** | Fits on `16 GB` GPU (`KV=2.0 GiB`) |
+| **`1× V100`** (`TP1` FITQ Hybrid Offload) | Qwen4-35B-A3B (`35B · 22 GB`) | `16/40` GPU · `24` RAM | `14.1 GiB` | **`15.5–17.2 tok/s`** | Fits on `16 GB` GPU (`KV=2.0 GiB`) |
+| **`1× V100`** (`TP1` Full Host-RAM MoE Offload) | Qwen4-35B-A3B (`35B · 22 GB`) | `0/40` GPU · `40` RAM | `5.2 GiB` | **`11.9 tok/s`** | Fits on `8 GB` GPU (`KV=1.0 GiB`, PCIe direct streaming) |
+| **`1× RTX 4060 Ti 8GB`** (`Win11` `sm_89` No-Spec) | **Qwen4-35B-A3B** (`35B · 22 GB`) | `0/40` GPU · `20/256` LRU | `6.1 GiB` | **`33.5 tok/s`** (pk `38.0 tok/s`) | 16T AVX2-VNNI cold MoE, `ALL_PASS` (`bad=0`) |
+| **`1× RTX 4060 Ti 8GB`** (`Win11` `sm_89` Pure `DFlash2` + 3-Way) | **Qwen4-35B-A3B** (`35B · 22 GB`) | `0/40` GPU · `20/256` LRU | `6.7 GiB` | **`82.8–83.8 tok/s`** (pk **`158.0 tok/s`**) | `T=0.7` **`81.0–81.8 tok/s`** · `C=2` **`83.9 tok/s`** · `29K` warm **`47.5 ms`** (`1,351×`) |
+| **`1× GB10 128GB`** (`sm_121a` `TP1` `DFlash2 B=16`) | **Qwen4-35B-A3B** (`35B · 22 GB`) | `40/40` Unified | `~25 GiB` | **`123.7–138.9 tok/s`** (pk **`271.5 tok/s`**) | `T=0.0 123.7` / `T=0.7 138.9 tok/s` · `57K` warm **`21.3 ms`** (`1,335×`) |
+| **`1× GB10 128GB`** (`sm_121a` `TP1` Pure-GGUF No-Spec) | **Qwen3.8-Flash-Next 125B** (`125B · 111 GB`) | `48/48` Unified | `97 GiB` | **`29.4 tok/s`** (pk `31.1 tok/s`) | `en 29.2 / ko 29.7 tok/s` · `ALL_PASS` (`bad=0`, `85s` cold load) |
+| **`1× GB10 128GB`** (`sm_121a` `TP1` Pure-GGUF `DFlash2`) | **Qwen3.8-Flash-Next 125B** (`125B · 111 GB`) | `48/48` Unified | `98 GiB` | **`62.4–66.0 tok/s`** (pk **`108.8 tok/s`**) | `C=8` **`227.6 tok/s`** (code) / **`218.0 tok/s`** (sJSON) · `29K` warm **`13.9 ms`** (`2,495×`) |
 
-> **Test Conditions & Transparency**: V100 measurements were taken on **Tesla V100 SXM2 32GB** at **300W power limit** with **1012 MHz HBM2 OC** (vs 877 MHz default HBM2); P100 measurements were taken on **Tesla P100 PCIe 16GB** at **1328 MHz**. All serving numbers measure full client wall-clock throughput over OpenAI HTTP/SSE. Built-in CLI micro-benchmarks are included (`--gen-q35-tp2`, `--bench-fn-tp4`, `--bench-fn-long`).
+> **Test Conditions & Transparency**: V100 measurements were taken on **Tesla V100 SXM2 32GB** at **300W power limit** with **1012 MHz HBM2 OC** (vs 877 MHz default HBM2); P100 measurements were taken on **Tesla P100 PCIe 16GB** at **1328 MHz**; Ada `sm_89` offload measurements were taken on **Windows 11 x86_64 + RTX 4060 Ti 8GB + dual-channel DDR5 (16T AVX2-VNNI)** running the full **35B-parameter `Qwen4-35B-A3B` (`22 GB` weights)** inside `6.7 GiB` VRAM; GB10 measurements were taken on **NVIDIA GB10 128GB unified memory (`sm_121a`)**. All serving numbers measure full client wall-clock throughput over OpenAI HTTP/SSE.
 
 ## Models & Built-in GPU Quantizer
 
