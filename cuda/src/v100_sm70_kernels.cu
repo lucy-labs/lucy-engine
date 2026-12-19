@@ -4511,6 +4511,8 @@ v100_status_t v100_sm70_awq_g32_expert_gemv_f16(
 #include "qwen4_exp_runtime.cuh"
 #include "qwen4_moe_grouped_dp4a.cuh"
 #include "qwen4_moe_w4a8_g128.cuh"
+#define LUCY_V100_SM70_MONOLITHIC 1
+#include "lucy_ptx_common.cuh"
 #include "ds41_sm70.cuh"
 
 #include "paged_kv_q8.cuh"
@@ -4518,3 +4520,5 @@ v100_status_t v100_sm70_awq_g32_expert_gemv_f16(
 #include "qwen4_moe_fitq_t5.cuh"
 #include "qwen4_moe_lucy_vq.cuh"
 #include "bmtp_kernels.cuh"
+#include "nemochonk_sm70.cuh"
+#include "muse_glimmer_sm70.cuh"

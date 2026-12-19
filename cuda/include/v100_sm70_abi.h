@@ -236,6 +236,271 @@ v100_status_t v100_sm70_paged_kv_scatter_q8(
     void* cuda_stream
 );
 
+v100_status_t v100_sm70_ml5_wide_init_f16_to_f32(
+    const void* emb_f16, float* x_state_f32, int32_t M, int32_t H, void* cuda_stream
+);
+/* If norm_w_f16 == NULL, writes raw weighted-sum WideResidual readout (pre-norm) to out_f16 */
+v100_status_t v100_sm70_ml5_wide_read_rmsnorm_f16(
+    const float* x_state_f32, const float* read_logit_f32, const void* norm_w_f16,
+    void* out_f16, int32_t M, int32_t H, float eps, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_wide_write_f16(
+    float* x_state_f32, const void* upd_f16, const float* write_logit_f32,
+    const float* ret_logit_f32, float max_forget, int32_t M, int32_t H, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_clamped_relu2_f16(
+    const void* x_f16, void* out_f16, int64_t n, float clamp_scale, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_sigmoid_bias_topk_f32(
+    const float* logits_f32, const float* bias_f32,
+    int32_t* topk_ids, float* topk_weights,
+    int32_t M, int32_t E, int32_t top_k, float routed_scale, void* cuda_stream
+);
+/* Requires 16-byte aligned h_lat_f16/w1_u8/w2_u8/mid_f16 when e_local > 0; e_local == 0 zeros y_f16 */
+v100_status_t v100_sm70_ml5_mxfp4_latent_moe_f16(
+    const void* h_lat_f16,
+    const uint8_t* w1_u8, const uint8_t* sc1_u8,
+    const uint8_t* w2_u8, const uint8_t* sc2_u8,
+    const int32_t* topk_ids, const float* topk_weights,
+    void* mid_f16, void* y_f16,
+    int32_t M, int32_t top_k, int32_t e_start, int32_t e_local,
+    int32_t d_lat, int32_t d_inter, float clamp_scale, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_causal_conv1d_silu_f16(
+    const void* x_f16, const void* w_f16, void* conv_state_f16, void* y_f16,
+    int32_t M, int32_t C, int32_t k_conv, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_gdp_rank3_f16(
+    const void* q_f16, const void* k_f16, const void* v_f16,
+    const void* beta_logits_f16, const void* decay_f16,
+    const void* a_log_f16, const void* dt_bias_f16,
+    float* state_f32, void* o_f16,
+    int32_t M, int32_t n_heads, float q_scale, float l2_eps, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_gdp_rmsnorm_gated64_f16(
+    const void* o_f16, const void* gate_f16, const void* w_f16, void* out_f16,
+    int32_t M, int32_t n_heads, float eps, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_mqa_nope_f16(
+    const void* q_f16, const void* k_new_f16, const void* v_new_f16,
+    void* k_cache_f16, void* v_cache_f16, void* out_f16,
+    int32_t M, int32_t pos_start, int32_t max_seq, int32_t n_q_heads, int32_t head_dim,
+    float sm_scale, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_argmax_f32(
+    const float* logits_f32, int32_t vocab_local, int32_t* out_id, float* out_val, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_topk16_f32(
+    const float* logits_f32, int32_t vocab_local, int32_t* out_ids, float* out_vals, void* cuda_stream
+);
+/* 1 <= k_out <= 64, k_out <= vocab_local; excludes NaN, distinguishes empty sentinel from -inf */
+v100_status_t v100_sm70_ml5_topk64_f32(
+    const float* logits_f32, int32_t vocab_local, int32_t k_out,
+    int32_t* out_ids, float* out_vals, void* cuda_stream
+);
+/* Phase 1B: Standard LayerNorm (mean-centered + optional bias, in-place safe) */
+v100_status_t v100_sm70_ml5_layernorm_f16(
+    const void* x_f16, const void* w_f16, const void* b_f16, void* out_f16,
+    int32_t M, int32_t D, float eps, void* cuda_stream
+);
+/* Phase 1B: Top-K Sparse NoPE MQA (appends k_new/v_new then attends over sel_idx[m, 0..max_sel]) */
+v100_status_t v100_sm70_ml5_mqa_nope_sparse_f16(
+    const void* q_f16, const void* k_new_f16, const void* v_new_f16,
+    void* k_cache_f16, void* v_cache_f16, const int32_t* sel_idx, void* out_f16,
+    int32_t M, int32_t pos_start, int32_t max_seq, int32_t max_sel,
+    int32_t n_q_heads, int32_t head_dim, float sm_scale, void* cuda_stream
+);
+/* Phase 2: Fused GDP [M, 772*n_heads] projection split for M > 1 */
+v100_status_t v100_sm70_ml5_gdp_split_proj_f16(
+    const void* proj_f16,
+    void* q_f16, void* k_f16, void* v_f16,
+    void* beta_f16, void* decay_f16, void* gate_f16,
+    int32_t M, int32_t n_heads, void* cuda_stream
+);
+/* Phase 2: 1-kernel 4-rank NVLink P2P direct FP16 AllReduce (FP32 accumulation) */
+v100_status_t v100_sm70_ml5_p2p_allreduce4_f16(
+    const void* p0, const void* p1, const void* p2, const void* p3,
+    void* out_f16, int64_t n_elems, void* cuda_stream
+);
+/* Phase 2: Async D2D byte copy on current device */
+v100_status_t v100_sm70_ml5_memcpy_d2d(
+    void* dst_dev, const void* src_dev, size_t bytes, void* cuda_stream
+);
+/* Phase 2: Megatron MTP fused RMSNorm + concat [norm_e(e), norm_h(h)] -> [M, 2*H] */
+v100_status_t v100_sm70_ml5_mtp_concat_rmsnorm_f16(
+    const void* e_f16, const void* h_f16,
+    const void* norm_e_w_f16, const void* norm_h_w_f16,
+    void* out_2h_f16, int32_t M, int32_t H, float eps, void* cuda_stream
+);
+/* Phase 2: Causal Conv1d(K=4)+SiLU with per-step [M, C, 3] history for MTP verify rollback */
+v100_status_t v100_sm70_ml5_causal_conv1d_silu_hist_f16(
+    const void* x_f16, const void* w_f16, void* conv_state_f16, void* y_f16,
+    void* conv_hist_f16, int32_t M, int32_t C, int32_t k_conv, void* cuda_stream
+);
+/* Phase 2: GDP Rank-3 Householder with per-step [M, n_heads, 64, 128] history for MTP verify rollback */
+v100_status_t v100_sm70_ml5_gdp_rank3_hist_f16(
+    const void* q_f16, const void* k_f16, const void* v_f16,
+    const void* beta_logits_f16, const void* decay_f16,
+    const void* a_log_f16, const void* dt_bias_f16,
+    float* state_f32, void* o_f16, float* state_hist_f32,
+    int32_t M, int32_t n_heads, float q_scale, float l2_eps, void* cuda_stream
+);
+/* Phase 2B: CUDA-Graph-safe dense MQA NoPE reading pos_start from device pointer d_pos */
+v100_status_t v100_sm70_ml5_mqa_nope_dynpos_f16(
+    const void* q_f16, const void* k_new_f16, const void* v_new_f16,
+    void* k_cache_f16, void* v_cache_f16, void* out_f16,
+    int32_t M, const int32_t* d_pos, int32_t max_seq, int32_t n_q_heads, int32_t head_dim,
+    float sm_scale, void* cuda_stream
+);
+/* Phase 2B: GPU-resident FP16 embedding lookup [M] token_ids -> [M, H] FP16 (CUDA Graph safe) */
+v100_status_t v100_sm70_ml5_embed_lookup_f16(
+    const int32_t* d_tok_ids, const void* emb_table_f16, void* out_f16,
+    int32_t M, int32_t H, int32_t vocab_size, void* cuda_stream
+);
+/* Phase 3: Fused WideResidual / GDP Conv3 / MoE Gate+Down / GEMV+CReLU2 / DSA Split / Batch Restore / LL8B Argmax4 */
+v100_status_t v100_sm70_ml5_wide_read2_rmsnorm_f16(
+    const float* x_state_f32,
+    const float* rl0, const void* nw0, void* out0,
+    const float* rl1, const void* nw1, void* out1,
+    int32_t M, int32_t H, float eps, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_wide_write_read_rmsnorm_f16(
+    float* x_state_f32, const void* upd_f16,
+    const float* write_logit_f32, const float* ret_logit_f32, float max_forget,
+    const float* read_logit_f32, const void* norm_w_f16, void* out_f16,
+    int32_t M, int32_t H, float eps, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_wide_add2_write_f16(
+    float* x_state_f32, const void* upd_a_f16, const void* upd_b_f16,
+    const float* write_logit_f32, const float* ret_logit_f32,
+    float max_forget, int32_t M, int32_t H, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_gdp_conv3_silu_f16(
+    const void* proj_f16,
+    const void* qw, void* qst, void* qout,
+    const void* kw, void* kst, void* kout,
+    const void* vw, void* vst, void* vout,
+    void* beta_out, void* decay_out, void* gate_out,
+    int32_t M, int32_t n_heads, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_gdp_conv3_silu_hist_f16(
+    const void* proj_f16,
+    const void* qw, void* qst, void* qout, void* qhist,
+    const void* kw, void* kst, void* kout, void* khist,
+    const void* vw, void* vst, void* vout, void* vhist,
+    void* beta_out, void* decay_out, void* gate_out,
+    int32_t M, int32_t n_heads, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_moe_gate_down_gemv_f16(
+    const void* x_f16, const void* w_gd_f16, float* y_gate_f32, void* y_down_f16,
+    int32_t M, int32_t N_gate, int32_t N_down, int32_t K, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_f16_gemv_crelu2_f16(
+    const void* x_f16, const void* w_f16, void* y_f16,
+    int32_t M, int32_t N, int32_t K, float clamp_scale, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_dsa_split_qkv_f16(
+    const void* qkv_f16, void* q_out, void* k_out, void* v_out, void* idx_k_out,
+    int32_t M, int32_t q_d, int32_t k_d, int32_t v_d, int32_t idx_d, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_mqa_kv_append_strided_f16(
+    const void* kv_proj_f16, void* k_cache_f16, void* v_cache_f16, void* idx_k_out,
+    int32_t M, int32_t pos_start, int32_t max_seq, int32_t head_dim, int32_t idx_dim, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_gdp_restore_batch_f32(
+    const uint64_t* ptrs_dev, int32_t n_layers, int32_t step_idx, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_ll8b_argmax4_f32(
+    const int32_t* local_ids, const float* local_vals, int32_t* out_global_ids,
+    uint64_t* local_inbox_ll8b, uint64_t** peer_inboxes_ll8b, uint32_t* timeout_cnt,
+    const uint32_t* d_base_seq, uint32_t seq_offset,
+    int32_t n_rows, int32_t vocab_start, int32_t eos_id,
+    int32_t max_h2_stride, int32_t rank, int32_t world_size, void* cuda_stream
+);
+v100_status_t v100_sm70_ml5_mxfp4_latent_moe_ws_f16(
+    const void* h_lat_f16,
+    const uint8_t* w1_u8, const uint8_t* sc1_u8,
+    const uint8_t* w2_u8, const uint8_t* sc2_u8,
+    const int32_t* topk_ids, const float* topk_weights,
+    void* mid_f16, void* y_f16,
+    int32_t M, int32_t top_k, int32_t e_start, int32_t e_local,
+    int32_t d_lat, int32_t d_inter, float clamp_scale,
+    void* moe_ws, size_t moe_ws_bytes, void* cuda_stream
+);
+
+
+/* 16. Muse-Glimmer-1.5-30B (QAD fractional_q4 + Gated SWA/NoPE MQA + DFlash-2) SM70/SM60 ABI */
+v100_status_t v100_sm70_mg_fq4_linear_f16(
+    const void* x_f16, const uint32_t* qw, const void* wmeta_h2,
+    void* y_f16, void* ws_f16, size_t ws_bytes,
+    int32_t M, int32_t N, int32_t K, void* st);
+v100_status_t v100_sm70_mg_fq4_lmhead_f32(
+    const void* x_f16, const uint32_t* qw, const void* wmeta_h2,
+    float* y_f32, int32_t M, int32_t N, int32_t K,
+    float out_scale, float softcap, void* st);
+v100_status_t v100_sm70_mg_fq4_lmhead_ws_f32(
+    const void* x_f16, const uint32_t* qw, const void* wmeta_h2,
+    float* y_f32, void* ws_f16, size_t ws_bytes,
+    int32_t M, int32_t N, int32_t K,
+    float out_scale, float softcap, void* st);
+v100_status_t v100_sm70_mg_fq4_embed_lookup_f16(
+    const int32_t* d_tok_ids, const uint32_t* qw, const void* wmeta_h2,
+    void* out_raw_f16, void* out_normed_f16,
+    int32_t M, int32_t vocab_size, int32_t H, float eps, void* st);
+v100_status_t v100_sm70_mg_rmsnorm_f32_to_f16(
+    const float* x_f32, const void* w_f16, void* y_f16,
+    int32_t M, int32_t H, float eps, void* st);
+v100_status_t v100_sm70_mg_post_norm_add_f16_to_f32(
+    const void* branch_f16, const void* w_f16, float* res_f32,
+    int32_t M, int32_t H, float eps, void* st);
+v100_status_t v100_sm70_mg_f32_to_f16_tap(
+    const float* src_f32, void* dst_tap_f16,
+    int32_t M, int32_t H, int32_t n_taps, int32_t tap_idx, void* st);
+v100_status_t v100_sm70_mg_qk_norm_rope_kv_write_f16(
+    void* q_f16, const void* k_f16, const void* v_f16,
+    void* k_cache, void* v_cache,
+    const int32_t* d_pos, int32_t pos_fallback,
+    int32_t M, int32_t n_qh, int32_t hd, int32_t ring_cap,
+    int32_t use_rope, float theta, float qk_scale, float eps, void* st);
+v100_status_t v100_sm70_mg_mqa_attn_gated_f16(
+    const void* q_f16, const void* gate_f16,
+    const void* k_cache, const void* v_cache, void* out_f16,
+    const int32_t* d_pos, int32_t pos_fallback,
+    int32_t M, int32_t n_qh, int32_t hd, int32_t sliding_window, int32_t ring_cap, void* st);
+v100_status_t v100_sm70_mg_dflash_ctx_kv_write_f16(
+    const void* k_f16, const void* v_f16, const void* k_norm_w,
+    void* k_ring, void* v_ring,
+    int32_t pos_start, int32_t M, int32_t n_kv, int32_t hd, int32_t ring_cap,
+    float theta, float eps, void* st);
+v100_status_t v100_sm70_mg_dflash_attn_ring_f16(
+    const void* q_f16, const void* k_ring, const void* v_ring,
+    const void* kn_f16, const void* vn_f16, void* out_f16,
+    int32_t B, int32_t c_len, int32_t c_lo, int32_t pos_start,
+    int32_t win, int32_t ring_cap, int32_t n_qh, int32_t n_kv, int32_t hd, void* st);
+v100_status_t v100_sm70_mg_dflash_dyn_conv_f16_add_f32(
+    const void* x_f16, const float* dyn_p, const void* base,
+    float* res_f32, int32_t B, int32_t H, int32_t gs, int32_t dyn_stride, int32_t dyn_off, void* st);
+
+v100_status_t v100_sm70_mg_split_qkvg_f16(
+    const void* qkvg, void* q_out, void* k_out, void* v_out, void* g_out,
+    int32_t M, int32_t nq, int32_t nkv, void* st);
+v100_status_t v100_sm70_mg_qk_norm_rope_kv_write_gqa_f16(
+    void* q_f16, const void* k_f16, const void* v_f16,
+    void* k_cache, void* v_cache,
+    const int32_t* d_pos, int32_t pos_fallback,
+    int32_t M, int32_t n_qh, int32_t n_kv, int32_t hd, int32_t ring_cap,
+    int32_t use_rope, float theta, float qk_scale, float eps, void* st);
+v100_status_t v100_sm70_mg_mqa_attn_gated_gqa_f16(
+    const void* q_f16, const void* gate_f16,
+    const void* k_cache, const void* v_cache, void* out_f16,
+    const int32_t* d_pos, int32_t pos_fallback,
+    int32_t M, int32_t n_qh, int32_t n_kv, int32_t hd, int32_t sliding_window, int32_t ring_cap, void* st);
+v100_status_t v100_sm70_mg_fused_gu_swiglu_f16(
+    const void* gu, void* out, int32_t M, int32_t inter, void* st);
+v100_status_t v100_sm70_mg_p2p_sys_barrier(
+    uint32_t* my_bar, uint32_t** peer_bars, uint32_t* timeout_cnt,
+    const uint32_t* d_base_seq, uint32_t seq_off, int32_t rank, int32_t world_size, void* st);
+
 #ifdef __cplusplus
 }
 #endif

@@ -343,3 +343,6 @@ pub mod qwen4_35b_tp1;
 
 pub mod qwen4_35b_tp2;
 pub mod gguf_fitq;
+pub mod nemochonk_prep;
+pub mod nemochonk_tp4;
+pub mod muse_glimmer_tp4;

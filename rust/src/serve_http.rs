@@ -1563,3 +1563,27 @@ mod spec_sampling_tests {
         assert!((st.mean_accept() - 7.0).abs() < 1e-9);
     }
 }
+
+pub fn parse_strict_content_length_header(prev: Option<usize>, raw: &str) -> Result<usize, &'static str> {
+    let vs = raw.trim();
+    if vs.is_empty() || !vs.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid content-length");
+    }
+    let parsed = vs.parse::<usize>().map_err(|_| "content-length overflow")?;
+    if let Some(p) = prev {
+        if p != parsed {
+            return Err("conflicting content-length");
+        }
+    }
+    Ok(parsed)
+}
+
+pub fn validate_transfer_encoding(has_te: bool, has_cl: bool) -> Result<(), (&'static str, &'static str)> {
+    if has_te {
+        if has_cl {
+            return Err(("400 Bad Request", "conflicting transfer-encoding and content-length"));
+        }
+        return Err(("501 Not Implemented", "transfer-encoding not supported"));
+    }
+    Ok(())
+}

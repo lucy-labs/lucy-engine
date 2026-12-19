@@ -42,6 +42,8 @@ fn main() {
         println!("      Qwen4-35B-A3B (TP2, 2 GPUs — V100/P100/P40/RTX, NVLink or PCIe DDIO, optional RAM offload)");
         println!("  --serve-q35-tp1 <model_dir> <gpu_id> <bind> <max_slots> <max_seq> <model_name>");
         println!("      Qwen4-35B-A3B (TP1, 1 GPU — full GPU on 32GB+, auto Pinned Host-RAM MoE offload on 12/16/24GB)");
+        println!("  --serve-nemochonk-tp4 <model_dir> <g0,g1,g2,g3> <bind> <max_seq> <model_name>");
+        println!("  --serve-muse-glimmer <model_dir> <g0[,g1[,g2,g3]]> <bind> <max_seq> <model_name>");
         println!("  --serve-router <bind> --backend <model>=<host:port> [--alias <from>=<to>] [--default-model <model>]");
         println!("      Single OpenAI smart router (prefix-affinity, health failover, priority forwarding, SSE)");
         println!();
@@ -368,6 +370,61 @@ fn main() {
     }
 
     let args: Vec<String> = env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--nemochonk-preflight") {
+        let dir = args.get(pos + 1).map(|s| s.as_str()).unwrap_or(lucy_engine::nemochonk_prep::DEFAULT_NEMOCHONK_DIR);
+        if let Err(e) = lucy_engine::nemochonk_prep::run_nemochonk_preflight_cli(dir) {
+            eprintln!("ERR: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--nemochonk-generate") {
+        let dir = args.get(pos + 1).map(|s| s.as_str()).unwrap_or(lucy_engine::nemochonk_prep::DEFAULT_NEMOCHONK_DIR);
+        let gpus = args.get(pos + 2).map(|s| s.as_str()).unwrap_or("0,1,2,3");
+        let max_new: usize = args.get(pos + 3).and_then(|s| s.parse().ok()).unwrap_or(64);
+        let prompt = args.get(pos + 4).map(|s| s.as_str()).unwrap_or("안녕하세요, 간단히 자기소개해 주세요.");
+        if let Err(e) = lucy_engine::nemochonk_tp4::run_nemochonk_generate_cli(dir, gpus, max_new, prompt) {
+            eprintln!("ERR: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--generate-muse-glimmer-tp4" || a == "--generate-muse-glimmer") {
+        let dir = args.get(pos + 1).map(|s| s.as_str()).unwrap_or(lucy_engine::muse_glimmer_tp4::DEFAULT_MUSE_DIR);
+        let gpus = args.get(pos + 2).map(|s| s.as_str()).unwrap_or("4,5,6,7");
+        let max_new: usize = args.get(pos + 3).and_then(|s| s.parse().ok()).unwrap_or(64);
+        let prompt = args.get(pos + 4).map(|s| s.as_str()).unwrap_or("안녕하세요, 간단히 자기소개해 주세요.");
+        if let Err(e) = lucy_engine::muse_glimmer_tp4::run_muse_glimmer_generate_cli(dir, gpus, max_new, prompt) {
+            eprintln!("ERR: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--serve-muse-glimmer-tp4" || a == "--serve-muse-glimmer") {
+        let dir = args.get(pos + 1).map(|s| s.as_str()).unwrap_or(lucy_engine::muse_glimmer_tp4::DEFAULT_MUSE_DIR);
+        let gpus = args.get(pos + 2).map(|s| s.as_str()).unwrap_or("4,5,6,7");
+        let bind = args.get(pos + 3).map(|s| s.as_str()).unwrap_or("127.0.0.1:18097");
+        let max_seq: usize = args.get(pos + 4).and_then(|s| s.parse().ok()).unwrap_or(lucy_engine::muse_glimmer_tp4::DEFAULT_MUSE_MAX_SEQ);
+        let mname = args.get(pos + 5).map(|s| s.as_str()).unwrap_or(lucy_engine::muse_glimmer_tp4::DEFAULT_MUSE_MODEL_NAME);
+        if let Err(e) = lucy_engine::muse_glimmer_tp4::run_muse_glimmer_serve_cli(dir, gpus, bind, max_seq, mname) {
+            eprintln!("ERR: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--serve-nemochonk-tp4") {
+        let dir = args.get(pos + 1).map(|s| s.as_str()).unwrap_or(lucy_engine::nemochonk_prep::DEFAULT_NEMOCHONK_DIR);
+        let gpus = args.get(pos + 2).map(|s| s.as_str()).unwrap_or("0,1,2,3");
+        let bind = args.get(pos + 3).map(|s| s.as_str()).unwrap_or("0.0.0.0:18095");
+        let max_seq: usize = args.get(pos + 4).and_then(|s| s.parse().ok()).unwrap_or(lucy_engine::nemochonk_tp4::DEFAULT_MAX_SEQ);
+        let mname = args.get(pos + 5).map(|s| s.as_str()).unwrap_or(lucy_engine::nemochonk_tp4::DEFAULT_NEMOCHONK_MODEL_NAME);
+        if let Err(e) = lucy_engine::nemochonk_tp4::run_nemochonk_serve_cli(dir, gpus, bind, max_seq, mname) {
+            eprintln!("ERR: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if let Some(pos) = args.iter().position(|a| a == "--plan-model") {
         let dir = args.get(pos + 1).expect("--plan-model <model_dir>");
         let wm = ModelWeightMap::load_dir(dir).expect("load model dir");

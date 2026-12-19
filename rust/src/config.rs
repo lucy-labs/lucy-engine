@@ -213,6 +213,10 @@ pub const KNOWN_LUCY_ENV_VARS: &[KnownEnvVar] = &[
     KnownEnvVar { name: "LUCY_ROUTER_MIN_AFFINITY_BYTES", category: "router", desc: "Minimum prompt prefix bytes for router prefix-affinity" },
     KnownEnvVar { name: "LUCY_ROUTER_OVERLOAD_DIFF", category: "router", desc: "Slot load delta before router shifts affinity to idle backend" },
     KnownEnvVar { name: "LUCY_ROUTER_READ_SECS", category: "router", desc: "Smart router backend read timeout in seconds (0=unlimited)" },
+    KnownEnvVar { name: "LUCY_MUSE_DFLASH", category: "serving", desc: "Enable Muse-Glimmer-1.5-30B DFlash-2 speculative decoding on greedy mode (1=default on, 0=off)" },
+    KnownEnvVar { name: "LUCY_MUSE_DFLASH_DIR", category: "serving", desc: "Explicit directory path for Muse-Glimmer-1.5-30B-INT4-assistant DFlash-2 drafter" },
+    KnownEnvVar { name: "LUCY_MUSE_GRAPH", category: "serving", desc: "Enable Muse-Glimmer-1.5-30B CUDA Graph + GPU-side LL8B NVLink PTX AllReduce (1=default on, 0=off)" },
+    KnownEnvVar { name: "LUCY_MUSE_PREFIX_CACHE_GB", category: "cache", desc: "Host RAM capacity in GiB for Muse-Glimmer-1.5-30B multi-turn prefix state cache (default 4.0, 0=off)" },
 ];
 
 pub fn levenshtein(a: &str, b: &str) -> usize {

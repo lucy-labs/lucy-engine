@@ -65,6 +65,9 @@
 
 ## 최근 업데이트
 
+- **2026-12-20 (`v1.5.3` · V100 · P100 전용 공개)** — **Mistral 5 (`NemoChonk-Nano-95B-A7B`)** 및 **Muse-Glimmer-1.5-30B (`QAD INT4` + 공식 `DFlash-2`)** 네이티브 순수 Rust + CUDA 백엔드를 **Tesla V100 (`sm_70`)** 및 **Tesla P100 (`sm_60`)** 대상으로 공개했습니다:
+  - **Mistral 5 (`NemoChonk-Nano-95B-A7B`, `--serve-nemochonk-tp4`)**: `MXFP4` MoE + `MTP-3` 메가그래프 + `LL8B` P2P AllReduce + `HostPrefixCache` 통합. **`4× V100 NVLink`** 10도메인 평균 **`178.0 tok/s`**(`+44.1%`, 피크 **`257.1`**, `10/10 0-mis`, `12.8K` 웜 **`181.8 ms` · `100.8×`**), **`4× P100 PCIe`** 호스트 임베딩 오프로드 + `sm_60` 커널로 10도메인 평균 **`69.1 tok/s`**(`+59.2%`, 피크 **`114.6`**, `10/10 0-mis`, `12.8K` 웜 **`252.0 ms` · `145.5×`**).
+  - **Muse-Glimmer-1.5-30B (`--serve-muse-glimmer`)**: 공식 `fractional_q4` INT4 가중치 + 공식 `DFlash-2` (`B=16`) 드래프터 + **`TP1 / TP2 / TP4` 자동 분기** + 16바이트 NVLink GPU 배리어 `M=16` CUDA Graph + 1-stage 파이프라인 `FQ4 WMMA`. **`4× V100`** 평균 **`284.5 tok/s`**(**`3.44×`**, 피크 **`591.6`**, `T=0.7` `79.5`, `12.7K` 웜 **`265.0 ms` · `49.9×`**), **`2× V100`** **`194.1 tok/s`**(**`3.06×`**), **`1× V100`** **`118.7 tok/s`**(**`2.79×`**) 전 구간 `10/10 0-mis`. **`4× P100`** / **`2× P100`** PCIe에서는 비투기(`DF=0` **`31.0`** / **`25.4 tok/s`**), `T=0.7` **`31.2 tok/s`**, `12.7K` 웜 **`201.9 ms` (`296.6×`)** 실동작(P100은 Tensor Core 부재로 현재 `DF=0` 기본 권장, 구조화 `DFlash-2` 피크 `57.8 tok/s`).
 - **2026-12-18 (`v1.5.2`)** — 단일 GPU **Qwen3.8-Flash-Next 125B 순수 GGUF `TP1`** 백엔드(`fn_qwen4_tp1.rs`, `--serve-fn-tp1` 및 `serve` 자동 분기)를 추가했습니다(`FITQ 5.1bpw` MoE + `Q8_0` Dense + `IQ4_NL` PLE를 분할 GGUF에서 직접 로드하며 배치 `DFlash2`·무손실 `T>0` 지원, 단일 Blackwell GB10 128GB 기준 **평균 `66.0` / 피크 `108.8` / `C=8` `227.6 tok/s`**, `29K` 웜 캐시 **`13.9 ms`**). 아울러 실기 검증된 버그 4건과 CPU 오프로드 가속을 반영했습니다: ① `FITQ T5`·`grouped_dp4a` 그룹 빌더 커널의 **512-전문가 `TP1` 공유메모리 OOB** 수정(`[256] → [512]` 및 256-스레드 스트라이드 루프), ② **`ColdMoeThreadPool` `SeqCst` 웨이크업 유실 데드락** 수정 및 `phase_barrier` 양보, ③ `config.rs`의 **Pure DFlash2 오프로드 자동 비활성화 오류** 및 GB10 통합 메모리 `nvidia-smi` `[N/A]` 폴백 수정, ④ **Windows 11 네이티브 포팅**(`GlobalMemoryStatusEx`, `seek_read`, `#ifndef _WIN32` 가드, `build.rs`의 `LUCY_CUDA_LIB_DIR`/`CUDA_PATH` 범용 링크) 및 **3-Way 공유 전문가/GPU 핫/CPU 콜드 중첩 실행**(RTX 4060 Ti 8GB `0/40` GPU MoE 기준 **평균 `82.8–83.8` / 피크 `158.0 tok/s`**, 비투기 `33.5 tok/s` 대비 **`2.5×`**).
 - **2026-12-18 (`v1.5.1`)** — 공식 `RadixArk/Qwen4-35B-A3B-Dflash2` 기반 클린 증류 **`B=16` DFlash2 드래프터**(`Apache-2.0`, `606 MB` `.tar.gz`, [GitHub Releases `v1.5.1`](https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.1))를 공개했습니다(`2× V100` 10도메인 평균 **`323.6 tok/s`** `+8.7%` · 한글 **`+14.0%`** · 피크 **`552.0`**, 순정 AWQ 그대로 호환 **`331.3` / 피크 `592.2 tok/s`**). 아울러 **P100 `sm_60` 최대 최적화**(`2× P100` 평균 `140.7` / 피크 `252.7`, `4× P100 TP4` 평균 `176.0` / 피크 `303.9`, `4× P100 TP2x2 C=64` **`913.0 tok/s`** · 무손실 `T=0.7` **`846.0 tok/s`**), 순수 Rust **JSON Schema PDA**(`json_guided.rs`), 레이어별 **LRU VRAM 전문가 캐시 + CPU SIMD 콜드 전문가 오프로드**(`moe_cache.rs`, `moe_cpu_simd.rs`), **Blackwell `sm_100a/120a/121a`** 스트리밍 로드(`sm121_blackwell.cuh`), 표준 벤치마크 스위트(`benchmarks/lucy_bench.py`, `docs/BENCHMARK_SPEC.md`)를 반영했습니다.
 - **2026-12-17** — GPU·VRAM·호스트 RAM·NVLink/PCIe 토폴로지를 자동 감지하는 통합 **`lucy-engine serve`** CLI(`--plan`, `--dry-run`, `--profile auto|speed|low-vram|pcie`), 잠금 TOML 입출력(`--emit-config` / `--config`), 64종 **`--check-env`** 오타 감사, `/health` `"config"` 스냅샷을 추가했습니다. 아울러 **멀티아키텍처 빌드**(`./build.sh auto`, `sm_70..sm_90` 33 MB `fatbin`, `sm_60+sm_61` 8.4 MB `pascal` fatbin), **단일 GPU `--serve-q35-tp1`** 및 하이브리드 GPU/Pinned Host-RAM MoE 오프로딩(`0/40` GPU MoE 시 VRAM `5.2 GiB`, 단일 V100 `DFlash2` 최대 **`184.0 tok/s`**), 런타임 **PCIe DDIO Zero-Copy AllReduce** 폴백(`sm_70+` 시스템 스코프 `release/acquire`, 2× V100 TP2 **`113.1 tok/s`**)을 반영했습니다.
@@ -189,6 +192,51 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | **4× V100 32GB** (`sm_70` `TP4` 4-랭크 분산) | `4× 32GB` HBM2 (`48/48`) | — | **`106.2~108.0 tok/s`** | **`155.3 tok/s`** | **`623.7 tok/s`** (`C=16` 정형) | `C=32` `594.6 tok/s` · GPU 패킹 KV |
 | **1× GB10 128GB** (`sm_121a` `TP1` 순수 GGUF) | `98 GiB` 통합 (`48/48`) | `29.4 tok/s` | `62.4` (`T=0.7` **`66.0`**) `tok/s` | **`108.8 tok/s`** | **`227.6 tok/s`** (`C=8` 코드) | `29K`: **`13.9 ms`** (`2,495×`) · 정형 `218.0` |
+
+### 모델 3 — `Mistral 5 (NemoChonk-Nano-95B-A7B)` (`95B MoE · MXFP4` · **V100 · P100**) 
+
+![Mistral 5 V100 · P100 실측 개요](docs/lucy_mistral5_v100_p100_overview_ko.png)
+
+| 하드웨어 · 구성 | 비투기 `C=1` (`MTP=0`) | `MTP-3` `C=1` 평균 (`tok/s`) | `C=1` 피크 (`tok/s`) | `12.8K` 웜 프리픽스 캐시 | 정합성 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **4× V100 32GB** (`sm_70` `TP4` NVLink) | `123.5 tok/s` | **`178.0 tok/s`** (`+44.1%`) | **`257.1 tok/s`** | **`181.8 ms`** (`100.8×`, `exact`) | `10/10 0-mis · bad=0` |
+| **4× P100 16GB** (`sm_60` `TP4` PCIe) | `43.4 tok/s` | **`69.1 tok/s`** (`+59.2%`) | **`114.6 tok/s`** | **`252.0 ms`** (`145.5×`, `exact`) | `10/10 0-mis · bad=0` |
+
+<details>
+<summary><b>Mistral 5 10도메인(영어 5 · 한국어 5) 세부 실측 매트릭스 보기 (V100 · P100)</b></summary>
+
+![Mistral 5 V100 · P100 10도메인 매트릭스](docs/lucy_mistral5_v100_p100_10domain_matrix_ko.png)
+
+</details>
+
+### 모델 4 — `Muse-Glimmer-1.5-30B` (`30B Dense · QAD INT4 + DFlash-2` · **V100 · P100**)
+
+![Muse-Glimmer 1.5 V100 · P100 실측 개요](docs/lucy_muse_glimmer_v100_p100_overview_ko.png)
+
+| 하드웨어 · 구성 | 비투기 (`DF=0`) | `DFlash-2` `C=1` 평균 (`tok/s`) | `C=1` 피크 (`tok/s`) | `T=0.7` / `12.7K` 웜 캐시 | 비고 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **4× V100 32GB** (`sm_70` `TP4` NVLink) | `82.8 tok/s` | **`284.5 tok/s`** (**`3.44×`**) | **`591.6 tok/s`** | `T=0.7` **`79.5`** · 웜 **`265.0 ms`** (`49.9×`) | `10/10 0-mis · graph_m16` |
+| **2× V100 32GB** (`sm_70` `TP2` NVLink) | `63.4 tok/s` | **`194.1 tok/s`** (**`3.06×`**) | **`403.1 tok/s`** | 영문 `225.3` / 한글 `162.9` | `10/10 0-mis · graph_m16` |
+| **1× V100 32GB** (`sm_70` `TP1` 단일 GPU) | `42.5 tok/s` | **`118.7 tok/s`** (**`2.79×`**) | **`246.7 tok/s`** | 영문 `138.2` / 한글 `99.2` | `10/10 0-mis · 단일 32GB` |
+| **4× P100 16GB** (`sm_60` `TP4` PCIe) | **`31.0 tok/s`** | `28.2 tok/s` (DF=0 기본 권장) | `57.8 tok/s` (구조화) | `T=0.7` **`31.2`** · 웜 **`201.9 ms`** (`296.6×`) | Tensor Core 부재로 DF=0 권장 |
+| **2× P100 16GB** (`sm_60` `TP2` PCIe) | **`25.4 tok/s`** | `18.7 tok/s` (DF=0 기본 권장) | `38.6 tok/s` (구조화) | 2장 16GB PCIe 실동작 | DF=0 기본 권장 |
+
+<details>
+<summary><b>Muse-Glimmer-1.5-30B 10도메인 세부 실측 매트릭스 및 실행 명령 보기 (V100 · P100)</b></summary>
+
+![Muse-Glimmer 1.5 V100 · P100 10도메인 매트릭스](docs/lucy_muse_glimmer_v100_p100_10domain_matrix_ko.png)
+
+```bash
+# Mistral 5 (NemoChonk-Nano-95B-A7B) — 4× V100 / 4× P100 TP4 서빙
+./rust/target/release/lucy-engine --serve-nemochonk-tp4   ./models/NemoChonk-Nano-95B-A7B-MXFP4 0,1,2,3 0.0.0.0:18095 16384 nemochonk-nano-95b
+
+# Muse-Glimmer-1.5-30B-INT4 — V100(1/2/4장) · P100(2/4장) TP1/TP2/TP4 자동 분기 서빙
+# (같은 상위 경로에 <모델명>-assistant 디렉터리가 있으면 공식 DFlash-2 드래프터 자동 감지)
+./rust/target/release/lucy-engine --serve-muse-glimmer   ./models/Muse-Glimmer-1.5-30B-INT4 0,1,2,3 0.0.0.0:18097 16384 muse-glimmer-1.5-30b
+# P100 기본 권장 (비투기 DF=0): LUCY_MUSE_DFLASH=0 지정
+```
+
+</details>
 
 ### 도메인별 실체감 속도 (`C=1`, `T=0.0` · 한국어 산문 · 코드 · JSON · 구조화)
 

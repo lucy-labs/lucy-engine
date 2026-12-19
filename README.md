@@ -65,6 +65,9 @@ All recordings below are strict **1× real-time** playback from unedited SSE tim
 
 ## Latest Updates
 
+- **2026-12-20 (`v1.5.3` · Tesla V100 & P100 Release)** — Added native pure-Rust + CUDA backends for **Mistral 5 (`NemoChonk-Nano-95B-A7B`)** and **Muse-Glimmer-1.5-30B (`QAD INT4` + official `DFlash-2`)** targeting **Tesla V100 (`sm_70`)** and **Tesla P100 (`sm_60`)**:
+  - **Mistral 5 (`NemoChonk-Nano-95B-A7B`, `--serve-nemochonk-tp4`)**: `MXFP4` MoE + `MTP-3` mega-graph + `LL8B` P2P AllReduce + `HostPrefixCache`. **`4× V100 NVLink`**: **`178.0 tok/s`** 10-domain avg (`+44.1%`, peak **`257.1`**, `10/10 0-mis`, `12.8K` warm **`181.8 ms` · `100.8×`**). **`4× P100 PCIe`** (host embedding offload + `sm_60` kernels): **`69.1 tok/s`** avg (`+59.2%`, peak **`114.6`**, `10/10 0-mis`, `12.8K` warm **`252.0 ms` · `145.5×`**).
+  - **Muse-Glimmer-1.5-30B (`--serve-muse-glimmer`)**: Official `fractional_q4` INT4 + official `DFlash-2` (`B=16`) drafter + **automatic `TP1 / TP2 / TP4` sharding** + 16-byte NVLink GPU barrier `M=16` CUDA Graph + 1-stage pipelined `FQ4 WMMA`. **`4× V100`**: **`284.5 tok/s`** avg (**`3.44×`**, peak **`591.6`**, `T=0.7` `79.5`, `12.7K` warm **`265.0 ms` · `49.9×`**); **`2× V100`**: **`194.1 tok/s`** (**`3.06×`**); **`1× V100`**: **`118.7 tok/s`** (**`2.79×`**), all `10/10 0-mis`. **`4× P100` / `2× P100` PCIe**: non-speculative `DF=0` **`31.0` / `25.4 tok/s`**, `T=0.7` **`31.2 tok/s`**, `12.7K` warm **`201.9 ms` (`296.6×`)** (`DF=0` currently recommended on P100 due to no Tensor Cores for `M=16` verify; `DFlash-2` structured peak `57.8 tok/s`).
 - **2026-12-18 (`v1.5.2`)** — Added single-GPU **Qwen3.8-Flash-Next 125B Pure-GGUF `TP1`** backend (`fn_qwen4_tp1.rs`, `--serve-fn-tp1` & automatic `serve` dispatch for `TP1`: loads `FITQ 5.1bpw` MoE + `Q8_0` dense + `IQ4_NL` PLE directly from sharded GGUF with batched `DFlash2` and lossless `T>0`, delivering **`66.0` avg / `108.8` peak / `C=8` `227.6 tok/s`** and **`13.9 ms`** warm `29K` prefix hit on a single Blackwell GB10 128GB). Fixed four verified cross-platform and scaling bugs: (1) **512-expert `TP1` shared-memory OOB** in `FITQ T5` & `grouped_dp4a` group-builder kernels (`[256] → [512]` with strided `256`-thread loops), (2) **`ColdMoeThreadPool` `SeqCst` lost-wakeup deadlock** + `phase_barrier` yield under high-thread CPU offload, (3) **Pure DFlash2 offload auto-enable** + GB10 unified-memory `nvidia-smi` `[N/A]` VRAM fallback in `config.rs`, and (4) **native Windows 11 portability** (`GlobalMemoryStatusEx`, `seek_read`, `#ifndef _WIN32` guards, generic `LUCY_CUDA_LIB_DIR` / `CUDA_PATH` linking in `build.rs`) plus **3-Way Shared Expert / GPU Hot / CPU Cold overlap** (**`82.8–83.8` avg / `158.0 tok/s` peak** on RTX 4060 Ti 8GB at `0/40` GPU MoE, **`2.5×`** vs `33.5 tok/s` non-speculative).
 - **2026-12-18 (`v1.5.1`)** — Released clean-room **`B=16` DFlash2 drafter** for `Qwen4-35B-A3B` (`Apache-2.0`, `606 MB` `.tar.gz` on [GitHub Releases](https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.1), distilled from official `RadixArk/Qwen4-35B-A3B-Dflash2`: `2× V100` 10-domain **`323.6 tok/s`** `+8.7%` / KO **`+14.0%`** / peak **`552.0`**, and drop-in compatible with stock AWQ at **`331.3` avg / `592.2 tok/s` peak**). Also landed **Pascal `sm_60` max optimization** (`2× P100` `140.7` avg / `252.7` peak, `4× P100 TP4` `176.0` avg / `303.9` peak, `4× P100 TP2x2 C=64` **`913.0 tok/s`** / lossless `T=0.7` **`846.0 tok/s`**), pure-Rust **JSON Schema PDA** (`json_guided.rs`), per-layer **LRU VRAM expert cache + CPU SIMD cold-expert offload** (`moe_cache.rs`, `moe_cpu_simd.rs`), **Blackwell `sm_100a/120a/121a`** streaming loads (`sm121_blackwell.cuh`), and the reproducible benchmark suite (`benchmarks/lucy_bench.py`, `docs/BENCHMARK_SPEC.md`).
 - **2026-12-17** — Added unified **`lucy-engine serve`** CLI with automatic GPU/VRAM/RAM/NVLink hardware planning (`--plan`, `--dry-run`, `--profile auto|speed|low-vram|pcie`), locked TOML round-trip (`--emit-config` / `--config`), 64-variable **`--check-env`** typo audit, and `/health` `"config"` snapshot; **multi-arch builds** (`./build.sh auto`, `sm_70..sm_90` 33 MB `fatbin`, `sm_60+sm_61` 8.4 MB `pascal` fatbin); **single-GPU `--serve-q35-tp1`** with hybrid GPU / Pinned Host-RAM MoE offloading (`5.2 GiB` VRAM at `0/40` GPU MoE, up to **`184.0 tok/s`** single-V100 with `DFlash2`); and runtime **PCIe DDIO Zero-Copy AllReduce** fallback (`sm_70+` system-scope `release/acquire`, **`113.1 tok/s`** on 2× V100 TP2).
@@ -189,6 +192,51 @@ All results below were measured end-to-end against live OpenAI HTTP/SSE endpoint
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | **4× V100 32GB** (`sm_70` `TP4` 4-Rank Sharded) | `4× 32GB` HBM2 (`48/48`) | — | **`106.2–108.0 tok/s`** | **`155.3 tok/s`** | **`623.7 tok/s`** (`C=16` sJSON) | `C=32` `594.6 tok/s` · GPU-packed KV |
 | **1× GB10 128GB** (`sm_121a` `TP1` Pure-GGUF) | `98 GiB` Unified (`48/48`) | `29.4 tok/s` | `62.4` (`T=0.7` **`66.0`**) `tok/s` | **`108.8 tok/s`** | **`227.6 tok/s`** (`C=8` code) | `29K`: **`13.9 ms`** (`2,495×`) · sJSON `218.0` |
+
+### Model 3 — `Mistral 5 (NemoChonk-Nano-95B-A7B)` (`95B MoE · MXFP4` · **V100 & P100**)
+
+![Mistral 5 V100 & P100 Live Benchmarks](docs/lucy_mistral5_v100_p100_overview_ko.png)
+
+| Hardware & Configuration | No-Spec `C=1` (`MTP=0`) | `MTP-3` `C=1` Avg (`tok/s`) | `C=1` Peak (`tok/s`) | `12.8K` Warm Prefix Cache | Verification |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **4× V100 32GB** (`sm_70` `TP4` NVLink) | `123.5 tok/s` | **`178.0 tok/s`** (`+44.1%`) | **`257.1 tok/s`** | **`181.8 ms`** (`100.8×`, `exact`) | `10/10 0-mis · bad=0` |
+| **4× P100 16GB** (`sm_60` `TP4` PCIe) | `43.4 tok/s` | **`69.1 tok/s`** (`+59.2%`) | **`114.6 tok/s`** | **`252.0 ms`** (`145.5×`, `exact`) | `10/10 0-mis · bad=0` |
+
+<details>
+<summary><b>Mistral 5 10-Domain Matrix (V100 & P100)</b></summary>
+
+![Mistral 5 V100 & P100 10-Domain Matrix](docs/lucy_mistral5_v100_p100_10domain_matrix_ko.png)
+
+</details>
+
+### Model 4 — `Muse-Glimmer-1.5-30B` (`30B Dense · QAD INT4 + DFlash-2` · **V100 & P100**)
+
+![Muse-Glimmer 1.5 V100 & P100 Live Benchmarks](docs/lucy_muse_glimmer_v100_p100_overview_ko.png)
+
+| Hardware & Configuration | No-Spec (`DF=0`) | `DFlash-2` `C=1` Avg (`tok/s`) | `C=1` Peak (`tok/s`) | `T=0.7` / `12.7K` Warm Cache | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **4× V100 32GB** (`sm_70` `TP4` NVLink) | `82.8 tok/s` | **`284.5 tok/s`** (**`3.44×`**) | **`591.6 tok/s`** | `T=0.7` **`79.5`** · warm **`265.0 ms`** (`49.9×`) | `10/10 0-mis · graph_m16` |
+| **2× V100 32GB** (`sm_70` `TP2` NVLink) | `63.4 tok/s` | **`194.1 tok/s`** (**`3.06×`**) | **`403.1 tok/s`** | EN `225.3` / KO `162.9` | `10/10 0-mis · graph_m16` |
+| **1× V100 32GB** (`sm_70` `TP1` Single GPU) | `42.5 tok/s` | **`118.7 tok/s`** (**`2.79×`**) | **`246.7 tok/s`** | EN `138.2` / KO `99.2` | `10/10 0-mis · single 32GB` |
+| **4× P100 16GB** (`sm_60` `TP4` PCIe) | **`31.0 tok/s`** | `28.2 tok/s` (DF=0 recommended) | `57.8 tok/s` (struct) | `T=0.7` **`31.2`** · warm **`201.9 ms`** (`296.6×`) | DF=0 default recommended on P100 |
+| **2× P100 16GB** (`sm_60` `TP2` PCIe) | **`25.4 tok/s`** | `18.7 tok/s` (DF=0 recommended) | `38.6 tok/s` (struct) | 2× 16GB PCIe verified | DF=0 default recommended on P100 |
+
+<details>
+<summary><b>Muse-Glimmer-1.5-30B 10-Domain Matrix & Launch Commands (V100 & P100)</b></summary>
+
+![Muse-Glimmer 1.5 V100 & P100 10-Domain Matrix](docs/lucy_muse_glimmer_v100_p100_10domain_matrix_ko.png)
+
+```bash
+# Mistral 5 (NemoChonk-Nano-95B-A7B) — 4× V100 / 4× P100 TP4
+./rust/target/release/lucy-engine --serve-nemochonk-tp4   ./models/NemoChonk-Nano-95B-A7B-MXFP4 0,1,2,3 0.0.0.0:18095 16384 nemochonk-nano-95b
+
+# Muse-Glimmer-1.5-30B-INT4 — auto TP1 / TP2 / TP4 (1, 2, or 4 GPUs)
+# (auto-detects official DFlash-2 drafter if <model_dir>-assistant exists)
+./rust/target/release/lucy-engine --serve-muse-glimmer   ./models/Muse-Glimmer-1.5-30B-INT4 0,1,2,3 0.0.0.0:18097 16384 muse-glimmer-1.5-30b
+# On Tesla P100, LUCY_MUSE_DFLASH=0 is recommended for general chat/prose.
+```
+
+</details>
 
 ### Per-Domain Breakdown (`C=1`, `T=0.0` · Korean/English Prose, Code, JSON & Structured)
 
