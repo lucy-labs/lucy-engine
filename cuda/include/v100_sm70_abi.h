@@ -501,6 +501,53 @@ v100_status_t v100_sm70_mg_p2p_sys_barrier(
     uint32_t* my_bar, uint32_t** peer_bars, uint32_t* timeout_cnt,
     const uint32_t* d_base_seq, uint32_t seq_off, int32_t rank, int32_t world_size, void* st);
 
+v100_status_t v100_sm70_mg_qk_norm_rope_kv_write_gqa_batch_f16(
+    void* q_f16, const void* k_f16, const void* v_f16,
+    void* k_cache, void* v_cache,
+    const int32_t* d_slot_ids, const int32_t* d_pos_arr,
+    int32_t M, int32_t n_qh, int32_t n_kv, int32_t hd,
+    int32_t kv_cap, int32_t ring_cap,
+    int32_t use_rope, float theta, float qk_scale, float eps, void* st);
+v100_status_t v100_sm70_mg_mqa_attn_gated_gqa_batch_f16(
+    const void* q_f16, const void* gate_f16,
+    const void* k_cache, const void* v_cache, void* out_f16,
+    const int32_t* d_slot_ids, const int32_t* d_pos_arr,
+    int32_t M, int32_t n_qh, int32_t n_kv, int32_t hd,
+    int32_t kv_cap, int32_t sliding_window, int32_t ring_cap, void* st);
+v100_status_t v100_sm70_mg_argmax_batch_f32(
+    const float* logits_f32, int32_t M, int32_t N,
+    int32_t* out_ids, float* out_vals, void* st);
+v100_status_t v100_sm70_mg_host_alloc_pinned(void** out_ptr, size_t bytes);
+v100_status_t v100_sm70_mg_host_free_pinned(void* ptr);
+v100_status_t v100_sm70_mg_mem_info(int32_t dev_id, size_t* free_bytes, size_t* total_bytes);
+v100_status_t v100_sm70_mg_p2p_nvlink_ok(int32_t dev_a, int32_t dev_b);
+
+v100_status_t v100_sm70_ml5_gdp_conv3_silu_batch_f16(
+    const void* proj_f16,
+    const void* qw, void* qst_pool, void* qout,
+    const void* kw, void* kst_pool, void* kout,
+    const void* vw, void* vst_pool, void* vout,
+    void* beta_out, void* decay_out, void* gate_out,
+    const int32_t* d_slot_ids,
+    int32_t B, int32_t n_heads, int32_t max_slots, void* st);
+v100_status_t v100_sm70_ml5_gdp_rank3_batch_f16(
+    const void* q_f16, const void* k_f16, const void* v_f16,
+    const void* beta_logits_f16, const void* decay_f16,
+    const void* a_log_f16, const void* dt_bias_f16,
+    float* state_pool_f32, void* o_f16,
+    const int32_t* d_slot_ids,
+    int32_t B, int32_t n_heads, int32_t max_slots, float q_scale, float l2_eps, void* st);
+v100_status_t v100_sm70_ml5_fp4_pack_e8m0_batch_f16(
+    const void* x_f16, uint8_t* out_fp4_pool, uint8_t* out_scale_pool,
+    const int32_t* d_slot_ids, const int32_t* d_positions,
+    int32_t B, int32_t D, int32_t max_seq, int32_t max_slots, void* st);
+v100_status_t v100_sm70_ml5_mqa_nope_batch_f16(
+    const void* q_f16, const void* k_new_f16, const void* v_new_f16,
+    void* k_cache_pool_f16, void* v_cache_pool_f16, void* out_f16,
+    const int32_t* d_slot_ids, const int32_t* d_positions,
+    int32_t B, int32_t max_seq, int32_t max_slots, int32_t n_q_heads, int32_t head_dim,
+    float sm_scale, int32_t skip_gt_kv, void* st);
+
 #ifdef __cplusplus
 }
 #endif

@@ -26,9 +26,17 @@ pub const NEMOCHONK_BOS_ID: i32 = 1;
 pub const NEMOCHONK_EOS_ID: i32 = 2;
 pub const NEMOCHONK_THINK_START_ID: i32 = 34;
 pub const NEMOCHONK_THINK_END_ID: i32 = 35;
-pub const MAX_HTTP_CONNS: usize = 64;
-pub const MAX_QUEUE_DEPTH: usize = 32;
+pub const MAX_BATCH: usize = 64;
+pub const MAX_HTTP_CONNS: usize = 128;
+pub const MAX_QUEUE_DEPTH: usize = 128;
 pub const MAX_MTP_DEPTH: usize = 3;
+
+pub fn nemochonk_max_slots_from_env() -> Option<usize> {
+    std::env::var("LUCY_NEMOCHONK_MAX_SLOTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_BATCH))
+}
 pub const MAX_MTP_VERIFY: usize = 1 + MAX_MTP_DEPTH;
 
 /// 환경변수 `LUCY_NEMOCHONK_MTP` 파싱 (`0`/`false`/`off`만 비활성, 기본 활성).
@@ -952,6 +960,101 @@ mod cuda_impl {
         fn v100_sm70_q4_graph_end_instantiate(st: *mut c_void, out_exec: *mut *mut c_void) -> i32;
         fn v100_sm70_q4_graph_launch(exec: *mut c_void, st: *mut c_void) -> i32;
         fn v100_sm70_q4_graph_destroy(exec: *mut c_void) -> i32;
+        fn v100_sm70_mg_p2p_sys_barrier(
+            my_bar: *mut u32, peer_bars: *const *mut u32, timeout_cnt: *mut u32,
+            d_base_seq: *const u32, seq_off: u32, rank: i32, world_size: i32, st: *mut c_void,
+        ) -> i32;
+        fn v100_sm70_mg_argmax_batch_f32(
+            logits_f32: *const f32, m: i32, n: i32,
+            out_ids: *mut i32, out_vals: *mut f32, st: *mut c_void,
+        ) -> i32;
+        fn v100_sm70_mg_host_alloc_pinned(out_ptr: *mut *mut c_void, bytes: usize) -> i32;
+        fn v100_sm70_mg_host_free_pinned(ptr: *mut c_void) -> i32;
+        fn v100_sm70_mg_mem_info(dev_id: i32, free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
+        fn v100_sm70_mg_p2p_nvlink_ok(dev_a: i32, dev_b: i32) -> i32;
+        fn v100_sm70_ml5_gdp_conv3_silu_batch_f16(
+            proj_f16: *const c_void,
+            qw: *const c_void, qst_pool: *mut c_void, qout: *mut c_void,
+            kw: *const c_void, kst_pool: *mut c_void, kout: *mut c_void,
+            vw: *const c_void, vst_pool: *mut c_void, vout: *mut c_void,
+            beta_out: *mut c_void, decay_out: *mut c_void, gate_out: *mut c_void,
+            d_slot_ids: *const i32,
+            b: i32, n_heads: i32, max_slots: i32, st: *mut c_void,
+        ) -> i32;
+        fn v100_sm70_ml5_gdp_rank3_batch_f16(
+            q_f16: *const c_void, k_f16: *const c_void, v_f16: *const c_void,
+            beta_logits_f16: *const c_void, decay_f16: *const c_void,
+            a_log_f16: *const c_void, dt_bias_f16: *const c_void,
+            state_pool_f32: *mut f32, o_f16: *mut c_void,
+            d_slot_ids: *const i32,
+            b: i32, n_heads: i32, max_slots: i32, q_scale: f32, l2_eps: f32, st: *mut c_void,
+        ) -> i32;
+        fn v100_sm70_ml5_fp4_pack_e8m0_batch_f16(
+            x_f16: *const c_void, out_fp4_pool: *mut u8, out_scale_pool: *mut u8,
+            d_slot_ids: *const i32, d_positions: *const i32,
+            b: i32, d: i32, max_seq: i32, max_slots: i32, st: *mut c_void,
+        ) -> i32;
+        fn v100_sm70_ml5_mqa_nope_batch_f16(
+            q_f16: *const c_void, k_new_f16: *const c_void, v_new_f16: *const c_void,
+            k_cache_pool_f16: *mut c_void, v_cache_pool_f16: *mut c_void, out_f16: *mut c_void,
+            d_slot_ids: *const i32, d_positions: *const i32,
+            b: i32, max_seq: i32, max_slots: i32, n_q_heads: i32, head_dim: i32,
+            sm_scale: f32, skip_gt_kv: i32, st: *mut c_void,
+        ) -> i32;
+    }
+
+    struct PinnedBuf {
+        ptr: *mut c_void,
+    }
+    unsafe impl Send for PinnedBuf {}
+    unsafe impl Sync for PinnedBuf {}
+    impl PinnedBuf {
+        fn alloc(bytes: usize) -> Result<Self, String> {
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe { v100_sm70_mg_host_alloc_pinned(&mut ptr, bytes.max(64)) };
+            if rc != 0 || ptr.is_null() {
+                return Err(format!("pinned host alloc failed rc={}", rc));
+            }
+            Ok(Self { ptr })
+        }
+        #[inline]
+        fn as_u16_slice(&self, n: usize) -> &[u16] {
+            unsafe { std::slice::from_raw_parts(self.ptr as *const u16, n) }
+        }
+        /// Safety: caller must ensure `[start..start+len]` does not overlap any other rank's slice.
+        #[inline]
+        unsafe fn as_u16_mut_range(&self, start: usize, len: usize) -> &mut [u16] {
+            std::slice::from_raw_parts_mut((self.ptr as *mut u16).add(start), len)
+        }
+    }
+    impl Drop for PinnedBuf {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { let _ = v100_sm70_mg_host_free_pinned(self.ptr); }
+                self.ptr = std::ptr::null_mut();
+            }
+        }
+    }
+
+    struct PinnedArHost {
+        in_bufs: [PinnedBuf; 4],
+        sum_buf: PinnedBuf,
+        max_elems: usize,
+    }
+    impl PinnedArHost {
+        fn new(max_elems: usize) -> Result<Self, String> {
+            let bytes = max_elems * 2;
+            Ok(Self {
+                in_bufs: [
+                    PinnedBuf::alloc(bytes)?,
+                    PinnedBuf::alloc(bytes)?,
+                    PinnedBuf::alloc(bytes)?,
+                    PinnedBuf::alloc(bytes)?,
+                ],
+                sum_buf: PinnedBuf::alloc(bytes)?,
+                max_elems,
+            })
+        }
     }
 
     const LL8B_MAX_ELEMS: usize = MAX_MTP_VERIFY * 3840;
@@ -1171,6 +1274,12 @@ mod cuda_impl {
         d_pos_mtp: DevBuf,
         d_tok_ids: DevBuf,
         d_verify_toks: DevBuf,
+        d_batch_slots: DevBuf,
+        d_batch_pos: DevBuf,
+        d_p2p_bar: DevBuf,
+        d_p2p_bar_ptrs: DevBuf,
+        d_p2p_base_seq: DevBuf,
+        d_p2p_timeout: DevBuf,
     }
 
     impl RankScratch {
@@ -1186,7 +1295,7 @@ mod cuda_impl {
                 x_ffn: DevBuf::alloc(dev_id, c * 3072 * 2)?,
                 u_att: DevBuf::alloc(dev_id, c * 3072 * 2)?,
                 u_ffn: DevBuf::alloc(dev_id, c * 3072 * 2)?,
-                peer_tmp: DevBuf::alloc(dev_id, 2 * c * 3072 * 2)?,
+                peer_tmp: DevBuf::alloc(dev_id, 2 * c * 3840 * 2)?,
                 dense_h: DevBuf::alloc(dev_id, c * 3072 * 2)?,
                 dense_act: DevBuf::alloc(dev_id, c * 3072 * 2)?,
                 gdp_proj: DevBuf::alloc(dev_id, c * 4632 * 2)?,
@@ -1218,16 +1327,16 @@ mod cuda_impl {
                 topk_wts: DevBuf::alloc(dev_id, c * 10 * 4)?,
                 h_lat: DevBuf::alloc(dev_id, c * 768 * 2)?,
                 moe_mid: DevBuf::alloc(dev_id, c * 10 * 4096 * 2)?,
-                moe_ws: DevBuf::alloc(dev_id, 4 * 1024 * 1024)?,
+                moe_ws: DevBuf::alloc(dev_id, 4608 * 1024)?,
                 moe_lat_out: DevBuf::alloc(dev_id, c * 768 * 2)?,
                 moe_lat_norm: DevBuf::alloc(dev_id, c * 768 * 2)?,
                 routed_out: DevBuf::alloc(dev_id, c * 3072 * 2)?,
                 shared_out: DevBuf::alloc(dev_id, c * 3072 * 2)?,
-                moe_ar_pack: DevBuf::alloc(dev_id, MAX_MTP_VERIFY * 3840 * 2)?,
+                moe_ar_pack: DevBuf::alloc(dev_id, c * 3840 * 2)?,
                 h_final: DevBuf::alloc(dev_id, c * 3072 * 2)?,
-                logits_f32: DevBuf::alloc(dev_id, MAX_MTP_VERIFY * vocab_local * 4)?,
-                top64_ids: DevBuf::alloc(dev_id, 64 * 4)?,
-                top64_vals: DevBuf::alloc(dev_id, 64 * 4)?,
+                logits_f32: DevBuf::alloc(dev_id, MAX_BATCH * vocab_local * 4)?,
+                top64_ids: DevBuf::alloc(dev_id, MAX_BATCH * 64 * 4)?,
+                top64_vals: DevBuf::alloc(dev_id, MAX_BATCH * 64 * 4)?,
                 mtp_emb: DevBuf::alloc(dev_id, c * 3072 * 2)?,
                 mtp_cat: DevBuf::alloc(dev_id, c * 6144 * 2)?,
                 mtp_res: DevBuf::alloc(dev_id, c * 3072 * 2)?,
@@ -1244,6 +1353,12 @@ mod cuda_impl {
                 d_pos_mtp: DevBuf::alloc(dev_id, 4 * 4)?,
                 d_tok_ids: DevBuf::alloc(dev_id, c * 4)?,
                 d_verify_toks: DevBuf::alloc(dev_id, MAX_MTP_VERIFY * 4)?,
+                d_batch_slots: DevBuf::alloc(dev_id, MAX_BATCH * 4)?,
+                d_batch_pos: DevBuf::alloc(dev_id, MAX_BATCH * 4)?,
+                d_p2p_bar: DevBuf::alloc(dev_id, 64)?,
+                d_p2p_bar_ptrs: DevBuf::alloc(dev_id, 4 * std::mem::size_of::<u64>())?,
+                d_p2p_base_seq: DevBuf::alloc(dev_id, 4)?,
+                d_p2p_timeout: DevBuf::alloc(dev_id, 4)?,
             })
         }
     }
@@ -1290,6 +1405,9 @@ mod cuda_impl {
         vocab_start: usize,
         vocab_local: usize,
         max_seq: usize,
+        max_slots: usize,
+        avail_slots: usize,
+        want_mtp: bool,
         stream: CudaStream,
         layers: Vec<LayerDev>,
         tok_emb: Option<DevBuf>,
@@ -1304,6 +1422,7 @@ mod cuda_impl {
         gdp_restore_n_layers: usize,
         graph_enabled: bool,
         ll8b_seq: std::cell::Cell<u32>,
+        p2p_bar_seq: std::cell::Cell<u32>,
         graphs: std::cell::RefCell<NemoGraphCache>,
         sc: RankScratch,
     }
@@ -1340,10 +1459,11 @@ mod cuda_impl {
         let o_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16_rows(&format!("{}.attention.o_norm.weight", p), rank * 384, 384, 1)?, st)?;
         let a_log = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16_rows(&format!("{}.attention.decay.A_log", p), rank * 6, 6, 1)?, st)?;
         let dt_bias = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16_rows(&format!("{}.attention.decay.dt_bias", p), rank * 6, 6, 1)?, st)?;
-        let q_conv_st = DevBuf::alloc(dev_id, 768 * 3 * 2)?;
-        let k_conv_st = DevBuf::alloc(dev_id, 2304 * 3 * 2)?;
-        let v_conv_st = DevBuf::alloc(dev_id, 1152 * 3 * 2)?;
-        let gdp_state = DevBuf::alloc(dev_id, 6 * 64 * 128 * 4)?;
+        // Deferred multi-slot pool allocation in allocate_slot_pools(max_slots)
+        let q_conv_st = DevBuf::alloc(dev_id, 16)?;
+        let k_conv_st = DevBuf::alloc(dev_id, 16)?;
+        let v_conv_st = DevBuf::alloc(dev_id, 16)?;
+        let gdp_state = DevBuf::alloc(dev_id, 16)?;
         let (q_conv_hist, k_conv_hist, v_conv_hist, gdp_state_hist) = if alloc_hist {
             (
                 Some(DevBuf::alloc(dev_id, MAX_MTP_VERIFY * 768 * 3 * 2)?),
@@ -1362,7 +1482,7 @@ mod cuda_impl {
         })
     }
 
-    fn load_dsa_core(idx: &NemoChonkWeightsIndex, p: &str, rank: usize, dev_id: i32, max_seq: usize, st: *mut c_void) -> Result<DsaCoreDev, String> {
+    fn load_dsa_core(idx: &NemoChonkWeightsIndex, p: &str, rank: usize, dev_id: i32, max_seq: usize, alloc_slots: usize, st: *mut c_void) -> Result<DsaCoreDev, String> {
         let mut w_qkv_host = Vec::with_capacity(1664 * 3072);
         w_qkv_host.extend_from_slice(&idx.read_bf16_as_f16_rows(&format!("{}.attention.wq.weight", p), rank * 1024, 1024, 3072)?);
         w_qkv_host.extend_from_slice(&idx.read_bf16_as_f16(&format!("{}.attention.wk.weight", p), 256 * 3072)?);
@@ -1371,16 +1491,16 @@ mod cuda_impl {
         let w_qkv_idx = DevBuf::from_u16(dev_id, &w_qkv_host, st)?;
         drop(w_qkv_host);
         let wo = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16_cols(&format!("{}.attention.wo.weight", p), 3072, 4096, rank * 1024, 1024)?, st)?;
-        let k_cache = DevBuf::alloc(dev_id, max_seq * 256 * 2)?;
-        let v_cache = DevBuf::alloc(dev_id, max_seq * 256 * 2)?;
+        let k_cache = DevBuf::alloc(dev_id, if alloc_slots > 0 { alloc_slots * max_seq * 256 * 2 } else { 16 })?;
+        let v_cache = DevBuf::alloc(dev_id, if alloc_slots > 0 { alloc_slots * max_seq * 256 * 2 } else { 16 })?;
         let idx_q_in_w = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention.indexer.q_input_norm.weight", p), 3072)?, st)?;
         let idx_q_in_b = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention.indexer.q_input_norm.bias", p), 3072)?, st)?;
         let idx_wq_b = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention.indexer.wq_b.weight", p), 512 * 3072)?, st)?;
         let idx_k_ln_w = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention.indexer.k_norm.weight", p), 128)?, st)?;
         let idx_k_ln_b = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention.indexer.k_norm.bias", p), 128)?, st)?;
         let idx_weights_proj = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention.indexer.weights_proj.weight", p), 4 * 3072)?, st)?;
-        let ik_fp4 = DevBuf::alloc(dev_id, max_seq * (DSA_IDX_DIM / 2))?;
-        let ik_sc = DevBuf::alloc(dev_id, max_seq * (DSA_IDX_DIM / 32))?;
+        let ik_fp4 = DevBuf::alloc(dev_id, if alloc_slots > 0 { alloc_slots * max_seq * (DSA_IDX_DIM / 2) } else { 16 })?;
+        let ik_sc = DevBuf::alloc(dev_id, if alloc_slots > 0 { alloc_slots * max_seq * (DSA_IDX_DIM / 32) } else { 16 })?;
         Ok(DsaCoreDev {
             w_qkv_idx, wo, k_cache, v_cache,
             idx_q_in_w, idx_q_in_b, idx_wq_b, idx_k_ln_w, idx_k_ln_b, idx_weights_proj,
@@ -1392,7 +1512,7 @@ mod cuda_impl {
         let p = format!("layers.{}", lid);
         let att_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention_norm.weight", p), 3072)?, st)?;
         let att_conn = load_wide_conn(idx, &format!("{}.attention_connection", p), dev_id, st)?;
-        let core = load_dsa_core(idx, &p, rank, dev_id, max_seq, st)?;
+        let core = load_dsa_core(idx, &p, rank, dev_id, max_seq, 0, st)?;
         Ok(DsaAttnDev { att_norm, att_conn, core })
     }
 
@@ -1434,7 +1554,7 @@ mod cuda_impl {
         let linear_w = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16("mtp_linear.weight", 3072 * 6144)?, st)?;
         let out_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16("mtp_norm.weight", 3072)?, st)?;
         let att_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16("mtp_layers.0.attention_norm.weight", 3072)?, st)?;
-        let attn = load_dsa_core(idx, "mtp_layers.0", rank, dev_id, max_seq, st)?;
+        let attn = load_dsa_core(idx, "mtp_layers.0", rank, dev_id, max_seq, 1, st)?;
         let sc_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16("mtp_layers.0.shortcut_moe_pre_norm.weight", 3072)?, st)?;
         let ffn_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16("mtp_layers.0.ffn_norm.weight", 3072)?, st)?;
         let moe = load_latent_moe_core(idx, "mtp_layers.0", rank, dev_id, st)?;
@@ -1483,41 +1603,12 @@ mod cuda_impl {
             } else {
                 None
             };
-            let (gdp_restore_ptrs, gdp_restore_n_layers) = if want_mtp {
-                let mut ptrs: Vec<u64> = Vec::new();
-                let mut n_gdp = 0usize;
-                for l in &layers {
-                    if let LayerDev::GdpOnly(g) | LayerDev::GdpMoe(g, _) = l {
-                        if let (Some(qh), Some(kh), Some(vh), Some(sh)) = (
-                            g.q_conv_hist.as_ref(), g.k_conv_hist.as_ref(),
-                            g.v_conv_hist.as_ref(), g.gdp_state_hist.as_ref(),
-                        ) {
-                            ptrs.push(g.q_conv_st.ptr as u64);
-                            ptrs.push(qh.ptr as u64);
-                            ptrs.push(g.k_conv_st.ptr as u64);
-                            ptrs.push(kh.ptr as u64);
-                            ptrs.push(g.v_conv_st.ptr as u64);
-                            ptrs.push(vh.ptr as u64);
-                            ptrs.push(g.gdp_state.ptr as u64);
-                            ptrs.push(sh.ptr as u64);
-                            n_gdp += 1;
-                        }
-                    }
-                }
-                if n_gdp > 0 {
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(ptrs.as_ptr() as *const u8, ptrs.len() * std::mem::size_of::<u64>())
-                    };
-                    (Some(DevBuf::from_u8(dev_id, bytes, st)?), n_gdp)
-                } else {
-                    (None, 0)
-                }
-            } else {
-                (None, 0)
-            };
+            let (gdp_restore_ptrs, gdp_restore_n_layers) = (None, 0usize);
             let sc = RankScratch::alloc(dev_id, vocab_local, max_seq)?;
             sc.d_ll8b_inbox.zero(st)?;
             sc.d_ll8b_timeouts.zero(st)?;
+            sc.d_p2p_bar.zero(st)?;
+            sc.d_p2p_timeout.zero(st)?;
             unsafe {
                 ck(v100_sm70_stream_sync(st), "ll8b_init_sync")?;
             }
@@ -1566,34 +1657,151 @@ mod cuda_impl {
             if rank == 0 && mtp.is_some() && mtp_pre_norm {
                 eprintln!("[NemoChonk Phase 2] LUCY_NEMOCHONK_MTP_PRE_NORM=1 (pre-final_norm WideResidual hidden -> MTP h_prev)");
             }
+            let n_gdp_layers = layers.iter().filter(|l| matches!(l, LayerDev::GdpOnly(_) | LayerDev::GdpMoe(_, _))).count();
+            let n_dsa_layers = layers.iter().filter(|l| matches!(l, LayerDev::DsaMoe(_, _))).count();
+            let per_slot_gdp = n_gdp_layers * (768 * 3 * 2 + 2304 * 3 * 2 + 1152 * 3 * 2 + 6 * 64 * 128 * 4);
+            let per_slot_dsa = n_dsa_layers * max_seq * (256 * 2 + 256 * 2 + (DSA_IDX_DIM / 2) + (DSA_IDX_DIM / 32));
+            let per_slot_bytes = (per_slot_gdp + per_slot_dsa).max(1);
+            let mut free_b: usize = 0;
+            let mut total_b: usize = 0;
+            unsafe { ck(v100_sm70_mg_mem_info(dev_id, &mut free_b, &mut total_b), "nc_mem_info")?; }
+            let reserve = if total_b >= 24usize * 1024 * 1024 * 1024 { 1280usize * 1024 * 1024 } else { 384usize * 1024 * 1024 };
+            let avail_slots = (free_b.saturating_sub(reserve) / per_slot_bytes).clamp(1, MAX_BATCH);
+            if rank == 0 {
+                eprintln!(
+                    "[NemoChonk TP4] VRAM 자동 슬롯 계산: free={:.2} GiB, per_slot={:.1} MiB -> avail_slots={}",
+                    free_b as f64 / (1024.0 * 1024.0 * 1024.0),
+                    per_slot_bytes as f64 / (1024.0 * 1024.0),
+                    avail_slots
+                );
+            }
             Ok(Self {
-                rank, dev_id, vocab_size: cfg.vocab_size, vocab_start, vocab_local, max_seq, stream, layers,
+                rank, dev_id, vocab_size: cfg.vocab_size, vocab_start, vocab_local, max_seq,
+                max_slots: 1, avail_slots, want_mtp,
+                stream, layers,
                 tok_emb, tok_emb_host,
                 emb_h2d_tmp: std::cell::RefCell::new(vec![0u16; MAX_PREFILL_CHUNK * 3072]),
                 readout_logit, final_norm, output_w, mtp, mtp_pre_norm,
                 gdp_restore_ptrs, gdp_restore_n_layers,
                 graph_enabled,
                 ll8b_seq: std::cell::Cell::new(1u32),
+                p2p_bar_seq: std::cell::Cell::new(1u32),
                 graphs: std::cell::RefCell::new(NemoGraphCache::new(dev_id)),
                 sc,
             })
         }
 
-        fn reset_sequence_state(&self) -> Result<(), String> {
-            unsafe { ck(v100_sm70_set_device(self.dev_id), "reset_set_device")?; }
+        fn allocate_slot_pools(&mut self, max_slots: usize) -> Result<(), String> {
+            let ms = max_slots.clamp(1, MAX_BATCH);
+            unsafe { ck(v100_sm70_set_device(self.dev_id), "pool_set_dev")?; }
             let st = self.stream.raw;
-            for l in &self.layers {
+            let qb = 768 * 3 * 2;
+            let kb = 2304 * 3 * 2;
+            let vb = 1152 * 3 * 2;
+            let sb = 6 * 64 * 128 * 4;
+            for l in &mut self.layers {
                 match l {
                     LayerDev::GdpOnly(g) | LayerDev::GdpMoe(g, _) => {
+                        g.q_conv_st = DevBuf::alloc(self.dev_id, ms * qb)?;
+                        g.k_conv_st = DevBuf::alloc(self.dev_id, ms * kb)?;
+                        g.v_conv_st = DevBuf::alloc(self.dev_id, ms * vb)?;
+                        g.gdp_state = DevBuf::alloc(self.dev_id, ms * sb)?;
                         g.q_conv_st.zero(st)?;
                         g.k_conv_st.zero(st)?;
                         g.v_conv_st.zero(st)?;
                         g.gdp_state.zero(st)?;
                     }
+                    LayerDev::DsaMoe(d, _) => {
+                        d.core.k_cache = DevBuf::alloc(self.dev_id, ms * self.max_seq * 256 * 2)?;
+                        d.core.v_cache = DevBuf::alloc(self.dev_id, ms * self.max_seq * 256 * 2)?;
+                        d.core.ik_fp4 = DevBuf::alloc(self.dev_id, ms * self.max_seq * (DSA_IDX_DIM / 2))?;
+                        d.core.ik_sc = DevBuf::alloc(self.dev_id, ms * self.max_seq * (DSA_IDX_DIM / 32))?;
+                    }
+                    LayerDev::Dense(_) => {}
+                }
+            }
+            if self.want_mtp {
+                let mut ptrs: Vec<u64> = Vec::new();
+                let mut n_gdp = 0usize;
+                for l in &self.layers {
+                    if let LayerDev::GdpOnly(g) | LayerDev::GdpMoe(g, _) = l {
+                        if let (Some(qh), Some(kh), Some(vh), Some(sh)) = (
+                            g.q_conv_hist.as_ref(), g.k_conv_hist.as_ref(),
+                            g.v_conv_hist.as_ref(), g.gdp_state_hist.as_ref(),
+                        ) {
+                            ptrs.push(g.q_conv_st.ptr as u64);
+                            ptrs.push(qh.ptr as u64);
+                            ptrs.push(g.k_conv_st.ptr as u64);
+                            ptrs.push(kh.ptr as u64);
+                            ptrs.push(g.v_conv_st.ptr as u64);
+                            ptrs.push(vh.ptr as u64);
+                            ptrs.push(g.gdp_state.ptr as u64);
+                            ptrs.push(sh.ptr as u64);
+                            n_gdp += 1;
+                        }
+                    }
+                }
+                if n_gdp > 0 {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(ptrs.as_ptr() as *const u8, ptrs.len() * std::mem::size_of::<u64>())
+                    };
+                    self.gdp_restore_ptrs = Some(DevBuf::from_u8(self.dev_id, bytes, st)?);
+                    self.gdp_restore_n_layers = n_gdp;
+                }
+            }
+            self.max_slots = ms;
+            unsafe { ck(v100_sm70_stream_sync(st), "pool_alloc_sync") }
+        }
+
+        fn reset_slot_state(&self, slot: usize) -> Result<(), String> {
+            unsafe { ck(v100_sm70_set_device(self.dev_id), "reset_set_device")?; }
+            let st = self.stream.raw;
+            let qb = 768 * 3 * 2;
+            let kb = 2304 * 3 * 2;
+            let vb = 1152 * 3 * 2;
+            let sb = 6 * 64 * 128 * 4;
+            for l in &self.layers {
+                match l {
+                    LayerDev::GdpOnly(g) | LayerDev::GdpMoe(g, _) => unsafe {
+                        ck(v100_sm70_memset_zero((g.q_conv_st.ptr as *mut u8).add(slot * qb) as *mut c_void, qb, st), "rst_q")?;
+                        ck(v100_sm70_memset_zero((g.k_conv_st.ptr as *mut u8).add(slot * kb) as *mut c_void, kb, st), "rst_k")?;
+                        ck(v100_sm70_memset_zero((g.v_conv_st.ptr as *mut u8).add(slot * vb) as *mut c_void, vb, st), "rst_v")?;
+                        ck(v100_sm70_memset_zero((g.gdp_state.ptr as *mut u8).add(slot * sb) as *mut c_void, sb, st), "rst_g")?;
+                    },
                     _ => {}
                 }
             }
             unsafe { ck(v100_sm70_stream_sync(st), "reset_sync") }
+        }
+
+        fn upload_p2p_bar_ptrs(&self, bus: &SharedPeerBus) -> Result<(), String> {
+            let ptrs = *bus.p2p_bars.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                ck(v100_sm70_set_device(self.dev_id), "p2p_ptrs_dev")?;
+                ck(
+                    v100_sm70_memcpy_h2d(
+                        self.sc.d_p2p_bar_ptrs.ptr,
+                        ptrs.as_ptr() as *const c_void,
+                        ptrs.len() * std::mem::size_of::<u64>(),
+                        self.stream.raw,
+                    ),
+                    "p2p_ptrs_h2d",
+                )?;
+                ck(v100_sm70_stream_sync(self.stream.raw), "p2p_ptrs_sync")
+            }
+        }
+
+        fn check_p2p_timeout(&self) -> Result<(), String> {
+            let mut cnt = 0u32;
+            unsafe {
+                ck(v100_sm70_set_device(self.dev_id), "p2p_to_dev")?;
+                ck(v100_sm70_memcpy_d2h(&mut cnt as *mut u32 as *mut c_void, self.sc.d_p2p_timeout.ptr, 4, self.stream.raw), "p2p_to_d2h")?;
+                ck(v100_sm70_stream_sync(self.stream.raw), "p2p_to_sync")?;
+            }
+            if cnt != 0 {
+                return Err(format!("rank {} P2pGpu 배리어 타임아웃 (count={})", self.rank, cnt));
+            }
+            Ok(())
         }
 
         fn estimate_prefix_snapshot_bytes(&self, prefix_len: usize, include_mtp: bool) -> usize {
@@ -1615,7 +1823,7 @@ mod cuda_impl {
             gdp_bytes + dsa_bytes + prefix_len * 4
         }
 
-        fn capture_prefix_rank_state(&self, prefix_len: usize, save_dsa: bool, include_mtp: bool) -> Result<(Vec<u8>, Vec<u8>), String> {
+        fn capture_prefix_rank_state(&self, slot: usize, prefix_len: usize, save_dsa: bool, include_mtp: bool) -> Result<(Vec<u8>, Vec<u8>), String> {
             unsafe { ck(v100_sm70_set_device(self.dev_id), "pf_cap_set_dev")?; }
             let st = self.stream.raw;
             let qb = 768 * 3 * 2;
@@ -1629,10 +1837,10 @@ mod cuda_impl {
             for l in &self.layers {
                 if let LayerDev::GdpOnly(g) | LayerDev::GdpMoe(g, _) = l {
                     unsafe {
-                        ck(v100_sm70_memcpy_d2h(gdp_buf.as_mut_ptr().add(goff) as *mut c_void, g.q_conv_st.ptr, qb, st), "pf_cap_qc")?; goff += qb;
-                        ck(v100_sm70_memcpy_d2h(gdp_buf.as_mut_ptr().add(goff) as *mut c_void, g.k_conv_st.ptr, kb, st), "pf_cap_kc")?; goff += kb;
-                        ck(v100_sm70_memcpy_d2h(gdp_buf.as_mut_ptr().add(goff) as *mut c_void, g.v_conv_st.ptr, vb, st), "pf_cap_vc")?; goff += vb;
-                        ck(v100_sm70_memcpy_d2h(gdp_buf.as_mut_ptr().add(goff) as *mut c_void, g.gdp_state.ptr, sb, st), "pf_cap_gs")?; goff += sb;
+                        ck(v100_sm70_memcpy_d2h(gdp_buf.as_mut_ptr().add(goff) as *mut c_void, (g.q_conv_st.ptr as *const u8).add(slot * qb) as *const c_void, qb, st), "pf_cap_qc")?; goff += qb;
+                        ck(v100_sm70_memcpy_d2h(gdp_buf.as_mut_ptr().add(goff) as *mut c_void, (g.k_conv_st.ptr as *const u8).add(slot * kb) as *const c_void, kb, st), "pf_cap_kc")?; goff += kb;
+                        ck(v100_sm70_memcpy_d2h(gdp_buf.as_mut_ptr().add(goff) as *mut c_void, (g.v_conv_st.ptr as *const u8).add(slot * vb) as *const c_void, vb, st), "pf_cap_vc")?; goff += vb;
+                        ck(v100_sm70_memcpy_d2h(gdp_buf.as_mut_ptr().add(goff) as *mut c_void, (g.gdp_state.ptr as *const u8).add(slot * sb) as *const c_void, sb, st), "pf_cap_gs")?; goff += sb;
                     }
                 }
             }
@@ -1654,10 +1862,13 @@ mod cuda_impl {
                 for l in &self.layers {
                     if let LayerDev::DsaMoe(d, _) = l {
                         unsafe {
-                            ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, d.core.k_cache.ptr, k_b, st), "pf_cap_dk")?; doff += k_b;
-                            ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, d.core.v_cache.ptr, v_b, st), "pf_cap_dv")?; doff += v_b;
-                            ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, d.core.ik_fp4.ptr, f_b, st), "pf_cap_df")?; doff += f_b;
-                            ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, d.core.ik_sc.ptr, s_b, st), "pf_cap_ds")?; doff += s_b;
+                            let sl_kv = slot * self.max_seq * 256 * 2;
+                            let sl_fp = slot * self.max_seq * (DSA_IDX_DIM / 2);
+                            let sl_sc = slot * self.max_seq * (DSA_IDX_DIM / 32);
+                            ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, (d.core.k_cache.ptr as *const u8).add(sl_kv) as *const c_void, k_b, st), "pf_cap_dk")?; doff += k_b;
+                            ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, (d.core.v_cache.ptr as *const u8).add(sl_kv) as *const c_void, v_b, st), "pf_cap_dv")?; doff += v_b;
+                            ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, (d.core.ik_fp4.ptr as *const u8).add(sl_fp) as *const c_void, f_b, st), "pf_cap_df")?; doff += f_b;
+                            ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, (d.core.ik_sc.ptr as *const u8).add(sl_sc) as *const c_void, s_b, st), "pf_cap_ds")?; doff += s_b;
                         }
                     }
                 }
@@ -1683,7 +1894,7 @@ mod cuda_impl {
             Ok((gdp_buf, dsa_buf))
         }
 
-        fn restore_prefix_rank_state(&self, entry: &NemoPrefixEntry, restore_mtp: bool) -> Result<(), String> {
+        fn restore_prefix_rank_state(&self, slot: usize, entry: &NemoPrefixEntry, restore_mtp: bool) -> Result<(), String> {
             unsafe { ck(v100_sm70_set_device(self.dev_id), "pf_rst_set_dev")?; }
             let st = self.stream.raw;
             let qb = 768 * 3 * 2;
@@ -1698,10 +1909,10 @@ mod cuda_impl {
                         return Err("prefix cache gdp snapshot truncated".to_string());
                     }
                     unsafe {
-                        ck(v100_sm70_memcpy_h2d(g.q_conv_st.ptr, gdp_buf.as_ptr().add(goff) as *const c_void, qb, st), "pf_rst_qc")?; goff += qb;
-                        ck(v100_sm70_memcpy_h2d(g.k_conv_st.ptr, gdp_buf.as_ptr().add(goff) as *const c_void, kb, st), "pf_rst_kc")?; goff += kb;
-                        ck(v100_sm70_memcpy_h2d(g.v_conv_st.ptr, gdp_buf.as_ptr().add(goff) as *const c_void, vb, st), "pf_rst_vc")?; goff += vb;
-                        ck(v100_sm70_memcpy_h2d(g.gdp_state.ptr, gdp_buf.as_ptr().add(goff) as *const c_void, sb, st), "pf_rst_gs")?; goff += sb;
+                        ck(v100_sm70_memcpy_h2d((g.q_conv_st.ptr as *mut u8).add(slot * qb) as *mut c_void, gdp_buf.as_ptr().add(goff) as *const c_void, qb, st), "pf_rst_qc")?; goff += qb;
+                        ck(v100_sm70_memcpy_h2d((g.k_conv_st.ptr as *mut u8).add(slot * kb) as *mut c_void, gdp_buf.as_ptr().add(goff) as *const c_void, kb, st), "pf_rst_kc")?; goff += kb;
+                        ck(v100_sm70_memcpy_h2d((g.v_conv_st.ptr as *mut u8).add(slot * vb) as *mut c_void, gdp_buf.as_ptr().add(goff) as *const c_void, vb, st), "pf_rst_vc")?; goff += vb;
+                        ck(v100_sm70_memcpy_h2d((g.gdp_state.ptr as *mut u8).add(slot * sb) as *mut c_void, gdp_buf.as_ptr().add(goff) as *const c_void, sb, st), "pf_rst_gs")?; goff += sb;
                     }
                 }
             }
@@ -1718,10 +1929,13 @@ mod cuda_impl {
                         return Err("prefix cache dsa snapshot truncated".to_string());
                     }
                     unsafe {
-                        ck(v100_sm70_memcpy_h2d(d.core.k_cache.ptr, dsa_buf.as_ptr().add(doff) as *const c_void, k_b, st), "pf_rst_dk")?; doff += k_b;
-                        ck(v100_sm70_memcpy_h2d(d.core.v_cache.ptr, dsa_buf.as_ptr().add(doff) as *const c_void, v_b, st), "pf_rst_dv")?; doff += v_b;
-                        ck(v100_sm70_memcpy_h2d(d.core.ik_fp4.ptr, dsa_buf.as_ptr().add(doff) as *const c_void, f_b, st), "pf_rst_df")?; doff += f_b;
-                        ck(v100_sm70_memcpy_h2d(d.core.ik_sc.ptr, dsa_buf.as_ptr().add(doff) as *const c_void, s_b, st), "pf_rst_ds")?; doff += s_b;
+                        let sl_kv = slot * self.max_seq * 256 * 2;
+                        let sl_fp = slot * self.max_seq * (DSA_IDX_DIM / 2);
+                        let sl_sc = slot * self.max_seq * (DSA_IDX_DIM / 32);
+                        ck(v100_sm70_memcpy_h2d((d.core.k_cache.ptr as *mut u8).add(sl_kv) as *mut c_void, dsa_buf.as_ptr().add(doff) as *const c_void, k_b, st), "pf_rst_dk")?; doff += k_b;
+                        ck(v100_sm70_memcpy_h2d((d.core.v_cache.ptr as *mut u8).add(sl_kv) as *mut c_void, dsa_buf.as_ptr().add(doff) as *const c_void, v_b, st), "pf_rst_dv")?; doff += v_b;
+                        ck(v100_sm70_memcpy_h2d((d.core.ik_fp4.ptr as *mut u8).add(sl_fp) as *mut c_void, dsa_buf.as_ptr().add(doff) as *const c_void, f_b, st), "pf_rst_df")?; doff += f_b;
+                        ck(v100_sm70_memcpy_h2d((d.core.ik_sc.ptr as *mut u8).add(sl_sc) as *mut c_void, dsa_buf.as_ptr().add(doff) as *const c_void, s_b, st), "pf_rst_ds")?; doff += s_b;
                     }
                 }
             }
@@ -1796,8 +2010,11 @@ mod cuda_impl {
             let st = self.stream.raw;
             self.sc.d_ll8b_inbox.zero(st)?;
             self.sc.d_ll8b_timeouts.zero(st)?;
+            self.sc.d_p2p_bar.zero(st)?;
+            self.sc.d_p2p_timeout.zero(st)?;
             unsafe { ck(v100_sm70_stream_sync(st), "ll8b_rst_sync")?; }
             self.ll8b_seq.set(1u32);
+            self.p2p_bar_seq.set(1u32);
             Ok(())
         }
 
@@ -1842,16 +2059,40 @@ mod cuda_impl {
         }
     }
 
+    #[derive(Clone)]
+    enum BatchAction {
+        Shutdown,
+        AdmitPrefill { slot: usize, job: Arc<GenJob>, want_mtp: bool },
+        SingleMtpStep { slot: usize, cur_tok: i32, pos: usize, rem: usize, sampling: SamplingParams, min_p: f32, seed_rng: u64 },
+        SingleM1Step { slot: usize, cur_tok: i32, pos: usize, sampling: SamplingParams, min_p: f32, seed_rng: u64 },
+        BatchedDecode {
+            slot_ids: Vec<i32>,
+            positions: Vec<i32>,
+            tok_ids: Vec<i32>,
+            samplings: Vec<SamplingParams>,
+            min_ps: Vec<f32>,
+            rngs: Vec<u64>,
+        },
+    }
+
     struct SharedPeerBus {
         sync: CancellableSyncBus,
         devs: [i32; 4],
         p2p_all_ok: bool,
-        ptrs: Mutex<[[usize; 4]; 2]>,
+        pinned_ar: Option<PinnedArHost>,
+        ptrs: Mutex<[[usize; 4]; 4]>,
+        fixed_ar_ptrs: Mutex<[[usize; 4]; 4]>,
+        p2p_bars: Mutex<[u64; 4]>,
         cands: Mutex<Vec<Vec<(i32, f32)>>>,
+        slot_cands: Mutex<Vec<Vec<Vec<(i32, f32)>>>>,
         full_shards: Mutex<Vec<Vec<f32>>>,
         next_token: Mutex<i32>,
         stop_state: Mutex<(i32, usize)>,
         verify_tokens: Mutex<Vec<i32>>,
+        mtp_verify_res: Mutex<(usize, i32)>,
+        batch_action: Mutex<BatchAction>,
+        batch_tokens: Mutex<Vec<i32>>,
+        batch_rngs: Mutex<Vec<u64>>,
         ll8b_inboxes: Mutex<[u64; 4]>,
         graph_ok_mask: Mutex<u32>,
         quiesced: (Mutex<usize>, Condvar),
@@ -1860,20 +2101,45 @@ mod cuda_impl {
         prefix_save_flag: Mutex<bool>,
         prefix_save_gdp: Mutex<[Vec<u8>; 4]>,
         prefix_save_dsa: Mutex<Vec<u8>>,
+        active_slots: AtomicUsize,
+        queued_requests: AtomicUsize,
+        total_requests: AtomicU64,
+        mtp_accepted: AtomicU64,
+        mtp_proposed: AtomicU64,
+        mtp_steps: AtomicU64,
     }
 
     impl SharedPeerBus {
         fn new(devs: [i32; 4], p2p_all_ok: bool) -> Self {
+            let pinned_ar = if !p2p_all_ok {
+                match PinnedArHost::new(MAX_PREFILL_CHUNK * 3840) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        eprintln!("[WARN][NemoChonk] PinnedArHost alloc failed ({}), falling back to peer memcpy", e);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             Self {
                 sync: CancellableSyncBus::new(4),
                 devs,
                 p2p_all_ok,
-                ptrs: Mutex::new([[0usize; 4]; 2]),
+                pinned_ar,
+                ptrs: Mutex::new([[0usize; 4]; 4]),
+                fixed_ar_ptrs: Mutex::new([[0usize; 4]; 4]),
+                p2p_bars: Mutex::new([0u64; 4]),
                 cands: Mutex::new(vec![Vec::new(); 4]),
+                slot_cands: Mutex::new(vec![Vec::new(); 4]),
                 full_shards: Mutex::new(vec![Vec::new(); 4]),
                 next_token: Mutex::new(NEMOCHONK_EOS_ID),
                 stop_state: Mutex::new((0, 0)),
                 verify_tokens: Mutex::new(Vec::new()),
+                mtp_verify_res: Mutex::new((0, NEMOCHONK_EOS_ID)),
+                batch_action: Mutex::new(BatchAction::Shutdown),
+                batch_tokens: Mutex::new(Vec::new()),
+                batch_rngs: Mutex::new(Vec::new()),
                 ll8b_inboxes: Mutex::new([0u64; 4]),
                 graph_ok_mask: Mutex::new(0u32),
                 quiesced: (Mutex::new(0), Condvar::new()),
@@ -1882,6 +2148,12 @@ mod cuda_impl {
                 prefix_save_flag: Mutex::new(false),
                 prefix_save_gdp: Mutex::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]),
                 prefix_save_dsa: Mutex::new(Vec::new()),
+                active_slots: AtomicUsize::new(0),
+                queued_requests: AtomicUsize::new(0),
+                total_requests: AtomicU64::new(0),
+                mtp_accepted: AtomicU64::new(0),
+                mtp_proposed: AtomicU64::new(0),
+                mtp_steps: AtomicU64::new(0),
             }
         }
 
@@ -1900,6 +2172,44 @@ mod cuda_impl {
         }
 
         fn sync_allreduce_f16(&self, rank: usize, slot: usize, my_buf: *mut c_void, peer_tmp: *mut c_void, n_elems: usize, st: *mut c_void) -> Result<(), String> {
+            let bytes = n_elems * 2;
+            if !self.p2p_all_ok {
+                if let Some(ref pa) = self.pinned_ar {
+                    if n_elems <= pa.max_elems {
+                        let r_d2h = unsafe {
+                            ck(v100_sm70_memcpy_d2h(pa.in_bufs[rank].ptr, my_buf as *const c_void, bytes, st), "par_d2h")
+                                .and_then(|_| ck(v100_sm70_stream_sync(st), "par_d2h_sync"))
+                        };
+                        if let Err(e) = r_d2h {
+                            self.sync.fail_engine(format!("rank {} {}", rank, e));
+                            return Err(e);
+                        }
+                        self.sync.step_barrier()?;
+                        let chunk = (n_elems + 3) / 4;
+                        let s0 = (rank * chunk).min(n_elems);
+                        let s1 = ((rank + 1) * chunk).min(n_elems);
+                        if s0 < s1 {
+                            let srcs: [&[u16]; 4] = [
+                                pa.in_bufs[0].as_u16_slice(n_elems),
+                                pa.in_bufs[1].as_u16_slice(n_elems),
+                                pa.in_bufs[2].as_u16_slice(n_elems),
+                                pa.in_bufs[3].as_u16_slice(n_elems),
+                            ];
+                            let dst_chunk = unsafe { pa.sum_buf.as_u16_mut_range(s0, s1 - s0) };
+                            crate::muse_glimmer_tp4::sum_f16_slices_into_chunk(&srcs, dst_chunk, s0);
+                        }
+                        self.sync.step_barrier()?;
+                        let r_h2d = unsafe {
+                            ck(v100_sm70_memcpy_h2d(my_buf, pa.sum_buf.ptr as *const c_void, bytes, st), "par_h2d")
+                        };
+                        if let Err(e) = r_h2d {
+                            self.sync.fail_engine(format!("rank {} {}", rank, e));
+                            return Err(e);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             if let Err(e) = unsafe { ck(v100_sm70_stream_sync(st), "ar_pre_sync") } {
                 self.sync.fail_engine(format!("rank {} {}", rank, e));
                 return Err(e);
@@ -2021,6 +2331,11 @@ mod cuda_impl {
             seq_off: &'a mut u32,
             d_base_seq: *const u32,
         },
+        P2pGpu {
+            seq_off: &'a mut u32,
+            d_base_seq: *const u32,
+            fixed_ptrs: [[usize; 4]; 4],
+        },
     }
 
     #[inline]
@@ -2043,6 +2358,44 @@ mod cuda_impl {
     ) -> Result<(), String> {
         match ar {
             ArMode::HostSync => bus.sync_allreduce_f16(rank, slot, buf, sc.peer_tmp.ptr, n_elems, st),
+            ArMode::P2pGpu { seq_off, d_base_seq, fixed_ptrs } => {
+                let off0 = **seq_off;
+                **seq_off = off0.checked_add(2).ok_or_else(|| "P2pGpu seq_off 오버플로".to_string())?;
+                let snap = fixed_ptrs[slot];
+                let bytes = n_elems * 2;
+                unsafe {
+                    ck(v100_sm70_mg_p2p_sys_barrier(
+                        sc.d_p2p_bar.ptr as *mut u32,
+                        sc.d_p2p_bar_ptrs.ptr as *const *mut u32,
+                        sc.d_p2p_timeout.ptr as *mut u32,
+                        *d_base_seq,
+                        off0,
+                        rank as i32,
+                        4,
+                        st,
+                    ), "p2p_bar_pre")?;
+                    ck(v100_sm70_ml5_p2p_allreduce4_f16(
+                        snap[0] as *const c_void,
+                        snap[1] as *const c_void,
+                        snap[2] as *const c_void,
+                        snap[3] as *const c_void,
+                        sc.peer_tmp.ptr,
+                        n_elems as i64,
+                        st,
+                    ), "p2p_gpu_ar4")?;
+                    ck(v100_sm70_mg_p2p_sys_barrier(
+                        sc.d_p2p_bar.ptr as *mut u32,
+                        sc.d_p2p_bar_ptrs.ptr as *const *mut u32,
+                        sc.d_p2p_timeout.ptr as *mut u32,
+                        *d_base_seq,
+                        off0 + 1,
+                        rank as i32,
+                        4,
+                        st,
+                    ), "p2p_bar_post")?;
+                    ck(v100_sm70_ml5_memcpy_d2d(buf, sc.peer_tmp.ptr, bytes, st), "p2p_gpu_d2d")
+                }
+            }
             ArMode::Ll8b { seq_off, d_base_seq } => {
                 if n_elems > LL8B_MAX_ELEMS || (n_elems & 7) != 0 {
                     return Err(format!("LL8B AllReduce 크기 범위 초과: n_elems={}", n_elems));
@@ -2108,7 +2461,7 @@ mod cuda_impl {
                     )
                 }
             }
-            ArMode::HostSync => Err("do_ll8b_argmax4는 Ll8b 모드 전용입니다".to_string()),
+            ArMode::HostSync | ArMode::P2pGpu { .. } => Err("do_ll8b_argmax4는 Ll8b 모드 전용입니다".to_string()),
         }
     }
 
@@ -2139,6 +2492,27 @@ mod cuda_impl {
                 ),
                 "ll8b_seq_h2d",
             )?;
+        }
+        Ok(base)
+    }
+
+    fn prepare_p2p_base_seq(rm: &RankModel, bus: &SharedPeerBus, bar_count: u32) -> Result<u32, String> {
+        let st = rm.stream.raw;
+        let mut base = rm.p2p_bar_seq.get();
+        if base == 0 || base > u32::MAX - bar_count.saturating_add(1024) {
+            bus.sync.step_barrier()?;
+            unsafe {
+                ck(v100_sm70_set_device(rm.dev_id), "p2p_wrap_dev")?;
+                ck(v100_sm70_stream_sync(st), "p2p_wrap_pre_sync")?;
+            }
+            rm.sc.d_p2p_bar.zero(st)?;
+            unsafe { ck(v100_sm70_stream_sync(st), "p2p_wrap_post_sync")?; }
+            bus.sync.step_barrier()?;
+            base = 1u32;
+        }
+        rm.p2p_bar_seq.set(base + bar_count);
+        unsafe {
+            ck(v100_sm70_memcpy_h2d(rm.sc.d_p2p_base_seq.ptr, &base as *const u32 as *const c_void, 4, st), "p2p_seq_h2d")?;
         }
         Ok(base)
     }
@@ -2247,12 +2621,17 @@ mod cuda_impl {
         sc: &RankScratch,
         bus: &SharedPeerBus,
         rank: usize,
+        slot: usize,
         m: i32,
         eps: f32,
         save_hist: bool,
         st: *mut c_void,
         ar: &mut ArMode<'_>,
     ) -> Result<(), String> {
+        let q_st_ptr = unsafe { (g.q_conv_st.ptr as *mut u8).add(slot * 768 * 3 * 2) as *mut c_void };
+        let k_st_ptr = unsafe { (g.k_conv_st.ptr as *mut u8).add(slot * 2304 * 3 * 2) as *mut c_void };
+        let v_st_ptr = unsafe { (g.v_conv_st.ptr as *mut u8).add(slot * 1152 * 3 * 2) as *mut c_void };
+        let g_st_ptr = unsafe { (g.gdp_state.ptr as *mut u8).add(slot * 6 * 64 * 128 * 4) as *mut f32 };
         if save_hist && (m <= 0 || (m as usize) > MAX_MTP_VERIFY) {
             return Err(format!("GDP 히스토리 검증 배치 범위 초과: m={}", m));
         }
@@ -2281,29 +2660,29 @@ mod cuda_impl {
                 let sh = g.gdp_state_hist.as_ref().ok_or_else(|| "gdp_state_hist 미할당".to_string())?;
                 ck(v100_sm70_ml5_gdp_conv3_silu_hist_f16(
                     sc.gdp_proj.ptr,
-                    g.q_conv_w.ptr, g.q_conv_st.ptr, sc.q_conv.ptr, qh.ptr,
-                    g.k_conv_w.ptr, g.k_conv_st.ptr, sc.k_conv.ptr, kh.ptr,
-                    g.v_conv_w.ptr, g.v_conv_st.ptr, sc.v_conv.ptr, vh.ptr,
+                    g.q_conv_w.ptr, q_st_ptr, sc.q_conv.ptr, qh.ptr,
+                    g.k_conv_w.ptr, k_st_ptr, sc.k_conv.ptr, kh.ptr,
+                    g.v_conv_w.ptr, v_st_ptr, sc.v_conv.ptr, vh.ptr,
                     b_out, d_out, g_out, m, 6, st,
                 ), "gdp_conv3_h")?;
                 ck(v100_sm70_ml5_gdp_rank3_hist_f16(
                     sc.q_conv.ptr, sc.k_conv.ptr, sc.v_conv.ptr,
                     b_ptr, d_ptr, g.a_log.ptr, g.dt_bias.ptr,
-                    g.gdp_state.as_f32_mut(), sc.gdp_o.ptr, sh.as_f32_mut(),
+                    g_st_ptr, sc.gdp_o.ptr, sh.as_f32_mut(),
                     m, 6, q_scale, 1e-6f32, st,
                 ), "gdp_rank3_h")?;
             } else {
                 ck(v100_sm70_ml5_gdp_conv3_silu_f16(
                     sc.gdp_proj.ptr,
-                    g.q_conv_w.ptr, g.q_conv_st.ptr, sc.q_conv.ptr,
-                    g.k_conv_w.ptr, g.k_conv_st.ptr, sc.k_conv.ptr,
-                    g.v_conv_w.ptr, g.v_conv_st.ptr, sc.v_conv.ptr,
+                    g.q_conv_w.ptr, q_st_ptr, sc.q_conv.ptr,
+                    g.k_conv_w.ptr, k_st_ptr, sc.k_conv.ptr,
+                    g.v_conv_w.ptr, v_st_ptr, sc.v_conv.ptr,
                     b_out, d_out, g_out, m, 6, st,
                 ), "gdp_conv3")?;
                 ck(v100_sm70_ml5_gdp_rank3_f16(
                     sc.q_conv.ptr, sc.k_conv.ptr, sc.v_conv.ptr,
                     b_ptr, d_ptr, g.a_log.ptr, g.dt_bias.ptr,
-                    g.gdp_state.as_f32_mut(), sc.gdp_o.ptr, m, 6, q_scale, 1e-6f32, st,
+                    g_st_ptr, sc.gdp_o.ptr, m, 6, q_scale, 1e-6f32, st,
                 ), "gdp_rank3")?;
             }
             ck(v100_sm70_ml5_gdp_rmsnorm_gated64_f16(sc.gdp_o.ptr, gate_ptr, g.o_norm.ptr, sc.gdp_og.ptr, m, 6, eps, st), "gdp_onorm")?;
@@ -2317,6 +2696,7 @@ mod cuda_impl {
         sc: &RankScratch,
         bus: &SharedPeerBus,
         rank: usize,
+        slot: usize,
         m: i32,
         pos_start: i32,
         d_pos_opt: Option<*const i32>,
@@ -2334,6 +2714,10 @@ mod cuda_impl {
         let idx_d = if want_idx { DSA_IDX_DIM as i32 } else { 0 };
         let n_proj = 1024 + 256 + 256 + idx_d;
         unsafe {
+            let k_cache_slot = (d.k_cache.ptr as *mut u8).add(slot * max_u * 256 * 2) as *mut c_void;
+            let v_cache_slot = (d.v_cache.ptr as *mut u8).add(slot * max_u * 256 * 2) as *mut c_void;
+            let ik_fp4_slot = d.ik_fp4.as_u8_mut().add(slot * max_u * (DSA_IDX_DIM / 2));
+            let ik_sc_slot = d.ik_sc.as_u8_mut().add(slot * max_u * (DSA_IDX_DIM / 32));
             ml5_linear_f16(sc.x_att.ptr, d.w_qkv_idx.ptr, sc.dsa_qkv.ptr, m, n_proj, 3072, st, "dsa_qkv_idx")?;
             let (q_ptr, k_ptr, v_ptr, idx_k_ptr): (*const c_void, *const c_void, *const c_void, *const c_void) = if m == 1 {
                 let base = sc.dsa_qkv.ptr as *const u8;
@@ -2357,13 +2741,13 @@ mod cuda_impl {
                 if want_idx {
                     ck(v100_sm70_ml5_layernorm_f16(idx_k_ptr, d.idx_k_ln_w.ptr, d.idx_k_ln_b.ptr, sc.idx_k.ptr, m, DSA_IDX_DIM as i32, 1e-6f32, st), "dsa_idx_knorm")?;
                     ck(v100_sm70_ds41_fp4_pack_e8m0_dynpos_f16(
-                        sc.idx_k.ptr, d.ik_fp4.as_u8_mut(), d.ik_sc.as_u8_mut(),
+                        sc.idx_k.ptr, ik_fp4_slot, ik_sc_slot,
                         d_pos, m, DSA_IDX_DIM as i32, max_seq, st,
                     ), "dsa_idx_pack_dp")?;
                 }
                 ck(v100_sm70_ml5_mqa_nope_dynpos_f16(
                     q_ptr, k_ptr, v_ptr,
-                    d.k_cache.ptr, d.v_cache.ptr, sc.dsa_o.ptr,
+                    k_cache_slot, v_cache_slot, sc.dsa_o.ptr,
                     m, d_pos, max_seq, 4, 256, sm_scale, st,
                 ), "dsa_mqa_dense_dp")?;
             } else {
@@ -2376,14 +2760,14 @@ mod cuda_impl {
                 }
                 if want_idx {
                     ck(v100_sm70_ml5_layernorm_f16(idx_k_ptr, d.idx_k_ln_w.ptr, d.idx_k_ln_b.ptr, sc.idx_k.ptr, m, DSA_IDX_DIM as i32, 1e-6f32, st), "dsa_idx_knorm")?;
-                    let dst_fp4 = d.ik_fp4.as_u8_mut().add(pos_u * (DSA_IDX_DIM / 2));
-                    let dst_sc = d.ik_sc.as_u8_mut().add(pos_u * (DSA_IDX_DIM / 32));
+                    let dst_fp4 = ik_fp4_slot.add(pos_u * (DSA_IDX_DIM / 2));
+                    let dst_sc = ik_sc_slot.add(pos_u * (DSA_IDX_DIM / 32));
                     ck(v100_sm70_ds41_fp4_pack_e8m0_f16(sc.idx_k.ptr, dst_fp4, dst_sc, m, DSA_IDX_DIM as i32, st), "dsa_idx_pack")?;
                 }
                 if total_kv <= DSA_TOPK {
                     ck(v100_sm70_ml5_mqa_nope_f16(
                         q_ptr, k_ptr, v_ptr,
-                        d.k_cache.ptr, d.v_cache.ptr, sc.dsa_o.ptr,
+                        k_cache_slot, v_cache_slot, sc.dsa_o.ptr,
                         m, pos_start, max_seq, 4, 256, sm_scale, st,
                     ), "dsa_mqa_dense")?;
                 } else {
@@ -2409,7 +2793,7 @@ mod cuda_impl {
                         let iq_ptr = (sc.idx_q.ptr as *const u8).add(sub_off * DSA_IDX_HEADS * DSA_IDX_DIM * 2) as *const c_void;
                         let iw_ptr = sc.idx_w.as_f32().add(sub_off * DSA_IDX_HEADS);
                         ck(v100_sm70_ds41_csa2_indexer_score_f16(
-                            iq_ptr, iw_ptr, d.ik_fp4.as_u8(), d.ik_sc.as_u8(),
+                            iq_ptr, iw_ptr, ik_fp4_slot as *const u8, ik_sc_slot as *const u8,
                             sc.idx_scores.as_f32_mut(), sub_m as i32,
                             DSA_IDX_HEADS as i32, DSA_IDX_DIM as i32, 0, sub_kv as i32, st,
                         ), "dsa_idx_score")?;
@@ -2429,7 +2813,7 @@ mod cuda_impl {
                     ck(v100_sm70_memcpy_h2d(sc.idx_sel.ptr, host_sel.as_ptr() as *const c_void, need_sel * 4, st), "dsa_sel_h2d")?;
                     ck(v100_sm70_ml5_mqa_nope_sparse_f16(
                         q_ptr, k_ptr, v_ptr,
-                        d.k_cache.ptr, d.v_cache.ptr, sc.idx_sel.as_i32(), sc.dsa_o.ptr,
+                        k_cache_slot, v_cache_slot, sc.idx_sel.as_i32(), sc.dsa_o.ptr,
                         m, pos_start, max_seq, DSA_TOPK as i32, 4, 256, sm_scale, st,
                     ), "dsa_mqa_sparse")?;
                 }
@@ -2452,33 +2836,53 @@ mod cuda_impl {
     ) -> Result<*const c_void, String> {
         let e_start = (rank * 128) as i32;
         let m_u = m as usize;
-        let coalesce = matches!(ar, ArMode::Ll8b { .. }) && m_u <= MAX_MTP_VERIFY;
+        let coalesce = m_u <= MAX_PREFILL_CHUNK && (
+            (matches!(ar, ArMode::Ll8b { .. }) && m_u <= MAX_MTP_VERIFY)
+            || matches!(ar, ArMode::P2pGpu { .. })
+            || (matches!(ar, ArMode::HostSync) && bus.pinned_ar.is_some())
+        );
         if coalesce {
-            // Coalesced LL8B AllReduce: Routed [0..m*768] + Shared [m*768..m*3840] (both 16B-aligned, 0-copy)
+            // Coalesced AllReduce: Routed [0..m*768] + Shared [m*768..m*3840] (saves 28 AR barriers/step)
             let routed_dst = sc.moe_ar_pack.ptr;
             let shared_dst = unsafe { (sc.moe_ar_pack.ptr as *mut u8).add(m_u * 768 * 2) as *mut c_void };
             unsafe {
-                ck(v100_sm70_ml5_moe_gate_down_gemv_f16(
-                    sc.x_sc.ptr, mc.w_gate_down.ptr, sc.router_logits.as_f32_mut(), sc.h_lat.ptr,
-                    m, 512, 768, 3072, st,
-                ), "moe_gate_down")?;
-                ck(v100_sm70_ml5_sigmoid_bias_topk_f32(
-                    sc.router_logits.as_f32(), mc.router_bias.as_f32(),
-                    sc.topk_ids.as_i32_mut(), sc.topk_wts.as_f32_mut(),
-                    m, 512, 10, cfg.routed_scale, st,
-                ), "moe_topk")?;
+                if m <= 4 {
+                    ck(v100_sm70_ml5_moe_gate_down_gemv_f16(
+                        sc.x_sc.ptr, mc.w_gate_down.ptr, sc.router_logits.as_f32_mut(), sc.h_lat.ptr,
+                        m, 512, 768, 3072, st,
+                    ), "moe_gate_down")?;
+                    ck(v100_sm70_ml5_sigmoid_bias_topk_f32(
+                        sc.router_logits.as_f32(), mc.router_bias.as_f32(),
+                        sc.topk_ids.as_i32_mut(), sc.topk_wts.as_f32_mut(),
+                        m, 512, 10, cfg.routed_scale, st,
+                    ), "moe_topk")?;
+                } else {
+                    let down_w = (mc.w_gate_down.ptr as *const u8).add(512 * 3072 * 2) as *const c_void;
+                    ml5_linear_f32out(sc.x_sc.ptr, mc.w_gate_down.ptr, sc.router_logits.as_f32_mut(), m, 512, 3072, st, "moe_gate")?;
+                    ck(v100_sm70_ml5_sigmoid_bias_topk_f32(
+                        sc.router_logits.as_f32(), mc.router_bias.as_f32(),
+                        sc.topk_ids.as_i32_mut(), sc.topk_wts.as_f32_mut(),
+                        m, 512, 10, cfg.routed_scale, st,
+                    ), "moe_topk")?;
+                    ml5_linear_f16(sc.x_sc.ptr, down_w, sc.h_lat.ptr, m, 768, 3072, st, "moe_down")?;
+                }
                 ck(v100_sm70_ml5_mxfp4_latent_moe_ws_f16(
                     sc.h_lat.ptr, mc.exp_w1.as_u8(), mc.exp_sc1.as_u8(), mc.exp_w2.as_u8(), mc.exp_sc2.as_u8(),
                     sc.topk_ids.as_i32_mut(), sc.topk_wts.as_f32(), sc.moe_mid.ptr, routed_dst,
                     m, 10, e_start, 128, 768, 4096, cfg.clamped_relu2_scale,
                     sc.moe_ws.ptr, sc.moe_ws.bytes, st,
                 ), "moe_mxfp4")?;
-                ck(v100_sm70_ml5_f16_gemv_crelu2_f16(
-                    sc.x_ffn.ptr, mc.shared_w1.ptr, sc.dense_act.ptr, m, 1024, 3072, cfg.clamped_relu2_scale, st,
-                ), "sh_w1_act")?;
+                if m <= 4 {
+                    ck(v100_sm70_ml5_f16_gemv_crelu2_f16(
+                        sc.x_ffn.ptr, mc.shared_w1.ptr, sc.dense_act.ptr, m, 1024, 3072, cfg.clamped_relu2_scale, st,
+                    ), "sh_w1_act")?;
+                } else {
+                    ml5_linear_f16(sc.x_ffn.ptr, mc.shared_w1.ptr, sc.dense_h.ptr, m, 1024, 3072, st, "sh_w1")?;
+                    ck(v100_sm70_ml5_clamped_relu2_f16(sc.dense_h.ptr, sc.dense_act.ptr, (m as i64) * 1024, cfg.clamped_relu2_scale, st), "sh_act")?;
+                }
                 ml5_linear_f16(sc.dense_act.ptr, mc.shared_w2.ptr, shared_dst, m, 3072, 1024, st, "sh_w2")?;
             }
-            do_allreduce_f16(bus, sc, rank, 0, sc.moe_ar_pack.ptr, m_u * 3840, st, ar)?;
+            do_allreduce_f16(bus, sc, rank, 2, sc.moe_ar_pack.ptr, m_u * 3840, st, ar)?;
             unsafe {
                 ck(v100_sm70_ds41_rmsnorm_f16(routed_dst, mc.routed_norm.ptr, sc.moe_lat_norm.ptr, m, 768, cfg.norm_eps, st), "moe_rnorm")?;
                 ml5_linear_f16(sc.moe_lat_norm.ptr, mc.up_proj.ptr, sc.routed_out.ptr, m, 3072, 768, st, "moe_up")?;
@@ -2532,7 +2936,7 @@ mod cuda_impl {
             }
             ml5_linear_f16(sc.dense_act.ptr, mc.shared_w2.ptr, sc.shared_out.ptr, m, 3072, 1024, st, "sh_w2")?;
         }
-        do_allreduce_f16(bus, sc, rank, 0, sc.shared_out.ptr, m_u * 3072, st, ar)?;
+        do_allreduce_f16(bus, sc, rank, 3, sc.shared_out.ptr, m_u * 3072, st, ar)?;
         if emit_sum {
             unsafe {
                 ck(v100_sm70_ds41_add_f16(sc.routed_out.ptr, sc.shared_out.ptr, sc.u_ffn.ptr, (m as i64) * 3072, st), "moe_add_sh")?;
@@ -2652,7 +3056,7 @@ mod cuda_impl {
             ck(v100_sm70_ds41_rmsnorm_f16(sc.mtp_res.ptr, mtp.sc_norm.ptr, sc.x_sc.ptr, m, 3072, cfg.norm_eps, st), "mtp_sc_norm")?;
             ck(v100_sm70_ds41_rmsnorm_f16(sc.mtp_res.ptr, mtp.att_norm.ptr, sc.x_att.ptr, m, 3072, cfg.norm_eps, st), "mtp_att_norm")?;
         }
-        run_dsa_core(&mtp.attn, sc, bus, rank, m, pos_start, d_pos_opt, max_seq, st, ar)?;
+        run_dsa_core(&mtp.attn, sc, bus, rank, 0, m, pos_start, d_pos_opt, max_seq, st, ar)?;
         unsafe {
             ck(v100_sm70_ds41_add_f16(sc.mtp_res.ptr, sc.u_att.ptr, sc.mtp_res_tmp.ptr, (m as i64) * 3072, st), "mtp_res_att")?;
             ck(v100_sm70_ds41_rmsnorm_f16(sc.mtp_res_tmp.ptr, mtp.ffn_norm.ptr, sc.x_ffn.ptr, m, 3072, cfg.norm_eps, st), "mtp_ffn_norm")?;
@@ -2764,6 +3168,7 @@ mod cuda_impl {
         rm: &RankModel,
         cfg: &NemoChonkConfig,
         bus: &SharedPeerBus,
+        slot: usize,
         m: usize,
         pos_start: usize,
         d_pos_opt: Option<*const i32>,
@@ -2799,7 +3204,7 @@ mod cuda_impl {
                 }
                 LayerDev::GdpOnly(g) => {
                     unsafe { ck(v100_sm70_ml5_wide_read_rmsnorm_f16(sc.x_state_f32.as_f32(), g.att_conn.read_logit.as_f32(), g.att_norm.ptr, sc.x_att.ptr, mi, 3072, cfg.norm_eps, st), "gdp_read")?; }
-                    run_gdp_block(g, sc, bus, rm.rank, mi, cfg.norm_eps, save_hist, st, ar)?;
+                    run_gdp_block(g, sc, bus, rm.rank, slot, mi, cfg.norm_eps, save_hist, st, ar)?;
                     unsafe { ck(v100_sm70_ml5_wide_write_f16(sc.x_state_f32.as_f32_mut(), sc.u_att.ptr, g.att_conn.write_logit.as_f32(), g.att_conn.ret_logit.as_f32(), cfg.max_forget, mi, 3072, st), "gdp_write")?; }
                 }
                 LayerDev::GdpMoe(g, lm) => {
@@ -2811,7 +3216,7 @@ mod cuda_impl {
                             mi, 3072, cfg.norm_eps, st,
                         ), "gm_read2")?;
                     }
-                    run_gdp_block(g, sc, bus, rm.rank, mi, cfg.norm_eps, save_hist, st, ar)?;
+                    run_gdp_block(g, sc, bus, rm.rank, slot, mi, cfg.norm_eps, save_hist, st, ar)?;
                     unsafe {
                         ck(v100_sm70_ml5_wide_write_read_rmsnorm_f16(
                             sc.x_state_f32.as_f32_mut(), sc.u_att.ptr,
@@ -2831,7 +3236,7 @@ mod cuda_impl {
                             mi, 3072, cfg.norm_eps, st,
                         ), "dm_read2")?;
                     }
-                    run_dsa_core(&d.core, sc, bus, rm.rank, mi, pos_start as i32, d_pos_opt, rm.max_seq as i32, st, ar)?;
+                    run_dsa_core(&d.core, sc, bus, rm.rank, slot, mi, pos_start as i32, d_pos_opt, rm.max_seq as i32, st, ar)?;
                     unsafe {
                         ck(v100_sm70_ml5_wide_write_read_rmsnorm_f16(
                             sc.x_state_f32.as_f32_mut(), sc.u_att.ptr,
@@ -2851,6 +3256,7 @@ mod cuda_impl {
         rm: &RankModel,
         cfg: &NemoChonkConfig,
         bus: &SharedPeerBus,
+        slot: usize,
         tok_ids: &[i32],
         m: usize,
         pos_start: usize,
@@ -2870,10 +3276,17 @@ mod cuda_impl {
             let _ = prepare_ll8b_base_seq(rm, bus, ar_cnt)?;
             let mut seq_off = 0u32;
             let mut ar = ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 };
-            run_backbone_layers_gpu(rm, cfg, bus, m, pos_start, None, save_hist, &mut ar)
+            run_backbone_layers_gpu(rm, cfg, bus, slot, m, pos_start, None, save_hist, &mut ar)
+        } else if bus.p2p_all_ok {
+            let ar_cnt = backbone_ar_count(&rm.layers);
+            let _ = prepare_p2p_base_seq(rm, bus, ar_cnt * 2)?;
+            let mut seq_off = 0u32;
+            let fixed_ptrs = *bus.fixed_ar_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ar = ArMode::P2pGpu { seq_off: &mut seq_off, d_base_seq: sc.d_p2p_base_seq.ptr as *const u32, fixed_ptrs };
+            run_backbone_layers_gpu(rm, cfg, bus, slot, m, pos_start, None, save_hist, &mut ar)
         } else {
             let mut ar = ArMode::HostSync;
-            run_backbone_layers_gpu(rm, cfg, bus, m, pos_start, None, save_hist, &mut ar)
+            run_backbone_layers_gpu(rm, cfg, bus, slot, m, pos_start, None, save_hist, &mut ar)
         }
     }
 
@@ -2892,7 +3305,7 @@ mod cuda_impl {
             let gopt = ensure_graph_slot(2, rm, bus, |ar_cnt| {
                 let mut seq_off = 0u32;
                 let mut ar = ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 };
-                run_backbone_layers_gpu(rm, cfg, bus, MAX_MTP_VERIFY, 0, Some(sc.d_pos.as_i32()), true, &mut ar)?;
+                run_backbone_layers_gpu(rm, cfg, bus, 0, MAX_MTP_VERIFY, 0, Some(sc.d_pos.as_i32()), true, &mut ar)?;
                 unsafe {
                     ck(v100_sm70_ml5_wide_read_rmsnorm_f16(
                         sc.x_state_f32.as_f32(), rm.readout_logit.as_f32(), rm.final_norm.ptr,
@@ -2925,7 +3338,7 @@ mod cuda_impl {
                 return collect_greedy_batch_winners(rm, bus, MAX_MTP_VERIFY);
             }
         }
-        run_backbone_layers(rm, cfg, bus, tok_ids, m_v, pos_start, true)?;
+        run_backbone_layers(rm, cfg, bus, 0, tok_ids, m_v, pos_start, true)?;
         unsafe {
             ck(v100_sm70_ml5_wide_read_rmsnorm_f16(
                 sc.x_state_f32.as_f32(), rm.readout_logit.as_f32(), rm.final_norm.ptr,
@@ -2945,6 +3358,7 @@ mod cuda_impl {
         rm: &RankModel,
         cfg: &NemoChonkConfig,
         bus: &SharedPeerBus,
+        slot: usize,
         tok_ids: &[i32],
         m: usize,
         pos_start: usize,
@@ -2958,13 +3372,13 @@ mod cuda_impl {
         let sc = &rm.sc;
         let greedy = sampling.temperature <= 0.0;
         let use_full_vocab = !greedy && (sampling.top_k == 0 || sampling.top_k > 64);
-        let can_m1_graph = m == 1 && want_logits && !out_all_h && pos_start + 1 <= DSA_TOPK && rm.graph_enabled && bus.p2p_all_ok;
+        let can_m1_graph = slot == 0 && m == 1 && want_logits && !out_all_h && pos_start + 1 <= DSA_TOPK && rm.graph_enabled && bus.p2p_all_ok;
 
         if can_m1_graph && greedy {
             let gopt = ensure_graph_slot(0, rm, bus, |ar_cnt| {
                 let mut seq_off = 0u32;
                 let mut ar = ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 };
-                run_backbone_layers_gpu(rm, cfg, bus, 1, 0, Some(sc.d_pos.as_i32()), false, &mut ar)?;
+                run_backbone_layers_gpu(rm, cfg, bus, 0, 1, 0, Some(sc.d_pos.as_i32()), false, &mut ar)?;
                 unsafe {
                     ck(v100_sm70_ml5_wide_read_rmsnorm_f16(sc.x_state_f32.as_f32(), rm.readout_logit.as_f32(), rm.final_norm.ptr, sc.h_final.ptr, 1, 3072, cfg.norm_eps, st), "gm1_final")?;
                     ml5_linear_f32out(sc.h_final.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), 1, rm.vocab_local as i32, 3072, st, "gm1_lm")?;
@@ -3000,7 +3414,7 @@ mod cuda_impl {
             let gopt = ensure_graph_slot(1, rm, bus, |ar_cnt| {
                 let mut seq_off = 0u32;
                 let mut ar = ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 };
-                run_backbone_layers_gpu(rm, cfg, bus, 1, 0, Some(sc.d_pos.as_i32()), false, &mut ar)?;
+                run_backbone_layers_gpu(rm, cfg, bus, 0, 1, 0, Some(sc.d_pos.as_i32()), false, &mut ar)?;
                 unsafe {
                     ck(v100_sm70_ml5_wide_read_rmsnorm_f16(sc.x_state_f32.as_f32(), rm.readout_logit.as_f32(), rm.final_norm.ptr, sc.h_final.ptr, 1, 3072, cfg.norm_eps, st), "gs1_final")?;
                     ml5_linear_f32out(sc.h_final.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), 1, rm.vocab_local as i32, 3072, st, "gs1_lm")?;
@@ -3098,7 +3512,7 @@ mod cuda_impl {
             }
         }
 
-        run_backbone_layers(rm, cfg, bus, tok_ids, m, pos_start, false)?;
+        run_backbone_layers(rm, cfg, bus, slot, tok_ids, m, pos_start, false)?;
         if out_all_h {
             unsafe {
                 ck(v100_sm70_ml5_wide_read_rmsnorm_f16(
@@ -3114,15 +3528,24 @@ mod cuda_impl {
             }
         }
         let eager_used_ll8b = m <= MAX_MTP_VERIFY && rm.graph_enabled && bus.p2p_all_ok;
+        let eager_used_p2p = !eager_used_ll8b && bus.p2p_all_ok;
         if !want_logits {
             let mut to_cnt = 0u32;
+            let mut p2p_to = 0u32;
             unsafe {
                 if eager_used_ll8b {
                     ck(v100_sm70_memcpy_d2h(&mut to_cnt as *mut u32 as *mut c_void, sc.d_ll8b_timeouts.ptr, 4, st), "chunk_d2h_to")?;
+                } else if eager_used_p2p {
+                    ck(v100_sm70_memcpy_d2h(&mut p2p_to as *mut u32 as *mut c_void, sc.d_p2p_timeout.ptr, 4, st), "chunk_d2h_p2p_to")?;
                 }
                 ck(v100_sm70_stream_sync(st), "chunk_sync")?;
             }
             if eager_used_ll8b { rm.check_ll8b_timeout_val(to_cnt)?; }
+            if eager_used_p2p && p2p_to != 0 {
+                let msg = format!("rank {} P2pGpu 배리어 타임아웃 (chunk, count={})", rm.rank, p2p_to);
+                bus.sync.fail_engine(msg.clone());
+                return Err(msg);
+            }
             return Ok(None);
         }
         let last_h_ptr = if out_all_h {
@@ -3150,11 +3573,19 @@ mod cuda_impl {
                     let mut to_cnt = 0u32;
                     ck(v100_sm70_memcpy_d2h(ids.as_mut_ptr() as *mut c_void, sc.top64_ids.ptr, k_req * 4, st), "d2h_minp_ids")?;
                     ck(v100_sm70_memcpy_d2h(vals.as_mut_ptr() as *mut c_void, sc.top64_vals.ptr, k_req * 4, st), "d2h_minp_vals")?;
+                    let mut p2p_to = 0u32;
                     if eager_used_ll8b {
                         ck(v100_sm70_memcpy_d2h(&mut to_cnt as *mut u32 as *mut c_void, sc.d_ll8b_timeouts.ptr, 4, st), "d2h_minp_to")?;
+                    } else if eager_used_p2p {
+                        ck(v100_sm70_memcpy_d2h(&mut p2p_to as *mut u32 as *mut c_void, sc.d_p2p_timeout.ptr, 4, st), "d2h_minp_p2p_to")?;
                     }
                     ck(v100_sm70_stream_sync(st), "sync_minp_topk64")?;
                     if eager_used_ll8b { rm.check_ll8b_timeout_val(to_cnt)?; }
+                    if eager_used_p2p && p2p_to != 0 {
+                        let msg = format!("rank {} P2pGpu 배리어 타임아웃 (minp, count={})", rm.rank, p2p_to);
+                        bus.sync.fail_engine(msg.clone());
+                        return Err(msg);
+                    }
                     for i in 0..k_req {
                         let gid = if ids[i] >= 0 { ids[i] + rm.vocab_start as i32 } else { -1 };
                         local_top64.push((gid, vals[i]));
@@ -3189,10 +3620,18 @@ mod cuda_impl {
             let mut to_cnt = 0u32;
             unsafe {
                 ck(v100_sm70_memcpy_d2h(shard.as_mut_ptr() as *mut c_void, sc.logits_f32.ptr, rm.vocab_local * 4, st), "d2h_full_logits")?;
+                let mut p2p_to = 0u32;
                 if eager_used_ll8b {
                     ck(v100_sm70_memcpy_d2h(&mut to_cnt as *mut u32 as *mut c_void, sc.d_ll8b_timeouts.ptr, 4, st), "d2h_full_to")?;
+                } else if eager_used_p2p {
+                    ck(v100_sm70_memcpy_d2h(&mut p2p_to as *mut u32 as *mut c_void, sc.d_p2p_timeout.ptr, 4, st), "d2h_full_p2p_to")?;
                 }
                 ck(v100_sm70_stream_sync(st), "sync_full_logits")?;
+                if eager_used_p2p && p2p_to != 0 {
+                    let msg = format!("rank {} P2pGpu 배리어 타임아웃 (full, count={})", rm.rank, p2p_to);
+                    bus.sync.fail_engine(msg.clone());
+                    return Err(msg);
+                }
             }
             if eager_used_ll8b { rm.check_ll8b_timeout_val(to_cnt)?; }
             { bus.full_shards.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = shard; }
@@ -3240,7 +3679,14 @@ mod cuda_impl {
                 }
             }
         }
-        if eager_used_ll8b { rm.check_ll8b_timeout_val(to_cnt)?; }
+        if eager_used_ll8b {
+            rm.check_ll8b_timeout_val(to_cnt)?;
+        } else if eager_used_p2p {
+            if let Err(e) = rm.check_p2p_timeout() {
+                bus.sync.fail_engine(e.clone());
+                return Err(e);
+            }
+        }
         { bus.cands.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = local_cands; }
         bus.sync.step_barrier()?;
         if rm.rank == 0 {
@@ -3262,6 +3708,558 @@ mod cuda_impl {
         }
         bus.sync.step_barrier()?;
         Ok(Some(*bus.next_token.lock().unwrap_or_else(|e| e.into_inner())))
+    }
+
+    fn run_gdp_block_batch(
+        g: &GdpAttnDev,
+        sc: &RankScratch,
+        bus: &SharedPeerBus,
+        rank: usize,
+        b: i32,
+        max_slots: i32,
+        eps: f32,
+        st: *mut c_void,
+        ar: &mut ArMode<'_>,
+    ) -> Result<(), String> {
+        let q_scale = 1.0f32 / (128.0f32).sqrt();
+        unsafe {
+            ml5_linear_f16(sc.x_att.ptr, g.w_all.ptr, sc.gdp_proj.ptr, b, 4632, 3072, st, "gdp_b_wall")?;
+            ck(v100_sm70_ml5_gdp_conv3_silu_batch_f16(
+                sc.gdp_proj.ptr,
+                g.q_conv_w.ptr, g.q_conv_st.ptr, sc.q_conv.ptr,
+                g.k_conv_w.ptr, g.k_conv_st.ptr, sc.k_conv.ptr,
+                g.v_conv_w.ptr, g.v_conv_st.ptr, sc.v_conv.ptr,
+                sc.beta_raw.ptr, sc.decay_raw.ptr, sc.gate_raw.ptr,
+                sc.d_batch_slots.as_i32(), b, 6, max_slots, st,
+            ), "gdp_b_conv3")?;
+            ck(v100_sm70_ml5_gdp_rank3_batch_f16(
+                sc.q_conv.ptr, sc.k_conv.ptr, sc.v_conv.ptr,
+                sc.beta_raw.ptr, sc.decay_raw.ptr, g.a_log.ptr, g.dt_bias.ptr,
+                g.gdp_state.as_f32_mut(), sc.gdp_o.ptr,
+                sc.d_batch_slots.as_i32(), b, 6, max_slots, q_scale, 1e-6f32, st,
+            ), "gdp_b_rank3")?;
+            ck(v100_sm70_ml5_gdp_rmsnorm_gated64_f16(sc.gdp_o.ptr, sc.gate_raw.ptr, g.o_norm.ptr, sc.gdp_og.ptr, b, 6, eps, st), "gdp_b_onorm")?;
+            ml5_linear_f16(sc.gdp_og.ptr, g.wo.ptr, sc.u_att.ptr, b, 3072, 384, st, "gdp_b_wo")?;
+        }
+        do_allreduce_f16(bus, sc, rank, 0, sc.u_att.ptr, (b as usize) * 3072, st, ar)
+    }
+
+    fn run_dsa_core_batch(
+        d: &DsaCoreDev,
+        sc: &RankScratch,
+        bus: &SharedPeerBus,
+        rank: usize,
+        slot_ids: &[i32],
+        positions: &[i32],
+        max_seq: usize,
+        max_slots: usize,
+        st: *mut c_void,
+        ar: &mut ArMode<'_>,
+    ) -> Result<(), String> {
+        let b_u = slot_ids.len();
+        let b = b_u as i32;
+        let sm_scale = 1.0f32 / (256.0f32).sqrt();
+        let want_idx = max_seq > DSA_TOPK;
+        let idx_d = if want_idx { DSA_IDX_DIM as i32 } else { 0 };
+        let n_proj = 1024 + 256 + 256 + idx_d;
+        let any_sparse = positions.iter().any(|&p| (p as usize) + 1 > DSA_TOPK);
+        unsafe {
+            ml5_linear_f16(sc.x_att.ptr, d.w_qkv_idx.ptr, sc.dsa_qkv.ptr, b, n_proj, 3072, st, "dsa_b_qkv")?;
+            let idx_out = if want_idx { sc.idx_k_raw.ptr } else { std::ptr::null_mut() };
+            ck(v100_sm70_ml5_dsa_split_qkv_f16(
+                sc.dsa_qkv.ptr, sc.dsa_q.ptr, sc.dsa_k.ptr, sc.dsa_v.ptr, idx_out,
+                b, 1024, 256, 256, idx_d, st,
+            ), "dsa_b_split")?;
+            if want_idx {
+                ck(v100_sm70_ml5_layernorm_f16(sc.idx_k_raw.ptr, d.idx_k_ln_w.ptr, d.idx_k_ln_b.ptr, sc.idx_k.ptr, b, DSA_IDX_DIM as i32, 1e-6f32, st), "dsa_b_knorm")?;
+                ck(v100_sm70_ml5_fp4_pack_e8m0_batch_f16(
+                    sc.idx_k.ptr, d.ik_fp4.as_u8_mut(), d.ik_sc.as_u8_mut(),
+                    sc.d_batch_slots.as_i32(), sc.d_batch_pos.as_i32(),
+                    b, DSA_IDX_DIM as i32, max_seq as i32, max_slots as i32, st,
+                ), "dsa_b_fppack")?;
+            }
+            let skip_gt = if any_sparse { DSA_TOPK as i32 } else { 0 };
+            ck(v100_sm70_ml5_mqa_nope_batch_f16(
+                sc.dsa_q.ptr, sc.dsa_k.ptr, sc.dsa_v.ptr,
+                d.k_cache.ptr, d.v_cache.ptr, sc.dsa_o.ptr,
+                sc.d_batch_slots.as_i32(), sc.d_batch_pos.as_i32(),
+                b, max_seq as i32, max_slots as i32, 4, 256, sm_scale, skip_gt, st,
+            ), "dsa_b_mqa")?;
+            if any_sparse {
+                ck(v100_sm70_ml5_layernorm_f16(sc.x_att.ptr, d.idx_q_in_w.ptr, d.idx_q_in_b.ptr, sc.idx_qin.ptr, b, 3072, 1e-6f32, st), "dsa_bs_qin")?;
+                ml5_linear_f16(sc.idx_qin.ptr, d.idx_wq_b.ptr, sc.idx_q.ptr, b, (DSA_IDX_HEADS * DSA_IDX_DIM) as i32, 3072, st, "dsa_bs_wqb")?;
+                ck(v100_sm70_ds41_f16_gemv_f32out(sc.x_att.ptr, d.idx_weights_proj.ptr, sc.idx_w.as_f32_mut(), b, DSA_IDX_HEADS as i32, 3072, DSA_IDX_W_SCALE, st), "dsa_bs_wproj")?;
+                let mut host_scores = sc.idx_host_scores.borrow_mut();
+                let mut host_sel = sc.idx_host_sel.borrow_mut();
+                if host_sel.len() < DSA_TOPK { host_sel.resize(DSA_TOPK, -1); }
+                for i in 0..b_u {
+                    let pos_u = positions[i] as usize;
+                    let total_kv = pos_u + 1;
+                    if total_kv <= DSA_TOPK { continue; }
+                    let sl = slot_ids[i] as usize;
+                    if host_scores.len() < total_kv { host_scores.resize(total_kv, 0.0); }
+                    let iq_ptr = (sc.idx_q.ptr as *const u8).add(i * DSA_IDX_HEADS * DSA_IDX_DIM * 2) as *const c_void;
+                    let iw_ptr = sc.idx_w.as_f32().add(i * DSA_IDX_HEADS);
+                    let ik_fp4_slot = d.ik_fp4.as_u8().add(sl * max_seq * (DSA_IDX_DIM / 2));
+                    let ik_sc_slot = d.ik_sc.as_u8().add(sl * max_seq * (DSA_IDX_DIM / 32));
+                    ck(v100_sm70_ds41_csa2_indexer_score_f16(
+                        iq_ptr, iw_ptr, ik_fp4_slot, ik_sc_slot,
+                        sc.idx_scores.as_f32_mut(), 1,
+                        DSA_IDX_HEADS as i32, DSA_IDX_DIM as i32, 0, total_kv as i32, st,
+                    ), "dsa_bs_score")?;
+                    ck(v100_sm70_memcpy_d2h(host_scores.as_mut_ptr() as *mut c_void, sc.idx_scores.ptr, total_kv * 4, st), "dsa_bs_d2h")?;
+                    ck(v100_sm70_stream_sync(st), "dsa_bs_sync")?;
+                    select_dsa_topk_causal(&host_scores[..total_kv], total_kv, pos_u, 1, max_seq, DSA_TOPK, &mut host_sel[..DSA_TOPK]);
+                    ck(v100_sm70_memcpy_h2d(sc.idx_sel.ptr, host_sel.as_ptr() as *const c_void, DSA_TOPK * 4, st), "dsa_bs_h2d")?;
+                    let q_i = (sc.dsa_q.ptr as *const u8).add(i * 1024 * 2) as *const c_void;
+                    let k_i = (sc.dsa_k.ptr as *const u8).add(i * 256 * 2) as *const c_void;
+                    let v_i = (sc.dsa_v.ptr as *const u8).add(i * 256 * 2) as *const c_void;
+                    let o_i = (sc.dsa_o.ptr as *mut u8).add(i * 1024 * 2) as *mut c_void;
+                    let kc_s = (d.k_cache.ptr as *mut u8).add(sl * max_seq * 256 * 2) as *mut c_void;
+                    let vc_s = (d.v_cache.ptr as *mut u8).add(sl * max_seq * 256 * 2) as *mut c_void;
+                    ck(v100_sm70_ml5_mqa_nope_sparse_f16(
+                        q_i, k_i, v_i, kc_s, vc_s, sc.idx_sel.as_i32(), o_i,
+                        1, pos_u as i32, max_seq as i32, DSA_TOPK as i32, 4, 256, sm_scale, st,
+                    ), "dsa_bs_mqa")?;
+                }
+            }
+            ml5_linear_f16(sc.dsa_o.ptr, d.wo.ptr, sc.u_att.ptr, b, 3072, 1024, st, "dsa_b_wo")?;
+        }
+        do_allreduce_f16(bus, sc, rank, 0, sc.u_att.ptr, b_u * 3072, st, ar)
+    }
+
+    /// Lossless batched sampling or greedy selection from sc.logits_f32 [b, vocab_local].
+    fn sample_batch_from_logits(
+        rm: &RankModel,
+        bus: &SharedPeerBus,
+        b: usize,
+        samplings: &[SamplingParams],
+        min_ps: &[f32],
+        rngs: &mut [u64],
+    ) -> Result<Vec<i32>, String> {
+        let st = rm.stream.raw;
+        let sc = &rm.sc;
+        let all_greedy = samplings.iter().all(|s| s.temperature <= 0.0);
+        if all_greedy {
+            let mut ids = vec![0i32; b];
+            let mut vals = vec![f32::NEG_INFINITY; b];
+            unsafe {
+                ck(v100_sm70_mg_argmax_batch_f32(sc.logits_f32.as_f32(), b as i32, rm.vocab_local as i32, sc.top64_ids.as_i32_mut(), sc.top64_vals.as_f32_mut(), st), "b_argmax")?;
+                ck(v100_sm70_memcpy_d2h(ids.as_mut_ptr() as *mut c_void, sc.top64_ids.ptr, b * 4, st), "b_arg_id")?;
+                ck(v100_sm70_memcpy_d2h(vals.as_mut_ptr() as *mut c_void, sc.top64_vals.ptr, b * 4, st), "b_arg_val")?;
+                ck(v100_sm70_stream_sync(st), "b_arg_sync")?;
+            }
+            let mut pairs = Vec::with_capacity(b);
+            for i in 0..b {
+                pairs.push((ids[i] + rm.vocab_start as i32, vals[i]));
+            }
+            { bus.cands.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = pairs; }
+            bus.sync.step_barrier()?;
+            if rm.rank == 0 {
+                let all_r = bus.cands.lock().unwrap_or_else(|e| e.into_inner());
+                let mut winners = Vec::with_capacity(b);
+                for i in 0..b {
+                    let mut best = (NEMOCHONK_EOS_ID, f32::NEG_INFINITY);
+                    let mut has = false;
+                    for r in 0..4usize {
+                        if let Some(&(id, v)) = all_r[r].get(i) {
+                            if !v.is_nan() && (!has || v > best.1 || (v == best.1 && id < best.0)) {
+                                best = (id, v);
+                                has = true;
+                            }
+                        }
+                    }
+                    winners.push(best.0);
+                }
+                *bus.batch_tokens.lock().unwrap_or_else(|e| e.into_inner()) = winners;
+            }
+            bus.sync.step_barrier()?;
+            return Ok(bus.batch_tokens.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        }
+        // Mixed / sampling batch: GPU top64 per row, lossless full-vocab fallback only for flat full-vocab rows
+        let k_req = rm.vocab_local.min(64);
+        let mut ids_all = vec![0i32; b * k_req];
+        let mut vals_all = vec![f32::NEG_INFINITY; b * k_req];
+        unsafe {
+            for i in 0..b {
+                let row_l = sc.logits_f32.as_f32().add(i * rm.vocab_local);
+                let row_i = sc.top64_ids.as_i32_mut().add(i * k_req);
+                let row_v = sc.top64_vals.as_f32_mut().add(i * k_req);
+                if samplings[i].temperature <= 0.0 {
+                    ck(v100_sm70_ml5_argmax_f32(row_l, rm.vocab_local as i32, row_i, row_v, st), "bm_arg")?;
+                } else {
+                    ck(v100_sm70_ml5_topk64_f32(row_l, rm.vocab_local as i32, k_req as i32, row_i, row_v, st), "bm_tk64")?;
+                }
+            }
+            ck(v100_sm70_memcpy_d2h(ids_all.as_mut_ptr() as *mut c_void, sc.top64_ids.ptr, b * k_req * 4, st), "bm_d2h_i")?;
+            ck(v100_sm70_memcpy_d2h(vals_all.as_mut_ptr() as *mut c_void, sc.top64_vals.ptr, b * k_req * 4, st), "bm_d2h_v")?;
+            ck(v100_sm70_stream_sync(st), "bm_sync")?;
+        }
+        let mut per_row: Vec<Vec<(i32, f32)>> = Vec::with_capacity(b);
+        for i in 0..b {
+            if samplings[i].temperature <= 0.0 {
+                let id0 = ids_all[i * k_req];
+                let v0 = vals_all[i * k_req];
+                per_row.push(vec![(if id0 >= 0 { id0 + rm.vocab_start as i32 } else { -1 }, v0)]);
+            } else {
+                let mut v = Vec::with_capacity(k_req);
+                for j in 0..k_req {
+                    let id = ids_all[i * k_req + j];
+                    let val = vals_all[i * k_req + j];
+                    v.push((if id >= 0 { id + rm.vocab_start as i32 } else { -1 }, val));
+                }
+                per_row.push(v);
+            }
+        }
+        { bus.slot_cands.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = per_row; }
+        bus.sync.step_barrier()?;
+        let mut need_full_rows: Vec<usize> = Vec::new();
+        {
+            let all_r = bus.slot_cands.lock().unwrap_or_else(|e| e.into_inner());
+            for i in 0..b {
+                let sp = &samplings[i];
+                let mp = min_ps[i];
+                let use_full = sp.temperature > 0.0 && (sp.top_k == 0 || sp.top_k > 64);
+                if use_full {
+                    let shards_i: Vec<Vec<(i32, f32)>> = (0..4).map(|r| all_r[r][i].clone()).collect();
+                    let covered = mp > 0.0 && mp.is_finite() && sp.temperature.is_finite()
+                        && nemochonk_min_p_top64_covers(&shards_i, rm.vocab_local, sp.temperature, mp).is_some();
+                    if !covered {
+                        need_full_rows.push(i);
+                    }
+                }
+            }
+        }
+        let mut winners = if rm.rank == 0 { vec![NEMOCHONK_EOS_ID; b] } else { Vec::new() };
+        if rm.rank == 0 {
+            let all_r = bus.slot_cands.lock().unwrap_or_else(|e| e.into_inner());
+            for i in 0..b {
+                if need_full_rows.contains(&i) { continue; }
+                let sp = &samplings[i];
+                let mp = min_ps[i];
+                if sp.temperature <= 0.0 {
+                    let mut best = (NEMOCHONK_EOS_ID, f32::NEG_INFINITY);
+                    let mut has = false;
+                    for r in 0..4usize {
+                        if let Some(&(id, v)) = all_r[r][i].first() {
+                            if id >= 0 && !v.is_nan() && (!has || v > best.1 || (v == best.1 && id < best.0)) {
+                                best = (id, v);
+                                has = true;
+                            }
+                        }
+                    }
+                    winners[i] = best.0;
+                } else if sp.top_k == 0 || sp.top_k > 64 {
+                    let shards_i: Vec<Vec<(i32, f32)>> = (0..4).map(|r| all_r[r][i].clone()).collect();
+                    let min_logit = nemochonk_min_p_top64_covers(&shards_i, rm.vocab_local, sp.temperature, mp).unwrap();
+                    winners[i] = sample_from_top64_with_min_p(&shards_i, sp, min_logit, &mut rngs[i]);
+                } else {
+                    let mut all = Vec::with_capacity(256);
+                    for r in 0..4usize {
+                        for &(id, val) in &all_r[r][i] {
+                            if id >= 0 { all.push((id, val)); }
+                        }
+                    }
+                    all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    if sp.top_k > 0 && all.len() > sp.top_k { all.truncate(sp.top_k); }
+                    let filt = apply_min_p_filter(&all, sp.temperature, mp);
+                    winners[i] = sample_from_candidates(&filt, sp, &mut rngs[i]);
+                }
+            }
+        }
+        for &row_idx in &need_full_rows {
+            let mut shard = {
+                let mut g = bus.full_shards.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut g[rm.rank])
+            };
+            if shard.len() != rm.vocab_local { shard.resize(rm.vocab_local, 0.0f32); }
+            unsafe {
+                let row_ptr = sc.logits_f32.as_f32().add(row_idx * rm.vocab_local) as *const c_void;
+                ck(v100_sm70_memcpy_d2h(shard.as_mut_ptr() as *mut c_void, row_ptr, rm.vocab_local * 4, st), "bm_full_d2h")?;
+                ck(v100_sm70_stream_sync(st), "bm_full_sync")?;
+            }
+            { bus.full_shards.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = shard; }
+            bus.sync.step_barrier()?;
+            if rm.rank == 0 {
+                let shards = bus.full_shards.lock().unwrap_or_else(|e| e.into_inner());
+                let mut full = Vec::with_capacity(rm.vocab_local * 4);
+                for sh in shards.iter() { full.extend_from_slice(sh); }
+                winners[row_idx] = sample_from_full_logits(&full, &samplings[row_idx], min_ps[row_idx], &mut rngs[row_idx]);
+            }
+            bus.sync.step_barrier()?;
+        }
+        if rm.rank == 0 {
+            *bus.batch_tokens.lock().unwrap_or_else(|e| e.into_inner()) = winners;
+            *bus.batch_rngs.lock().unwrap_or_else(|e| e.into_inner()) = rngs.to_vec();
+        }
+        bus.sync.step_barrier()?;
+        let out_rngs = bus.batch_rngs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if out_rngs.len() == rngs.len() { rngs.copy_from_slice(&out_rngs); }
+        Ok(bus.batch_tokens.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// Lossless T>0 MTP-3 target verification for M = 1 + n_d (deterministic draft -> exact target marginal).
+    fn forward_verify_sampling_mtp(
+        rm: &RankModel,
+        cfg: &NemoChonkConfig,
+        bus: &SharedPeerBus,
+        tok_ids: &[i32],
+        drafts: &[i32],
+        pos_start: usize,
+        sampling: &SamplingParams,
+        min_p: f32,
+        rng: &mut u64,
+    ) -> Result<(usize, i32), String> {
+        let m_v = tok_ids.len();
+        let st = rm.stream.raw;
+        let sc = &rm.sc;
+        run_backbone_layers(rm, cfg, bus, 0, tok_ids, m_v, pos_start, true)?;
+        unsafe {
+            ck(v100_sm70_ml5_wide_read_rmsnorm_f16(
+                sc.x_state_f32.as_f32(), rm.readout_logit.as_f32(), rm.final_norm.ptr,
+                sc.h_final.ptr, m_v as i32, 3072, cfg.norm_eps, st,
+            ), "ver_s_final")?;
+            if rm.mtp_pre_norm {
+                ck(v100_sm70_ml5_wide_read_rmsnorm_f16(
+                    sc.x_state_f32.as_f32(), rm.readout_logit.as_f32(), std::ptr::null(),
+                    sc.mtp_raw_h.ptr, m_v as i32, 3072, cfg.norm_eps, st,
+                ), "ver_s_raw")?;
+            }
+            ml5_linear_f32out(sc.h_final.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), m_v as i32, rm.vocab_local as i32, 3072, st, "ver_s_lm")?;
+        }
+        let k_req = rm.vocab_local.min(64);
+        let mut ids_all = vec![0i32; m_v * k_req];
+        let mut vals_all = vec![f32::NEG_INFINITY; m_v * k_req];
+        unsafe {
+            for i in 0..m_v {
+                let row_l = sc.logits_f32.as_f32().add(i * rm.vocab_local);
+                let row_i = sc.top64_ids.as_i32_mut().add(i * k_req);
+                let row_v = sc.top64_vals.as_f32_mut().add(i * k_req);
+                ck(v100_sm70_ml5_topk64_f32(row_l, rm.vocab_local as i32, k_req as i32, row_i, row_v, st), "ver_s_tk64")?;
+            }
+            ck(v100_sm70_memcpy_d2h(ids_all.as_mut_ptr() as *mut c_void, sc.top64_ids.ptr, m_v * k_req * 4, st), "ver_s_d2h_i")?;
+            ck(v100_sm70_memcpy_d2h(vals_all.as_mut_ptr() as *mut c_void, sc.top64_vals.ptr, m_v * k_req * 4, st), "ver_s_d2h_v")?;
+            let used_ll8b = m_v <= MAX_MTP_VERIFY && rm.graph_enabled && bus.p2p_all_ok;
+            let used_p2p = !used_ll8b && bus.p2p_all_ok;
+            let mut to_cnt = 0u32;
+            let mut p2p_to = 0u32;
+            if used_ll8b {
+                ck(v100_sm70_memcpy_d2h(&mut to_cnt as *mut u32 as *mut c_void, sc.d_ll8b_timeouts.ptr, 4, st), "ver_s_to")?;
+            } else if used_p2p {
+                ck(v100_sm70_memcpy_d2h(&mut p2p_to as *mut u32 as *mut c_void, sc.d_p2p_timeout.ptr, 4, st), "ver_s_p2p_to")?;
+            }
+            ck(v100_sm70_stream_sync(st), "ver_s_sync")?;
+            if used_ll8b { rm.check_ll8b_timeout_val(to_cnt)?; }
+            if used_p2p && p2p_to != 0 {
+                let msg = format!("rank {} P2pGpu 배리어 타임아웃 (ver_s, count={})", rm.rank, p2p_to);
+                bus.sync.fail_engine(msg.clone());
+                return Err(msg);
+            }
+        }
+        let mut per_row: Vec<Vec<(i32, f32)>> = Vec::with_capacity(m_v);
+        for i in 0..m_v {
+            let mut v = Vec::with_capacity(k_req);
+            for j in 0..k_req {
+                let id = ids_all[i * k_req + j];
+                v.push((if id >= 0 { id + rm.vocab_start as i32 } else { -1 }, vals_all[i * k_req + j]));
+            }
+            per_row.push(v);
+        }
+        { bus.slot_cands.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = per_row; }
+        bus.sync.step_barrier()?;
+        let use_full = sampling.top_k == 0 || sampling.top_k > 64;
+        let mut need_full_rows: Vec<usize> = Vec::new();
+        if use_full {
+            let all_r = bus.slot_cands.lock().unwrap_or_else(|e| e.into_inner());
+            for i in 0..m_v {
+                let shards_i: Vec<Vec<(i32, f32)>> = (0..4).map(|r| all_r[r][i].clone()).collect();
+                let covered = min_p > 0.0 && min_p.is_finite() && sampling.temperature.is_finite()
+                    && nemochonk_min_p_top64_covers(&shards_i, rm.vocab_local, sampling.temperature, min_p).is_some();
+                if !covered {
+                    need_full_rows.push(i);
+                }
+            }
+        }
+        let mut cands_per_pos: Vec<Vec<(i32, f32)>> = if rm.rank == 0 { vec![Vec::new(); m_v] } else { Vec::new() };
+        if rm.rank == 0 {
+            let all_r = bus.slot_cands.lock().unwrap_or_else(|e| e.into_inner());
+            for i in 0..m_v {
+                if need_full_rows.contains(&i) { continue; }
+                let mut all = Vec::with_capacity(256);
+                for r in 0..4usize {
+                    for &(id, val) in &all_r[r][i] {
+                        if id >= 0 { all.push((id, val)); }
+                    }
+                }
+                cands_per_pos[i] = all;
+            }
+        }
+        for &row_idx in &need_full_rows {
+            let mut shard = {
+                let mut g = bus.full_shards.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut g[rm.rank])
+            };
+            if shard.len() != rm.vocab_local { shard.resize(rm.vocab_local, 0.0f32); }
+            unsafe {
+                let row_ptr = sc.logits_f32.as_f32().add(row_idx * rm.vocab_local) as *const c_void;
+                ck(v100_sm70_memcpy_d2h(shard.as_mut_ptr() as *mut c_void, row_ptr, rm.vocab_local * 4, st), "ver_s_fd2h")?;
+                ck(v100_sm70_stream_sync(st), "ver_s_fsync")?;
+            }
+            { bus.full_shards.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = shard; }
+            bus.sync.step_barrier()?;
+            if rm.rank == 0 {
+                let shards = bus.full_shards.lock().unwrap_or_else(|e| e.into_inner());
+                let mut all = Vec::with_capacity(rm.vocab_local * 4);
+                let mut base = 0i32;
+                for sh in shards.iter() {
+                    for (j, &val) in sh.iter().enumerate() {
+                        if !val.is_nan() {
+                            all.push((base + j as i32, val));
+                        }
+                    }
+                    base += sh.len() as i32;
+                }
+                cands_per_pos[row_idx] = all;
+            }
+            bus.sync.step_barrier()?;
+        }
+        if rm.rank == 0 {
+            let (n_acc, bonus) = crate::muse_glimmer_tp4::verify_deterministic_draft_rejection(
+                drafts, &cands_per_pos, sampling, min_p, NEMOCHONK_EOS_ID, rng,
+            );
+            *bus.mtp_verify_res.lock().unwrap_or_else(|e| e.into_inner()) = (n_acc, bonus);
+        }
+        bus.sync.step_barrier()?;
+        Ok(*bus.mtp_verify_res.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn forward_decode_batch(
+        rm: &RankModel,
+        cfg: &NemoChonkConfig,
+        bus: &SharedPeerBus,
+        slot_ids: &[i32],
+        positions: &[i32],
+        tok_ids: &[i32],
+        samplings: &[SamplingParams],
+        min_ps: &[f32],
+        rngs: &mut [u64],
+    ) -> Result<Vec<i32>, String> {
+        let b = slot_ids.len();
+        let bi = b as i32;
+        let st = rm.stream.raw;
+        let sc = &rm.sc;
+        unsafe {
+            ck(v100_sm70_set_device(rm.dev_id), "bdec_set_dev")?;
+            ck(v100_sm70_memcpy_h2d(sc.d_tok_ids.ptr, tok_ids.as_ptr() as *const c_void, b * 4, st), "bdec_tok_h2d")?;
+            ck(v100_sm70_memcpy_h2d(sc.d_batch_slots.ptr, slot_ids.as_ptr() as *const c_void, b * 4, st), "bdec_sl_h2d")?;
+            ck(v100_sm70_memcpy_h2d(sc.d_batch_pos.ptr, positions.as_ptr() as *const c_void, b * 4, st), "bdec_pos_h2d")?;
+        }
+        if let Some(ref h_emb) = rm.tok_emb_host {
+            upload_host_emb_f16(rm, h_emb, tok_ids, sc.emb_f16.ptr, st)?;
+        }
+        let mut seq_off = 0u32;
+        let fixed_ptrs = *bus.fixed_ar_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+        let use_ll8b = b <= MAX_MTP_VERIFY && rm.graph_enabled && bus.p2p_all_ok;
+        let use_p2p_gpu = !use_ll8b && bus.p2p_all_ok;
+        if use_ll8b {
+            let ar_cnt = backbone_ar_count(&rm.layers);
+            let _ = prepare_ll8b_base_seq(rm, bus, ar_cnt)?;
+        } else if use_p2p_gpu {
+            let ar_cnt = backbone_ar_count(&rm.layers);
+            let _ = prepare_p2p_base_seq(rm, bus, ar_cnt * 2)?;
+        }
+        let mut ar = if use_ll8b {
+            ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 }
+        } else if use_p2p_gpu {
+            ArMode::P2pGpu { seq_off: &mut seq_off, d_base_seq: sc.d_p2p_base_seq.ptr as *const u32, fixed_ptrs }
+        } else {
+            ArMode::HostSync
+        };
+        unsafe {
+            if let Some(ref te) = rm.tok_emb {
+                ck(v100_sm70_ml5_embed_lookup_f16(sc.d_tok_ids.as_i32(), te.ptr, sc.emb_f16.ptr, bi, 3072, rm.vocab_size as i32, st), "bdec_emb")?;
+            }
+            ck(v100_sm70_ml5_wide_init_f16_to_f32(sc.emb_f16.ptr, sc.x_state_f32.as_f32_mut(), bi, 3072, st), "bdec_winit")?;
+        }
+        for layer in &rm.layers {
+            match layer {
+                LayerDev::Dense(d) => {
+                    unsafe {
+                        ck(v100_sm70_ml5_wide_read_rmsnorm_f16(sc.x_state_f32.as_f32(), d.ffn_conn.read_logit.as_f32(), d.ffn_norm.ptr, sc.x_ffn.ptr, bi, 3072, cfg.norm_eps, st), "bd_read")?;
+                        if bi <= 4 {
+                            ck(v100_sm70_ml5_f16_gemv_crelu2_f16(sc.x_ffn.ptr, d.w1.ptr, sc.dense_act.ptr, bi, 3072, 3072, cfg.clamped_relu2_scale, st), "bd_w1a")?;
+                        } else {
+                            ml5_linear_f16(sc.x_ffn.ptr, d.w1.ptr, sc.dense_h.ptr, bi, 3072, 3072, st, "bd_w1")?;
+                            ck(v100_sm70_ml5_clamped_relu2_f16(sc.dense_h.ptr, sc.dense_act.ptr, (b as i64) * 3072, cfg.clamped_relu2_scale, st), "bd_act")?;
+                        }
+                        ml5_linear_f16(sc.dense_act.ptr, d.w2.ptr, sc.u_att.ptr, bi, 3072, 3072, st, "bd_w2")?;
+                    }
+                    do_allreduce_f16(bus, sc, rm.rank, 0, sc.u_att.ptr, b * 3072, st, &mut ar)?;
+                    unsafe {
+                        ck(v100_sm70_ml5_wide_write_f16(sc.x_state_f32.as_f32_mut(), sc.u_att.ptr, d.ffn_conn.write_logit.as_f32(), d.ffn_conn.ret_logit.as_f32(), cfg.max_forget, bi, 3072, st), "bd_write")?;
+                    }
+                }
+                LayerDev::GdpOnly(g) => {
+                    unsafe { ck(v100_sm70_ml5_wide_read_rmsnorm_f16(sc.x_state_f32.as_f32(), g.att_conn.read_logit.as_f32(), g.att_norm.ptr, sc.x_att.ptr, bi, 3072, cfg.norm_eps, st), "bg_read")?; }
+                    run_gdp_block_batch(g, sc, bus, rm.rank, bi, rm.max_slots as i32, cfg.norm_eps, st, &mut ar)?;
+                    unsafe { ck(v100_sm70_ml5_wide_write_f16(sc.x_state_f32.as_f32_mut(), sc.u_att.ptr, g.att_conn.write_logit.as_f32(), g.att_conn.ret_logit.as_f32(), cfg.max_forget, bi, 3072, st), "bg_write")?; }
+                }
+                LayerDev::GdpMoe(g, lm) => {
+                    unsafe {
+                        ck(v100_sm70_ml5_wide_read2_rmsnorm_f16(
+                            sc.x_state_f32.as_f32(),
+                            g.att_conn.read_logit.as_f32(), g.att_norm.ptr, sc.x_att.ptr,
+                            lm.sc_read_logit.as_f32(), lm.sc_norm.ptr, sc.x_sc.ptr,
+                            bi, 3072, cfg.norm_eps, st,
+                        ), "bgm_rd2")?;
+                    }
+                    run_gdp_block_batch(g, sc, bus, rm.rank, bi, rm.max_slots as i32, cfg.norm_eps, st, &mut ar)?;
+                    unsafe {
+                        ck(v100_sm70_ml5_wide_write_read_rmsnorm_f16(
+                            sc.x_state_f32.as_f32_mut(), sc.u_att.ptr,
+                            g.att_conn.write_logit.as_f32(), g.att_conn.ret_logit.as_f32(), cfg.max_forget,
+                            lm.ffn_conn.read_logit.as_f32(), lm.ffn_norm.ptr, sc.x_ffn.ptr,
+                            bi, 3072, cfg.norm_eps, st,
+                        ), "bgm_wrrd")?;
+                    }
+                    run_latent_moe_block(lm, sc, bus, rm.rank, bi, cfg, st, &mut ar)?;
+                }
+                LayerDev::DsaMoe(d, lm) => {
+                    unsafe {
+                        ck(v100_sm70_ml5_wide_read2_rmsnorm_f16(
+                            sc.x_state_f32.as_f32(),
+                            d.att_conn.read_logit.as_f32(), d.att_norm.ptr, sc.x_att.ptr,
+                            lm.sc_read_logit.as_f32(), lm.sc_norm.ptr, sc.x_sc.ptr,
+                            bi, 3072, cfg.norm_eps, st,
+                        ), "bdm_rd2")?;
+                    }
+                    run_dsa_core_batch(&d.core, sc, bus, rm.rank, slot_ids, positions, rm.max_seq, rm.max_slots, st, &mut ar)?;
+                    unsafe {
+                        ck(v100_sm70_ml5_wide_write_read_rmsnorm_f16(
+                            sc.x_state_f32.as_f32_mut(), sc.u_att.ptr,
+                            d.att_conn.write_logit.as_f32(), d.att_conn.ret_logit.as_f32(), cfg.max_forget,
+                            lm.ffn_conn.read_logit.as_f32(), lm.ffn_norm.ptr, sc.x_ffn.ptr,
+                            bi, 3072, cfg.norm_eps, st,
+                        ), "bdm_wrrd")?;
+                    }
+                    run_latent_moe_block(lm, sc, bus, rm.rank, bi, cfg, st, &mut ar)?;
+                }
+            }
+        }
+        unsafe {
+            ck(v100_sm70_ml5_wide_read_rmsnorm_f16(
+                sc.x_state_f32.as_f32(), rm.readout_logit.as_f32(), rm.final_norm.ptr,
+                sc.h_final.ptr, bi, 3072, cfg.norm_eps, st,
+            ), "bdec_final")?;
+            ml5_linear_f32out(sc.h_final.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), bi, rm.vocab_local as i32, 3072, st, "bdec_lm")?;
+        }
+        let toks = sample_batch_from_logits(rm, bus, b, samplings, min_ps, rngs)?;
+        if use_ll8b {
+            if let Err(e) = rm.check_ll8b_timeouts() { bus.sync.fail_engine(e.clone()); return Err(e); }
+        } else if use_p2p_gpu {
+            if let Err(e) = rm.check_p2p_timeout() { bus.sync.fail_engine(e.clone()); return Err(e); }
+        }
+        Ok(toks)
     }
 
     pub enum StreamEv {
@@ -3286,6 +4284,8 @@ mod cuda_impl {
         handles: Vec<JoinHandle<()>>,
         pub tok: Arc<TekkenTokenizer>,
         pub max_seq: usize,
+        pub max_slots: usize,
+        pub has_mtp: bool,
     }
 
     impl Drop for NemoTp4Engine {
@@ -3305,6 +4305,20 @@ mod cuda_impl {
 
         pub fn prefix_metrics(&self) -> NemoPrefixMetrics {
             self.bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).metrics()
+        }
+        pub fn batch_stats(&self) -> (usize, usize, u64) {
+            (
+                self.bus.active_slots.load(Ordering::Relaxed),
+                self.bus.queued_requests.load(Ordering::Relaxed),
+                self.bus.total_requests.load(Ordering::Relaxed),
+            )
+        }
+        pub fn mtp_stats(&self) -> (u64, u64, u64) {
+            (
+                self.bus.mtp_accepted.load(Ordering::Relaxed),
+                self.bus.mtp_proposed.load(Ordering::Relaxed),
+                self.bus.mtp_steps.load(Ordering::Relaxed),
+            )
         }
 
         pub fn start(model_dir: &Path, gpu_ids: [i32; 4], max_seq: usize) -> Result<Self, String> {
@@ -3348,7 +4362,7 @@ mod cuda_impl {
             for i in 0..4 {
                 for j in 0..4 {
                     if i != j {
-                        let rc = unsafe { v100_sm70_enable_peer_access(gpu_ids[i], gpu_ids[j]) };
+                        let rc = unsafe { v100_sm70_mg_p2p_nvlink_ok(gpu_ids[i], gpu_ids[j]) };
                         if rc != 0 {
                             p2p_all_ok = false;
                         }
@@ -3366,9 +4380,9 @@ mod cuda_impl {
             let job_rx_r0 = Arc::new(Mutex::new(Some(job_rx)));
 
             // [P1-01, P1-02] 채널 + Condvar 게이트 기반 데드락-프리 초기화·4랭크 통신모드 합의 및 핸들 회수
-            let (init_tx, init_rx) = std::sync::mpsc::channel::<(usize, Result<bool, String>)>();
+            let (init_tx, init_rx) = std::sync::mpsc::channel::<(usize, Result<(bool, usize, bool), String>)>();
             let (ll8b_tx, ll8b_rx) = std::sync::mpsc::channel::<(usize, Result<(), String>)>();
-            let start_gate: Arc<(Mutex<Option<(bool, bool)>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
+            let start_gate: Arc<(Mutex<Option<(bool, bool, usize)>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
             let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(4);
 
             for rank in 0..4usize {
@@ -3388,7 +4402,7 @@ mod cuda_impl {
                     let mut guard = WorkerPanicGuard { bus: Arc::clone(&bus_c), rank, clean_exit: false };
                     let mut rm = match RankModel::load(&cfg_c, &idx_c, emb_c, rank, dev_id, max_seq) {
                         Ok(m) => {
-                            let _ = itx.send((rank, Ok(m.graph_enabled)));
+                            let _ = itx.send((rank, Ok((m.graph_enabled, m.avail_slots, m.mtp.is_some()))));
                             drop(itx);
                             m
                         }
@@ -3399,14 +4413,13 @@ mod cuda_impl {
                             return;
                         }
                     };
-                    // 메인 스레드에서 4랭크 전원 성공 및 전역 Graph/LL8B 통신 모드 합의 후 실행 허가 대기
-                    let (proceed, agreed_graph) = {
+                    let (proceed, agreed_graph, agreed_slots) = {
                         let (lk, cv) = &*gate;
                         let mut g = lk.lock().unwrap_or_else(|e| e.into_inner());
                         while g.is_none() {
                             g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
                         }
-                        g.unwrap_or((false, false))
+                        g.unwrap_or((false, false, 1))
                     };
                     if !proceed {
                         guard.clean_exit = true;
@@ -3416,7 +4429,6 @@ mod cuda_impl {
                         eprintln!("[NemoChonk TP4] rank {} 전역 합의 반영: graph_enabled {} -> {}", rank, rm.graph_enabled, agreed_graph);
                         rm.graph_enabled = agreed_graph;
                     }
-                    // [P1-2] rm 뒤에 선언 -> 정상/오류/패닉 어떤 종료 경로에서도 4랭크 전원 스트림 정지 합류 후 rm(DevBuf) 해제
                     let mut qguard = WorkerQuiesceGuard {
                         bus: Arc::clone(&bus_c),
                         rank,
@@ -3425,12 +4437,22 @@ mod cuda_impl {
                         clean_exit: false,
                     };
 
-                    // [P2-4] 4랭크 LL8B PTX AllReduce 인박스 포인터 교환·업로드·합의 완료 후 start()에 보고
-                    { bus_c.ll8b_inboxes.lock().unwrap_or_else(|e| e.into_inner())[rank] = rm.sc.d_ll8b_inbox.ptr as u64; }
-                    let ll8b_res: Result<(), String> = bus_c.sync.step_barrier()
-                        .and_then(|_| rm.upload_ll8b_peer_ptrs(&bus_c));
+                    let pool_res = rm.allocate_slot_pools(agreed_slots);
+                    {
+                        bus_c.ll8b_inboxes.lock().unwrap_or_else(|e| e.into_inner())[rank] = rm.sc.d_ll8b_inbox.ptr as u64;
+                        bus_c.p2p_bars.lock().unwrap_or_else(|e| e.into_inner())[rank] = rm.sc.d_p2p_bar.ptr as u64;
+                        let mut fp = bus_c.fixed_ar_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+                        fp[0][rank] = rm.sc.u_att.ptr as usize;
+                        fp[1][rank] = rm.sc.moe_lat_out.ptr as usize;
+                        fp[2][rank] = rm.sc.moe_ar_pack.ptr as usize;
+                        fp[3][rank] = rm.sc.shared_out.ptr as usize;
+                    }
+                    let ll8b_res: Result<(), String> = pool_res
+                        .and_then(|_| bus_c.sync.step_barrier())
+                        .and_then(|_| rm.upload_ll8b_peer_ptrs(&bus_c))
+                        .and_then(|_| rm.upload_p2p_bar_ptrs(&bus_c));
                     if let Err(ref e) = ll8b_res {
-                        bus_c.sync.fail_engine(format!("rank {} LL8B 초기화 실패: {}", rank, e));
+                        bus_c.sync.fail_engine(format!("rank {} 초기화 실패: {}", rank, e));
                     }
                     let agree_res = bus_c.sync.step_barrier();
                     let final_ll8b = ll8b_res.and(agree_res);
@@ -3441,61 +4463,8 @@ mod cuda_impl {
                         guard.clean_exit = true;
                         return;
                     }
-
-                    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ (rank as u64);
-                    loop {
-                        if rank == 0 {
-                            let next = rx_opt.as_ref().unwrap().recv().ok().map(Arc::new);
-                            *sj.lock().unwrap_or_else(|e| e.into_inner()) = next;
-                        }
-                        if bus_c.sync.step_barrier().is_err() {
-                            break;
-                        }
-                        let job = match sj.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-                            Some(j) => j,
-                            None => break,
-                        };
-                        if job.sampling.seed != 0 {
-                            rng = job.sampling.seed ^ 0xA076_1D64_78BD_642Fu64;
-                        }
-                        let run_res = execute_job(&rm, &cfg_c, &idx_c, &tok_c, &bus_c, &job, &mut rng);
-                        if let Err(e) = run_res {
-                            bus_c.sync.abort_job(format!("rank {}: {}", rank, e));
-                        }
-                        match bus_c.sync.end_job_barrier() {
-                            Ok(Some(err_msg)) => {
-                                if rank == 0 {
-                                    let _ = job.tx.send(StreamEv::Error(err_msg));
-                                }
-                                // [P1-2] 4랭크 전원 스트림 정지 확인 후 inbox·timeout·ll8b_seq 일괄 재설정
-                                let sync_res = unsafe {
-                                    ck(v100_sm70_set_device(rm.dev_id), "err_rec_set_dev")
-                                        .and_then(|_| ck(v100_sm70_stream_sync(rm.stream.raw), "err_rec_sync"))
-                                };
-                                if let Err(se) = sync_res {
-                                    bus_c.sync.fail_engine(format!("rank {} 오류 복구 스트림 동기화 실패: {}", rank, se));
-                                    break;
-                                }
-                                if bus_c.sync.step_barrier().is_err() {
-                                    break;
-                                }
-                                if let Err(re) = rm.reset_ll8b_state() {
-                                    bus_c.sync.fail_engine(format!("rank {} LL8B 상태 재설정 실패: {}", rank, re));
-                                    break;
-                                }
-                                if bus_c.sync.step_barrier().is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(fatal) => {
-                                if rank == 0 {
-                                    let _ = job.tx.send(StreamEv::Error(fatal));
-                                }
-                                break;
-                            }
-                        }
-                    }
+                    let _ = sj;
+                    run_continuous_worker(&rm, &cfg_c, &tok_c, &bus_c, rx_opt);
                     qguard.clean_exit = true;
                     guard.clean_exit = true;
                 }) {
@@ -3503,7 +4472,7 @@ mod cuda_impl {
                     Err(e) => {
                         // 이미 생성된 워커들을 안전 종료 후 회수
                         let (lk, cv) = &*start_gate;
-                        *lk.lock().unwrap_or_else(|e| e.into_inner()) = Some((false, false));
+                        *lk.lock().unwrap_or_else(|e| e.into_inner()) = Some((false, false, 1));
                         cv.notify_all();
                         drop(init_tx);
                         drop(ll8b_tx);
@@ -3517,10 +4486,14 @@ mod cuda_impl {
 
             let mut first_err: Option<String> = None;
             let mut rank_graph_flags = [false; 4];
+            let mut min_avail_slots = MAX_BATCH;
+            let mut has_mtp = true;
             for _ in 0..4usize {
                 match init_rx.recv() {
-                    Ok((r, Ok(ge))) => {
+                    Ok((r, Ok((ge, av, mtp_ok)))) => {
                         if r < 4 { rank_graph_flags[r] = ge; }
+                        min_avail_slots = min_avail_slots.min(av);
+                        has_mtp = has_mtp && mtp_ok;
                     }
                     Ok((_r, Err(e))) => {
                         if first_err.is_none() { first_err = Some(e); }
@@ -3535,18 +4508,27 @@ mod cuda_impl {
             }
             if let Some(err) = first_err {
                 let (lk, cv) = &*start_gate;
-                *lk.lock().unwrap_or_else(|e| e.into_inner()) = Some((false, false));
+                *lk.lock().unwrap_or_else(|e| e.into_inner()) = Some((false, false, 1));
                 cv.notify_all();
                 for h in handles { let _ = h.join(); }
                 return Err(err);
             }
             let agreed_graph = rank_graph_flags.iter().all(|&b| b);
             if !agreed_graph && rank_graph_flags.iter().any(|&b| b) {
-                eprintln!("[NemoChonk TP4] 4랭크 비대칭 폴백 감지 ({:?}) -> 전 랭크 Eager(HostSync) 통신 경로 통일", rank_graph_flags);
+                eprintln!("[NemoChonk TP4] 4랭크 비대칭 폴백 감지 ({:?}) -> 전 랭크 Eager 통신 경로 통일", rank_graph_flags);
             }
+            let agreed_slots = match nemochonk_max_slots_from_env() {
+                Some(req) => {
+                    if req > min_avail_slots {
+                        eprintln!("[NemoChonk TP4] LUCY_NEMOCHONK_MAX_SLOTS={} > 가용 VRAM 상한 {} -> {}로 안전 제한", req, min_avail_slots, min_avail_slots);
+                    }
+                    req.min(min_avail_slots).clamp(1, MAX_BATCH)
+                }
+                None => min_avail_slots.clamp(1, MAX_BATCH),
+            };
             {
                 let (lk, cv) = &*start_gate;
-                *lk.lock().unwrap_or_else(|e| e.into_inner()) = Some((true, agreed_graph));
+                *lk.lock().unwrap_or_else(|e| e.into_inner()) = Some((true, agreed_graph, agreed_slots));
                 cv.notify_all();
             }
             // [P2-4] 4랭크 LL8B 인박스 포인터 업로드 및 합의 완료 확인 후에만 start() 성공 반환
@@ -3571,10 +4553,10 @@ mod cuda_impl {
                 return Err(err);
             }
             eprintln!(
-                "[NemoChonk-95B TP4/EP4] 4xGPU {:?} 적재 완료 ({:.1}s | max_seq={})",
-                gpu_ids, t0.elapsed().as_secs_f64(), max_seq
+                "[NemoChonk-95B TP4/EP4] 4xGPU {:?} 적재 완료 ({:.1}s | max_seq={} | max_slots={} | p2p={} | pinned_ar={} | mtp={})",
+                gpu_ids, t0.elapsed().as_secs_f64(), max_seq, agreed_slots, p2p_all_ok, bus.pinned_ar.is_some(), has_mtp
             );
-            Ok(Self { job_tx: Some(job_tx), bus, handles, tok, max_seq })
+            Ok(Self { job_tx: Some(job_tx), bus, handles, tok, max_seq, max_slots: agreed_slots, has_mtp })
         }
 
         pub fn submit(
@@ -3593,22 +4575,95 @@ mod cuda_impl {
             let cancelled = Arc::new(AtomicBool::new(false));
             tx_q.try_send(GenJob { prompt_ids, max_new, sampling, min_p, stop, cancelled: Arc::clone(&cancelled), tx })
                 .map_err(|e| match e {
-                    std::sync::mpsc::TrySendError::Full(_) => "추론 대기열이 가득 찼습니다 (최대 32건)".to_string(),
+                    std::sync::mpsc::TrySendError::Full(_) => format!("추론 대기열이 가득 찼습니다 (최대 {}건)", MAX_QUEUE_DEPTH),
                     std::sync::mpsc::TrySendError::Disconnected(_) => "추론 워커가 종료되었습니다".to_string(),
                 })?;
             Ok((rx, cancelled))
         }
     }
 
-    fn execute_job(
+    struct ActiveSlot {
+        job: Arc<GenJob>,
+        total_pf: usize,
+        prefill_ms: u64,
+        t_dec: Instant,
+        pos: usize,
+        next_tok: i32,
+        max_steps: usize,
+        gen_count: usize,
+        spec_steps: usize,
+        spec_emitted_tokens: usize,
+        finish_reason: &'static str,
+        pending_bytes: Vec<u8>,
+        stop_matcher: NemoStopMatcher,
+        rng: u64,
+        mtp_valid: bool,
+    }
+
+    impl ActiveSlot {
+        fn emit_tokens(&mut self, tok: &TekkenTokenizer, toks: &[i32]) -> bool {
+            for &tid in toks {
+                if tid == NEMOCHONK_EOS_ID || self.job.cancelled.load(Ordering::Acquire) {
+                    self.finish_reason = "stop";
+                    return true;
+                }
+                let piece = tok.decode_token_incremental(tid, &mut self.pending_bytes, true);
+                let (emit, hit) = self.stop_matcher.push(&piece);
+                if !emit.is_empty() || tid == NEMOCHONK_THINK_START_ID || tid == NEMOCHONK_THINK_END_ID {
+                    if self.job.tx.send(StreamEv::Token { id: tid, text: emit }).is_err() {
+                        self.job.cancelled.store(true, Ordering::Release);
+                        self.finish_reason = "stop";
+                        return true;
+                    }
+                }
+                self.gen_count += 1;
+                if hit {
+                    self.finish_reason = "stop";
+                    return true;
+                }
+                if self.gen_count >= self.max_steps {
+                    self.finish_reason = "length";
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn finish_and_send_done(&mut self) {
+            if !self.job.cancelled.load(Ordering::Acquire) {
+                let tail_utf8 = TekkenTokenizer::flush_incremental_utf8(&mut self.pending_bytes);
+                if !tail_utf8.is_empty() {
+                    let (emit, _hit) = self.stop_matcher.push(&tail_utf8);
+                    if !emit.is_empty() {
+                        let _ = self.job.tx.send(StreamEv::Token { id: -1, text: emit });
+                    }
+                }
+                let tail_stop = self.stop_matcher.flush();
+                if !tail_stop.is_empty() {
+                    let _ = self.job.tx.send(StreamEv::Token { id: -1, text: tail_stop });
+                }
+                let _ = self.job.tx.send(StreamEv::Done {
+                    finish_reason: self.finish_reason,
+                    prompt_tokens: self.total_pf,
+                    completion_tokens: self.gen_count,
+                    prefill_ms: self.prefill_ms,
+                    decode_ms: self.t_dec.elapsed().as_millis() as u64,
+                    spec_steps: self.spec_steps,
+                    spec_emitted_tokens: self.spec_emitted_tokens,
+                });
+            }
+        }
+    }
+
+    fn prefill_job_in_slot(
         rm: &RankModel,
         cfg: &NemoChonkConfig,
-        _idx: &NemoChonkWeightsIndex,
-        tok: &TekkenTokenizer,
         bus: &SharedPeerBus,
+        slot: usize,
         job: &GenJob,
+        use_mtp: bool,
         rng: &mut u64,
-    ) -> Result<(), String> {
+    ) -> Result<(bool, i32, u64), String> {
         if job.prompt_ids.is_empty() {
             return Err("프롬프트 토큰이 비어 있습니다".to_string());
         }
@@ -3620,15 +4675,7 @@ mod cuda_impl {
                 return Err(format!("토큰 ID 범위 초과: {} (vocab={})", tid, cfg.vocab_size));
             }
         }
-        let t_pf = Instant::now();
-        let total_pf = job.prompt_ids.len();
-        let use_mtp = rm.mtp.is_some() && job.sampling.temperature <= 0.0 && cfg.mtp_depth > 0;
-
-        // RAII cleanup: ensure transient SharedPeerBus prefix snapshot buffers never stay pinned on error/cancel/unwind
-        struct PrefixBusCleanupGuard<'a> {
-            rank: usize,
-            bus: &'a SharedPeerBus,
-        }
+        struct PrefixBusCleanupGuard<'a> { rank: usize, bus: &'a SharedPeerBus }
         impl Drop for PrefixBusCleanupGuard<'_> {
             fn drop(&mut self) {
                 if self.rank == 0 {
@@ -3636,26 +4683,25 @@ mod cuda_impl {
                     *self.bus.prefix_save_flag.lock().unwrap_or_else(|e| e.into_inner()) = false;
                     *self.bus.prefix_save_dsa.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
                 }
-                {
-                    let mut gdps = self.bus.prefix_save_gdp.lock().unwrap_or_else(|e| e.into_inner());
-                    gdps[self.rank] = Vec::new();
-                }
+                self.bus.prefix_save_gdp.lock().unwrap_or_else(|e| e.into_inner())[self.rank] = Vec::new();
             }
         }
-        let _prefix_bus_guard = PrefixBusCleanupGuard { rank: rm.rank, bus };
+        let _pguard = PrefixBusCleanupGuard { rank: rm.rank, bus };
+        let t_pf = Instant::now();
+        let total_pf = job.prompt_ids.len();
+        let eff_mtp = use_mtp && slot == 0 && rm.mtp.is_some() && cfg.mtp_depth > 0;
 
-        // Multi-Turn Prefix State Snapshot: lookup longest prefix < total_pf on rank 0, parallel H2D restore on 4 ranks
         if rm.rank == 0 {
-            let found = bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).lookup_longest(&job.prompt_ids, use_mtp);
+            let found = bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).lookup_longest(&job.prompt_ids, eff_mtp);
             *bus.prefix_restore.lock().unwrap_or_else(|e| e.into_inner()) = found;
         }
         bus.sync.step_barrier()?;
         let restore_entry = bus.prefix_restore.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut pos = if let Some(ref entry) = restore_entry {
-            rm.restore_prefix_rank_state(entry, use_mtp)?;
+            rm.restore_prefix_rank_state(slot, entry, eff_mtp)?;
             entry.tokens.len()
         } else {
-            rm.reset_sequence_state()?;
+            rm.reset_slot_state(slot)?;
             0usize
         };
         bus.sync.step_barrier()?;
@@ -3673,20 +4719,19 @@ mod cuda_impl {
             let cancel_flag = bus.stop_state.lock().unwrap_or_else(|e| e.into_inner()).0 == -2;
             bus.sync.step_barrier()?;
             if cancel_flag {
-                return Ok(());
+                return Ok((true, NEMOCHONK_EOS_ID, t_pf.elapsed().as_millis() as u64));
             }
             let chunk_len = (total_pf - pos).min(MAX_PREFILL_CHUNK);
             let pos_after = pos + chunk_len;
             let want_logits = pos_after == total_pf;
             let chunk_toks = &job.prompt_ids[pos..pos_after];
-            if let Some(t) = forward_chunk(rm, cfg, bus, chunk_toks, chunk_len, pos, want_logits, use_mtp, &job.sampling, job.min_p, rng)? {
+            if let Some(t) = forward_chunk(rm, cfg, bus, slot, chunk_toks, chunk_len, pos, want_logits, eff_mtp, &job.sampling, job.min_p, rng)? {
                 next_tok = t;
             }
-            if use_mtp {
+            if eff_mtp {
                 if let Some(ref mtp) = rm.mtp {
                     let st = rm.stream.raw;
                     let sc = &rm.sc;
-                    // sc.emb_f16[0..chunk_len]에 이미 GPU 룩업된 현재 청크 임베딩이 상주함 (H2D 0회, AllReduce 0회)
                     if pos > 0 {
                         run_mtp_kv_update_only(mtp, sc, cfg, sc.emb_f16.ptr, sc.mtp_prev_h.ptr, 1, (pos - 1) as i32, rm.max_seq as i32, st)?;
                     }
@@ -3696,48 +4741,37 @@ mod cuda_impl {
                         let emb_plus1 = unsafe { (sc.emb_f16.ptr as *const u8).add(3072 * 2) as *const c_void };
                         run_mtp_kv_update_only(mtp, sc, cfg, emb_plus1, mtp_h_base, n_inner as i32, pos as i32, rm.max_seq as i32, st)?;
                     }
-                    // 마지막 토큰 타깃 히든 H[pos+chunk_len-1] 보존 (동일 스트림 순차 실행이라 청크별 강제 동기화 불필요)
                     unsafe {
                         let src_last = (mtp_h_base as *const u8).add((chunk_len - 1) * 3072 * 2) as *const c_void;
                         ck(v100_sm70_ml5_memcpy_d2d(sc.mtp_prev_h.ptr, src_last, 3072 * 2, st), "mtp_pf_prevh")?;
                     }
                 }
             }
-            // Prefix snapshot checkpoint: save at penultimate chunk (exact repeat hit) and final prefill boundary (multi-turn hit)
             let is_penultimate = !want_logits && (total_pf - pos_after) <= MAX_PREFILL_CHUNK && pos_after >= 128;
             let want_save = (want_logits && total_pf >= 128) || is_penultimate;
             if want_save {
                 if rm.rank == 0 {
-                    let est = rm.estimate_prefix_snapshot_bytes(pos_after, use_mtp);
-                    let do_save = bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).should_save(&job.prompt_ids[..pos_after], use_mtp, est);
+                    let est = rm.estimate_prefix_snapshot_bytes(pos_after, eff_mtp);
+                    let do_save = bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).should_save(&job.prompt_ids[..pos_after], eff_mtp, est);
                     *bus.prefix_save_flag.lock().unwrap_or_else(|e| e.into_inner()) = do_save;
                 }
                 bus.sync.step_barrier()?;
                 let do_save = *bus.prefix_save_flag.lock().unwrap_or_else(|e| e.into_inner());
                 if do_save {
-                    let (gdp_b, dsa_b) = rm.capture_prefix_rank_state(pos_after, rm.rank == 0, use_mtp)?;
-                    {
-                        let mut gdps = bus.prefix_save_gdp.lock().unwrap_or_else(|e| e.into_inner());
-                        gdps[rm.rank] = gdp_b;
-                    }
+                    let (gdp_b, dsa_b) = rm.capture_prefix_rank_state(slot, pos_after, rm.rank == 0, eff_mtp)?;
+                    bus.prefix_save_gdp.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = gdp_b;
                     if rm.rank == 0 {
                         *bus.prefix_save_dsa.lock().unwrap_or_else(|e| e.into_inner()) = dsa_b;
                     }
                     bus.sync.step_barrier()?;
                     if rm.rank == 0 {
-                        let gdps = {
-                            let mut g = bus.prefix_save_gdp.lock().unwrap_or_else(|e| e.into_inner());
-                            std::mem::replace(&mut *g, [Vec::new(), Vec::new(), Vec::new(), Vec::new()])
-                        };
-                        let dsa = {
-                            let mut d = bus.prefix_save_dsa.lock().unwrap_or_else(|e| e.into_inner());
-                            std::mem::take(&mut *d)
-                        };
+                        let gdps = std::mem::replace(
+                            &mut *bus.prefix_save_gdp.lock().unwrap_or_else(|e| e.into_inner()),
+                            [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                        );
+                        let dsa = std::mem::take(&mut *bus.prefix_save_dsa.lock().unwrap_or_else(|e| e.into_inner()));
                         bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                            job.prompt_ids[..pos_after].to_vec(),
-                            use_mtp,
-                            gdps,
-                            dsa,
+                            job.prompt_ids[..pos_after].to_vec(), eff_mtp, gdps, dsa,
                         );
                     }
                     bus.sync.step_barrier()?;
@@ -3745,299 +4779,512 @@ mod cuda_impl {
             }
             pos = pos_after;
         }
-        let prefill_ms = t_pf.elapsed().as_millis() as u64;
+        Ok((false, next_tok, t_pf.elapsed().as_millis() as u64))
+    }
 
-        let t_dec = Instant::now();
-        let mut pending_bytes = Vec::new();
-        let mut stop_matcher = NemoStopMatcher::new(job.stop.clone());
-        let mut gen_count = 0usize;
-        let mut spec_steps = 0usize;
-        let mut spec_emitted_tokens = 0usize;
-        let mut finish_reason: &'static str = "length";
-        let max_steps = job.max_new.min(rm.max_seq.saturating_sub(total_pf));
-
-        // 4랭크 락스텝 배치 토큰 방출 헬퍼 (배리어 1: 4랭크 정상 합의 후 방출 / 배리어 2: stop·실처리 개수 공유)
-        let mut emit_batch_and_check_stop = |toks: &[i32], gen_cnt: &mut usize, fin: &mut &'static str| -> Result<bool, String> {
-            if toks.is_empty() {
-                return Ok(false);
+    fn run_single_mtp_step(
+        rm: &RankModel,
+        cfg: &NemoChonkConfig,
+        bus: &SharedPeerBus,
+        cur_tok: i32,
+        pos: usize,
+        rem: usize,
+        sampling: &SamplingParams,
+        min_p: f32,
+        rng: &mut u64,
+    ) -> Result<(Vec<i32>, usize, i32), String> {
+        let mtp = rm.mtp.as_ref().ok_or_else(|| "MTP 미적재".to_string())?;
+        let st = rm.stream.raw;
+        let sc = &rm.sc;
+        let greedy = sampling.temperature <= 0.0;
+        let depth = cfg.mtp_depth.min(MAX_MTP_DEPTH).min(rem - 1).min(rm.max_seq - pos - 1);
+        let mut mega_done: Option<(Vec<i32>, usize, usize, i32)> = None;
+        if greedy && depth == MAX_MTP_DEPTH && pos >= 1 && pos + MAX_MTP_VERIFY <= DSA_TOPK && rm.graph_enabled && bus.p2p_all_ok {
+            let gopt = ensure_graph_slot(4, rm, bus, |ar_cnt| {
+                let mut seq_off = 0u32;
+                let mut ar = ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 };
+                unsafe {
+                    ck(v100_sm70_ml5_memcpy_d2d(sc.mtp_step_h.ptr, sc.mtp_prev_h.ptr, 3072 * 2, st), "gmega_init_h")?;
+                }
+                for d in 0..MAX_MTP_DEPTH {
+                    unsafe {
+                        let d_in = sc.d_tok_ids.as_i32().add(d);
+                        let d_out = sc.d_tok_ids.as_i32_mut().add(d + 1);
+                        let d_pos_d = sc.d_pos_mtp.as_i32().add(d);
+                        ck(v100_sm70_ml5_embed_lookup_f16(d_in, rm.tok_emb.as_ref().expect("graph requires gpu tok_emb").ptr, sc.mtp_emb.ptr, 1, 3072, rm.vocab_size as i32, st), "gmega_d_emb")?;
+                        run_mtp_forward(mtp, sc, bus, rm.rank, cfg, sc.mtp_emb.ptr, sc.mtp_step_h.ptr, 1, 0, Some(d_pos_d), rm.max_seq as i32, st, &mut ar)?;
+                        ml5_linear_f32out(sc.mtp_out.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), 1, rm.vocab_local as i32, 3072, st, "gmega_d_lm")?;
+                        ck(v100_sm70_ml5_argmax_f32(sc.logits_f32.as_f32(), rm.vocab_local as i32, sc.top64_ids.as_i32_mut(), sc.top64_vals.as_f32_mut(), st), "gmega_d_arg")?;
+                        do_ll8b_argmax4(rm, sc.top64_ids.as_i32(), sc.top64_vals.as_f32(), d_out, 1, st, &mut ar)?;
+                        if d + 1 < MAX_MTP_DEPTH {
+                            ck(v100_sm70_ml5_memcpy_d2d(sc.mtp_step_h.ptr, sc.mtp_out.ptr, 3072 * 2, st), "gmega_step_h")?;
+                        }
+                    }
+                }
+                let d_pos_ver = unsafe { sc.d_pos_mtp.as_i32().add(3) };
+                run_backbone_layers_gpu(rm, cfg, bus, 0, MAX_MTP_VERIFY, 0, Some(d_pos_ver), true, &mut ar)?;
+                unsafe {
+                    ck(v100_sm70_ml5_wide_read_rmsnorm_f16(
+                        sc.x_state_f32.as_f32(), rm.readout_logit.as_f32(), rm.final_norm.ptr,
+                        sc.h_final.ptr, MAX_MTP_VERIFY as i32, 3072, cfg.norm_eps, st,
+                    ), "gmega_v_final")?;
+                    if rm.mtp_pre_norm {
+                        ck(v100_sm70_ml5_wide_read_rmsnorm_f16(
+                            sc.x_state_f32.as_f32(), rm.readout_logit.as_f32(), std::ptr::null(),
+                            sc.mtp_raw_h.ptr, MAX_MTP_VERIFY as i32, 3072, cfg.norm_eps, st,
+                        ), "gmega_v_raw")?;
+                    }
+                    ml5_linear_f32out(sc.h_final.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), MAX_MTP_VERIFY as i32, rm.vocab_local as i32, 3072, st, "gmega_v_lm")?;
+                    for i in 0..MAX_MTP_VERIFY {
+                        let row_logits = sc.logits_f32.as_f32().add(i * rm.vocab_local);
+                        ck(v100_sm70_ml5_argmax_f32(row_logits, rm.vocab_local as i32, sc.top64_ids.as_i32_mut().add(i), sc.top64_vals.as_f32_mut().add(i), st), "gmega_v_arg")?;
+                    }
+                }
+                do_ll8b_argmax4(rm, sc.top64_ids.as_i32(), sc.top64_vals.as_f32(), sc.d_verify_toks.as_i32_mut(), MAX_MTP_VERIFY as i32, st, &mut ar)?;
+                *ar_cnt = seq_off;
+                Ok(())
+            })?;
+            if let Some((exec, ar_cnt)) = gopt {
+                let pos_arr = [(pos - 1) as i32, pos as i32, (pos + 1) as i32, pos as i32];
+                let mut d_buf = [0i32; MAX_MTP_DEPTH];
+                let mut v_buf = [0i32; MAX_MTP_VERIFY];
+                let mut to_cnt = 0u32;
+                unsafe {
+                    ck(v100_sm70_set_device(rm.dev_id), "gmega_set_dev")?;
+                    ck(v100_sm70_memcpy_h2d(sc.d_tok_ids.ptr, &cur_tok as *const i32 as *const c_void, 4, st), "gmega_tok_h2d")?;
+                    ck(v100_sm70_memcpy_h2d(sc.d_pos_mtp.ptr, pos_arr.as_ptr() as *const c_void, 16, st), "gmega_pos_h2d")?;
+                }
+                let _ = prepare_ll8b_base_seq(rm, bus, ar_cnt)?;
+                unsafe {
+                    ck(v100_sm70_q4_graph_launch(exec, st), "gmega_launch")?;
+                    ck(v100_sm70_memcpy_d2h(d_buf.as_mut_ptr() as *mut c_void, (sc.d_tok_ids.ptr as *const u8).add(4) as *const c_void, MAX_MTP_DEPTH * 4, st), "gmega_d_d2h")?;
+                    ck(v100_sm70_memcpy_d2h(v_buf.as_mut_ptr() as *mut c_void, sc.d_verify_toks.ptr, MAX_MTP_VERIFY * 4, st), "gmega_v_d2h")?;
+                    ck(v100_sm70_memcpy_d2h(&mut to_cnt as *mut u32 as *mut c_void, sc.d_ll8b_timeouts.ptr, 4, st), "gmega_to_d2h")?;
+                    ck(v100_sm70_stream_sync(st), "gmega_sync")?;
+                }
+                rm.check_ll8b_timeout_val(to_cnt)?;
+                let eff_nd = d_buf.iter().position(|&t| t == NEMOCHONK_EOS_ID).map(|i| i + 1).unwrap_or(MAX_MTP_DEPTH);
+                let (n_acc, bonus_tok) = verify_greedy_mtp_draft(&d_buf[..eff_nd], &v_buf[..=eff_nd]);
+                mega_done = Some((d_buf[..eff_nd].to_vec(), MAX_MTP_DEPTH, n_acc, bonus_tok));
             }
-            // [P1-1] 직전 스텝의 모든 랭크 LL8B/실행 성공 확인 + 이전 stop_state 읽기 완결 후에만 방출·갱신
-            bus.sync.step_barrier()?;
+        }
+        let (drafts, gdp_ran_steps, n_acc, bonus_tok) = if let Some(res) = mega_done {
+            res
+        } else {
+            let mut drafts = Vec::with_capacity(depth);
+            let mut tok_in = cur_tok;
+            unsafe {
+                ck(v100_sm70_ml5_memcpy_d2d(sc.mtp_step_h.ptr, sc.mtp_prev_h.ptr, 3072 * 2, st), "mtp_init_step_h")?;
+            }
+            for d in 0..depth {
+                let pos_d = pos - 1 + d;
+                let mut d_tok_opt: Option<i32> = None;
+                if pos_d + 1 <= DSA_TOPK && rm.graph_enabled && bus.p2p_all_ok {
+                    let gopt = ensure_graph_slot(3, rm, bus, |ar_cnt| {
+                        let mut seq_off = 0u32;
+                        let mut ar = ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 };
+                        unsafe {
+                            ck(v100_sm70_ml5_embed_lookup_f16(sc.d_tok_ids.as_i32(), rm.tok_emb.as_ref().expect("graph requires gpu tok_emb").ptr, sc.mtp_emb.ptr, 1, 3072, rm.vocab_size as i32, st), "g_mtp_emb")?;
+                        }
+                        run_mtp_forward(mtp, sc, bus, rm.rank, cfg, sc.mtp_emb.ptr, sc.mtp_step_h.ptr, 1, 0, Some(sc.d_pos.as_i32()), rm.max_seq as i32, st, &mut ar)?;
+                        unsafe {
+                            ml5_linear_f32out(sc.mtp_out.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), 1, rm.vocab_local as i32, 3072, st, "g_mtp_lm")?;
+                            ck(v100_sm70_ml5_argmax_f32(sc.logits_f32.as_f32(), rm.vocab_local as i32, sc.top64_ids.as_i32_mut(), sc.top64_vals.as_f32_mut(), st), "g_mtp_argmax")?;
+                            ck(v100_sm70_ml5_memcpy_d2d(sc.mtp_step_h.ptr, sc.mtp_out.ptr, 3072 * 2, st), "g_mtp_step_h")?;
+                        }
+                        *ar_cnt = seq_off;
+                        Ok(())
+                    })?;
+                    if let Some((exec, ar_cnt)) = gopt {
+                        let pos_i32 = pos_d as i32;
+                        unsafe {
+                            ck(v100_sm70_memcpy_h2d(sc.d_tok_ids.ptr, &tok_in as *const i32 as *const c_void, 4, st), "gm_tok_h2d")?;
+                            ck(v100_sm70_memcpy_h2d(sc.d_pos.ptr, &pos_i32 as *const i32 as *const c_void, 4, st), "gm_pos_h2d")?;
+                        }
+                        let _ = prepare_ll8b_base_seq(rm, bus, ar_cnt)?;
+                        unsafe { ck(v100_sm70_q4_graph_launch(exec, st), "gm_launch")?; }
+                        d_tok_opt = Some(collect_greedy_batch_winners(rm, bus, 1)?[0]);
+                    }
+                }
+                let d_tok = if let Some(t) = d_tok_opt {
+                    t
+                } else {
+                    if let Some(ref te) = rm.tok_emb {
+                        unsafe {
+                            ck(v100_sm70_memcpy_h2d(sc.d_tok_ids.ptr, &tok_in as *const i32 as *const c_void, 4, st), "mtp_tok_h2d")?;
+                            ck(v100_sm70_ml5_embed_lookup_f16(sc.d_tok_ids.as_i32(), te.ptr, sc.mtp_emb.ptr, 1, 3072, rm.vocab_size as i32, st), "mtp_d_emb")?;
+                        }
+                    } else if let Some(ref h_emb) = rm.tok_emb_host {
+                        upload_host_emb_f16(rm, h_emb, &[tok_in], sc.mtp_emb.ptr, st)?;
+                    }
+                    if rm.graph_enabled && bus.p2p_all_ok {
+                        let _ = prepare_ll8b_base_seq(rm, bus, MTP_AR_COUNT)?;
+                        let mut seq_off = 0u32;
+                        let mut ar = ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 };
+                        run_mtp_forward(mtp, sc, bus, rm.rank, cfg, sc.mtp_emb.ptr, sc.mtp_step_h.ptr, 1, pos_d as i32, None, rm.max_seq as i32, st, &mut ar)?;
+                    } else {
+                        let mut ar = ArMode::HostSync;
+                        run_mtp_forward(mtp, sc, bus, rm.rank, cfg, sc.mtp_emb.ptr, sc.mtp_step_h.ptr, 1, pos_d as i32, None, rm.max_seq as i32, st, &mut ar)?;
+                    }
+                    let t = sample_greedy_batch_from_h(rm, bus, sc.mtp_out.ptr, 1)?[0];
+                    if d + 1 < depth && t != NEMOCHONK_EOS_ID {
+                        unsafe { ck(v100_sm70_ml5_memcpy_d2d(sc.mtp_step_h.ptr, sc.mtp_out.ptr, 3072 * 2, st), "mtp_step_h")?; }
+                    }
+                    t
+                };
+                drafts.push(d_tok);
+                if d + 1 < depth && d_tok != NEMOCHONK_EOS_ID {
+                    tok_in = d_tok;
+                } else {
+                    break;
+                }
+            }
+            let n_d = drafts.len();
+            let mut v_toks = Vec::with_capacity(1 + n_d);
+            v_toks.push(cur_tok);
+            v_toks.extend_from_slice(&drafts);
+            let (n_acc, bonus_tok) = if greedy {
+                let target_argmax = forward_verify_batch(rm, cfg, bus, &v_toks, 1 + n_d, pos)?;
+                verify_greedy_mtp_draft(&drafts, &target_argmax)
+            } else {
+                forward_verify_sampling_mtp(rm, cfg, bus, &v_toks, &drafts, pos, sampling, min_p, rng)?
+            };
+            (drafts, n_d, n_acc, bonus_tok)
+        };
+        if n_acc < gdp_ran_steps {
+            rm.restore_gdp_verify_step(n_acc)?;
+        }
+        let mtp_h_base = if rm.mtp_pre_norm { sc.mtp_raw_h.ptr } else { sc.h_final.ptr };
+        unsafe {
+            let src_h = (mtp_h_base as *const u8).add(n_acc * 3072 * 2) as *const c_void;
+            ck(v100_sm70_ml5_memcpy_d2d(sc.mtp_prev_h.ptr, src_h, 3072 * 2, st), "mtp_ver_prevh")?;
+        }
+        if n_acc > 0 {
+            if let Some(ref te) = rm.tok_emb {
+                unsafe {
+                    ck(v100_sm70_memcpy_h2d(sc.d_tok_ids.ptr, drafts.as_ptr() as *const c_void, n_acc * 4, st), "mtp_acc_tok_h2d")?;
+                    ck(v100_sm70_ml5_embed_lookup_f16(sc.d_tok_ids.as_i32(), te.ptr, sc.mtp_emb.ptr, n_acc as i32, 3072, rm.vocab_size as i32, st), "mtp_acc_emb")?;
+                }
+            } else if let Some(ref h_emb) = rm.tok_emb_host {
+                upload_host_emb_f16(rm, h_emb, &drafts[..n_acc], sc.mtp_emb.ptr, st)?;
+            }
+            run_mtp_kv_update_only(mtp, sc, cfg, sc.mtp_emb.ptr, mtp_h_base, n_acc as i32, pos as i32, rm.max_seq as i32, st)?;
+        }
+        if rm.rank == 0 {
+            bus.mtp_proposed.fetch_add(drafts.len() as u64, Ordering::Relaxed);
+            bus.mtp_accepted.fetch_add(n_acc as u64, Ordering::Relaxed);
+            bus.mtp_steps.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok((drafts, n_acc, bonus_tok))
+    }
+
+    fn run_continuous_worker(
+        rm: &RankModel,
+        cfg: &NemoChonkConfig,
+        tok: &TekkenTokenizer,
+        bus: &SharedPeerBus,
+        rx_opt: Option<std::sync::mpsc::Receiver<GenJob>>,
+    ) {
+        let max_slots = rm.max_slots;
+        let mut slots: Vec<Option<ActiveSlot>> = (0..max_slots).map(|_| None).collect();
+        let mut queue: std::collections::VecDeque<Arc<GenJob>> = std::collections::VecDeque::new();
+        let mut rx_closed = false;
+        let mut global_rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ (rm.rank as u64);
+
+        loop {
             if rm.rank == 0 {
-                let mut stop_now = false;
-                let mut processed = 0usize;
-                for &tid in toks {
-                    if tid == NEMOCHONK_EOS_ID {
-                        stop_now = true;
-                        break;
+                if let Some(ref rx) = rx_opt {
+                    let mut active_cnt = slots.iter().filter(|s| s.is_some()).count();
+                    if active_cnt == 0 && queue.is_empty() && !rx_closed {
+                        match rx.recv() {
+                            Ok(j) => queue.push_back(Arc::new(j)),
+                            Err(_) => rx_closed = true,
+                        }
                     }
-                    if job.cancelled.load(Ordering::Acquire) {
-                        stop_now = true;
-                        break;
+                    if !rx_closed {
+                        loop {
+                            match rx.try_recv() {
+                                Ok(j) => queue.push_back(Arc::new(j)),
+                                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => { rx_closed = true; break; }
+                            }
+                        }
                     }
-                    let piece = tok.decode_token_incremental(tid, &mut pending_bytes, true);
-                    let (emit, hit) = stop_matcher.push(&piece);
-                    if !emit.is_empty() || tid == NEMOCHONK_THINK_START_ID || tid == NEMOCHONK_THINK_END_ID {
-                        if job.tx.send(StreamEv::Token { id: tid, text: emit }).is_err() {
-                            job.cancelled.store(true, Ordering::Release);
-                            stop_now = true;
+                    // Purge cancelled active slots before scheduling
+                    for sl in slots.iter_mut() {
+                        if let Some(ref mut a) = sl {
+                            if a.job.cancelled.load(Ordering::Acquire) {
+                                a.finish_reason = "stop";
+                                *sl = None;
+                            }
+                        }
+                    }
+                    active_cnt = slots.iter().filter(|s| s.is_some()).count();
+                    bus.active_slots.store(active_cnt, Ordering::Relaxed);
+                    bus.queued_requests.store(queue.len(), Ordering::Relaxed);
+
+                    let action = if active_cnt == 0 && queue.is_empty() && rx_closed {
+                        BatchAction::Shutdown
+                    } else if let Some(free_s) = slots.iter().position(|s| s.is_none()).filter(|_| !queue.is_empty()) {
+                        let job = queue.pop_front().unwrap();
+                        bus.total_requests.fetch_add(1, Ordering::Relaxed);
+                        bus.queued_requests.store(queue.len(), Ordering::Relaxed);
+                        let want_mtp = free_s == 0 && active_cnt == 0 && queue.is_empty() && rm.mtp.is_some() && cfg.mtp_depth > 0;
+                        BatchAction::AdmitPrefill { slot: free_s, job, want_mtp }
+                    } else if active_cnt == 1 && slots[0].is_some() && queue.is_empty() {
+                        let a = slots[0].as_ref().unwrap();
+                        let rem = a.max_steps.saturating_sub(a.gen_count);
+                        if a.mtp_valid && rem >= 2 && a.pos + 1 < rm.max_seq && rm.mtp.is_some() && cfg.mtp_depth > 0 {
+                            BatchAction::SingleMtpStep {
+                                slot: 0, cur_tok: a.next_tok, pos: a.pos, rem,
+                                sampling: a.job.sampling.clone(), min_p: a.job.min_p, seed_rng: a.rng,
+                            }
+                        } else {
+                            BatchAction::SingleM1Step {
+                                slot: 0, cur_tok: a.next_tok, pos: a.pos,
+                                sampling: a.job.sampling.clone(), min_p: a.job.min_p, seed_rng: a.rng,
+                            }
+                        }
+                    } else {
+                        let mut slot_ids = Vec::with_capacity(active_cnt);
+                        let mut positions = Vec::with_capacity(active_cnt);
+                        let mut tok_ids = Vec::with_capacity(active_cnt);
+                        let mut samplings = Vec::with_capacity(active_cnt);
+                        let mut min_ps = Vec::with_capacity(active_cnt);
+                        let mut rngs = Vec::with_capacity(active_cnt);
+                        for (idx, sl) in slots.iter_mut().enumerate() {
+                            if let Some(ref mut a) = sl {
+                                a.mtp_valid = false;
+                                slot_ids.push(idx as i32);
+                                positions.push(a.pos as i32);
+                                tok_ids.push(a.next_tok);
+                                samplings.push(a.job.sampling.clone());
+                                min_ps.push(a.job.min_p);
+                                rngs.push(a.rng);
+                            }
+                        }
+                        BatchAction::BatchedDecode { slot_ids, positions, tok_ids, samplings, min_ps, rngs }
+                    };
+                    *bus.batch_action.lock().unwrap_or_else(|e| e.into_inner()) = action;
+                }
+            }
+            if bus.sync.step_barrier().is_err() { break; }
+            let action = bus.batch_action.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match action {
+                BatchAction::Shutdown => break,
+                BatchAction::AdmitPrefill { slot, job, want_mtp } => {
+                    let mut rng = if job.sampling.seed != 0 {
+                        job.sampling.seed ^ 0xA076_1D64_78BD_642Fu64
+                    } else {
+                        global_rng = global_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        global_rng
+                    };
+                    let res = prefill_job_in_slot(rm, cfg, bus, slot, &job, want_mtp, &mut rng);
+                    if let Err(ref e) = res {
+                        bus.sync.abort_job(format!("rank {}: {}", rm.rank, e));
+                    }
+                    match bus.sync.end_job_barrier() {
+                        Ok(Some(err_msg)) => {
+                            if rm.rank == 0 { let _ = job.tx.send(StreamEv::Error(err_msg)); }
+                            if !recover_worker_after_err(rm, bus) { break; }
+                        }
+                        Ok(None) => {
+                            if rm.rank == 0 {
+                                if let Ok((cancelled, first_tok, prefill_ms)) = res {
+                                    if !cancelled {
+                                        let total_pf = job.prompt_ids.len();
+                                        let max_steps = job.max_new.min(rm.max_seq.saturating_sub(total_pf));
+                                        let mut active = ActiveSlot {
+                                            job: Arc::clone(&job),
+                                            total_pf,
+                                            prefill_ms,
+                                            t_dec: Instant::now(),
+                                            pos: total_pf,
+                                            next_tok: first_tok,
+                                            max_steps,
+                                            gen_count: 0,
+                                            spec_steps: 0,
+                                            spec_emitted_tokens: 0,
+                                            finish_reason: "length",
+                                            pending_bytes: Vec::new(),
+                                            stop_matcher: NemoStopMatcher::new(job.stop.clone()),
+                                            rng,
+                                            mtp_valid: want_mtp && slot == 0,
+                                        };
+                                        let done = if max_steps == 0 {
+                                            true
+                                        } else {
+                                            active.emit_tokens(tok, &[first_tok]) || active.pos >= rm.max_seq
+                                        };
+                                        if done {
+                                            active.finish_and_send_done();
+                                        } else {
+                                            slots[slot] = Some(active);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(fatal) => {
+                            if rm.rank == 0 { let _ = job.tx.send(StreamEv::Error(fatal)); }
                             break;
                         }
                     }
-                    processed += 1;
-                    if hit {
-                        stop_now = true;
-                        break;
+                }
+                BatchAction::SingleMtpStep { slot, cur_tok, pos, rem, sampling, min_p, mut seed_rng } => {
+                    let res = run_single_mtp_step(rm, cfg, bus, cur_tok, pos, rem, &sampling, min_p, &mut seed_rng);
+                    if let Err(ref e) = res {
+                        bus.sync.abort_job(format!("rank {}: {}", rm.rank, e));
+                    }
+                    match bus.sync.end_job_barrier() {
+                        Ok(Some(err_msg)) => {
+                            if rm.rank == 0 {
+                                if let Some(a) = slots[slot].take() {
+                                    let _ = a.job.tx.send(StreamEv::Error(err_msg));
+                                }
+                            }
+                            if !recover_worker_after_err(rm, bus) { break; }
+                        }
+                        Ok(None) => {
+                            if rm.rank == 0 {
+                                if let (Ok((drafts, n_acc, bonus_tok)), Some(ref mut a)) = (res, slots[slot].as_mut()) {
+                                    a.rng = seed_rng;
+                                    a.pos += n_acc + 1;
+                                    a.spec_steps += 1;
+                                    a.spec_emitted_tokens += n_acc + 1;
+                                    let mut emit_vec = Vec::with_capacity(n_acc + 1);
+                                    if n_acc > 0 { emit_vec.extend_from_slice(&drafts[..n_acc]); }
+                                    emit_vec.push(bonus_tok);
+                                    a.next_tok = bonus_tok;
+                                    let done = a.emit_tokens(tok, &emit_vec) || a.pos >= rm.max_seq;
+                                    if done {
+                                        a.finish_and_send_done();
+                                        slots[slot] = None;
+                                    }
+                                }
+                            }
+                        }
+                        Err(fatal) => {
+                            if rm.rank == 0 {
+                                if let Some(a) = slots[slot].take() {
+                                    let _ = a.job.tx.send(StreamEv::Error(fatal));
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
-                *bus.stop_state.lock().unwrap_or_else(|e| e.into_inner()) = (if stop_now { -1 } else { 0 }, processed);
+                BatchAction::SingleM1Step { slot, cur_tok, pos, sampling, min_p, mut seed_rng } => {
+                    let tok_arr = [cur_tok];
+                    let res = forward_chunk(rm, cfg, bus, slot, &tok_arr, 1, pos, true, false, &sampling, min_p, &mut seed_rng);
+                    if let Err(ref e) = res {
+                        bus.sync.abort_job(format!("rank {}: {}", rm.rank, e));
+                    }
+                    match bus.sync.end_job_barrier() {
+                        Ok(Some(err_msg)) => {
+                            if rm.rank == 0 {
+                                if let Some(a) = slots[slot].take() {
+                                    let _ = a.job.tx.send(StreamEv::Error(err_msg));
+                                }
+                            }
+                            if !recover_worker_after_err(rm, bus) { break; }
+                        }
+                        Ok(None) => {
+                            if rm.rank == 0 {
+                                if let (Ok(tok_opt), Some(ref mut a)) = (res, slots[slot].as_mut()) {
+                                    let nt = tok_opt.unwrap_or(NEMOCHONK_EOS_ID);
+                                    a.rng = seed_rng;
+                                    a.pos += 1;
+                                    a.next_tok = nt;
+                                    let done = a.emit_tokens(tok, &[nt]) || a.pos >= rm.max_seq;
+                                    if done {
+                                        a.finish_and_send_done();
+                                        slots[slot] = None;
+                                    }
+                                }
+                            }
+                        }
+                        Err(fatal) => {
+                            if rm.rank == 0 {
+                                if let Some(a) = slots[slot].take() {
+                                    let _ = a.job.tx.send(StreamEv::Error(fatal));
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                BatchAction::BatchedDecode { slot_ids, positions, tok_ids, samplings, min_ps, mut rngs } => {
+                    let res = forward_decode_batch(rm, cfg, bus, &slot_ids, &positions, &tok_ids, &samplings, &min_ps, &mut rngs);
+                    if let Err(ref e) = res {
+                        bus.sync.abort_job(format!("rank {}: {}", rm.rank, e));
+                    }
+                    match bus.sync.end_job_barrier() {
+                        Ok(Some(err_msg)) => {
+                            if rm.rank == 0 {
+                                for &sid in &slot_ids {
+                                    if let Some(a) = slots[sid as usize].take() {
+                                        let _ = a.job.tx.send(StreamEv::Error(err_msg.clone()));
+                                    }
+                                }
+                            }
+                            if !recover_worker_after_err(rm, bus) { break; }
+                        }
+                        Ok(None) => {
+                            if rm.rank == 0 {
+                                if let Ok(new_toks) = res {
+                                    for (i, &sid) in slot_ids.iter().enumerate() {
+                                        let s = sid as usize;
+                                        if let Some(ref mut a) = slots[s] {
+                                            let nt = new_toks[i];
+                                            a.rng = rngs[i];
+                                            a.pos += 1;
+                                            a.next_tok = nt;
+                                            let done = a.emit_tokens(tok, &[nt]) || a.pos >= rm.max_seq;
+                                            if done {
+                                                a.finish_and_send_done();
+                                                slots[s] = None;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(fatal) => {
+                            if rm.rank == 0 {
+                                for &sid in &slot_ids {
+                                    if let Some(a) = slots[sid as usize].take() {
+                                        let _ = a.job.tx.send(StreamEv::Error(fatal.clone()));
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
             }
-            bus.sync.step_barrier()?;
-            let (stop_code, processed) = *bus.stop_state.lock().unwrap_or_else(|e| e.into_inner());
-            // [P2-5] stop 문자열/취소로 배치 중간 중단 시 실제 처리한 토큰 수만 정확히 누적
-            *gen_cnt += processed;
-            if stop_code < 0 {
-                *fin = "stop";
-                return Ok(true);
-            }
-            Ok(false)
+        }
+        if rm.rank == 0 {
+            bus.active_slots.store(0, Ordering::Relaxed);
+            bus.queued_requests.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn recover_worker_after_err(rm: &RankModel, bus: &SharedPeerBus) -> bool {
+        let sync_res = unsafe {
+            ck(v100_sm70_set_device(rm.dev_id), "err_rec_set_dev")
+                .and_then(|_| ck(v100_sm70_stream_sync(rm.stream.raw), "err_rec_sync"))
         };
-
-        while gen_count < max_steps {
-            if emit_batch_and_check_stop(&[next_tok], &mut gen_count, &mut finish_reason)? {
-                break;
-            }
-            if gen_count >= max_steps || pos >= rm.max_seq {
-                break;
-            }
-            let rem = max_steps - gen_count;
-            if use_mtp && rem >= 2 && pos + 1 < rm.max_seq {
-                if let Some(ref mtp) = rm.mtp {
-                    let st = rm.stream.raw;
-                    let sc = &rm.sc;
-                    let depth = cfg.mtp_depth.min(MAX_MTP_DEPTH).min(rem - 1).min(rm.max_seq - pos - 1);
-
-                    // Phase 3 Mega-Graph (slot 4): 3-Depth MTP 드래프트 + M=4 타깃 검증 + 4×LL8B Argmax 단 1방 런치
-                    let mut mega_done: Option<(Vec<i32>, usize, usize, i32)> = None;
-                    if depth == MAX_MTP_DEPTH && pos >= 1 && pos + MAX_MTP_VERIFY <= DSA_TOPK && rm.graph_enabled && bus.p2p_all_ok {
-                        let gopt = ensure_graph_slot(4, rm, bus, |ar_cnt| {
-                            let mut seq_off = 0u32;
-                            let mut ar = ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 };
-                            unsafe {
-                                ck(v100_sm70_ml5_memcpy_d2d(sc.mtp_step_h.ptr, sc.mtp_prev_h.ptr, 3072 * 2, st), "gmega_init_h")?;
-                            }
-                            for d in 0..MAX_MTP_DEPTH {
-                                unsafe {
-                                    let d_in = sc.d_tok_ids.as_i32().add(d);
-                                    let d_out = sc.d_tok_ids.as_i32_mut().add(d + 1);
-                                    let d_pos_d = sc.d_pos_mtp.as_i32().add(d);
-                                    ck(v100_sm70_ml5_embed_lookup_f16(d_in, rm.tok_emb.as_ref().expect("graph requires gpu tok_emb").ptr, sc.mtp_emb.ptr, 1, 3072, rm.vocab_size as i32, st), "gmega_d_emb")?;
-                                    run_mtp_forward(mtp, sc, bus, rm.rank, cfg, sc.mtp_emb.ptr, sc.mtp_step_h.ptr, 1, 0, Some(d_pos_d), rm.max_seq as i32, st, &mut ar)?;
-                                    ml5_linear_f32out(sc.mtp_out.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), 1, rm.vocab_local as i32, 3072, st, "gmega_d_lm")?;
-                                    ck(v100_sm70_ml5_argmax_f32(sc.logits_f32.as_f32(), rm.vocab_local as i32, sc.top64_ids.as_i32_mut(), sc.top64_vals.as_f32_mut(), st), "gmega_d_arg")?;
-                                    do_ll8b_argmax4(rm, sc.top64_ids.as_i32(), sc.top64_vals.as_f32(), d_out, 1, st, &mut ar)?;
-                                    if d + 1 < MAX_MTP_DEPTH {
-                                        ck(v100_sm70_ml5_memcpy_d2d(sc.mtp_step_h.ptr, sc.mtp_out.ptr, 3072 * 2, st), "gmega_step_h")?;
-                                    }
-                                }
-                            }
-                            let d_pos_ver = unsafe { sc.d_pos_mtp.as_i32().add(3) };
-                            run_backbone_layers_gpu(rm, cfg, bus, MAX_MTP_VERIFY, 0, Some(d_pos_ver), true, &mut ar)?;
-                            unsafe {
-                                ck(v100_sm70_ml5_wide_read_rmsnorm_f16(
-                                    sc.x_state_f32.as_f32(), rm.readout_logit.as_f32(), rm.final_norm.ptr,
-                                    sc.h_final.ptr, MAX_MTP_VERIFY as i32, 3072, cfg.norm_eps, st,
-                                ), "gmega_v_final")?;
-                                if rm.mtp_pre_norm {
-                                    ck(v100_sm70_ml5_wide_read_rmsnorm_f16(
-                                        sc.x_state_f32.as_f32(), rm.readout_logit.as_f32(), std::ptr::null(),
-                                        sc.mtp_raw_h.ptr, MAX_MTP_VERIFY as i32, 3072, cfg.norm_eps, st,
-                                    ), "gmega_v_raw")?;
-                                }
-                                ml5_linear_f32out(sc.h_final.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), MAX_MTP_VERIFY as i32, rm.vocab_local as i32, 3072, st, "gmega_v_lm")?;
-                                for i in 0..MAX_MTP_VERIFY {
-                                    let row_logits = sc.logits_f32.as_f32().add(i * rm.vocab_local);
-                                    ck(v100_sm70_ml5_argmax_f32(row_logits, rm.vocab_local as i32, sc.top64_ids.as_i32_mut().add(i), sc.top64_vals.as_f32_mut().add(i), st), "gmega_v_arg")?;
-                                }
-                            }
-                            do_ll8b_argmax4(rm, sc.top64_ids.as_i32(), sc.top64_vals.as_f32(), sc.d_verify_toks.as_i32_mut(), MAX_MTP_VERIFY as i32, st, &mut ar)?;
-                            *ar_cnt = seq_off;
-                            Ok(())
-                        })?;
-                        if let Some((exec, ar_cnt)) = gopt {
-                            let pos_arr = [(pos - 1) as i32, pos as i32, (pos + 1) as i32, pos as i32];
-                            let mut d_buf = [0i32; MAX_MTP_DEPTH];
-                            let mut v_buf = [0i32; MAX_MTP_VERIFY];
-                            let mut to_cnt = 0u32;
-                            unsafe {
-                                ck(v100_sm70_set_device(rm.dev_id), "gmega_set_dev")?;
-                                ck(v100_sm70_memcpy_h2d(sc.d_tok_ids.ptr, &next_tok as *const i32 as *const c_void, 4, st), "gmega_tok_h2d")?;
-                                ck(v100_sm70_memcpy_h2d(sc.d_pos_mtp.ptr, pos_arr.as_ptr() as *const c_void, 16, st), "gmega_pos_h2d")?;
-                            }
-                            let _ = prepare_ll8b_base_seq(rm, bus, ar_cnt)?;
-                            unsafe {
-                                ck(v100_sm70_q4_graph_launch(exec, st), "gmega_launch")?;
-                                ck(v100_sm70_memcpy_d2h(d_buf.as_mut_ptr() as *mut c_void, (sc.d_tok_ids.ptr as *const u8).add(4) as *const c_void, MAX_MTP_DEPTH * 4, st), "gmega_d_d2h")?;
-                                ck(v100_sm70_memcpy_d2h(v_buf.as_mut_ptr() as *mut c_void, sc.d_verify_toks.ptr, MAX_MTP_VERIFY * 4, st), "gmega_v_d2h")?;
-                                ck(v100_sm70_memcpy_d2h(&mut to_cnt as *mut u32 as *mut c_void, sc.d_ll8b_timeouts.ptr, 4, st), "gmega_to_d2h")?;
-                                ck(v100_sm70_stream_sync(st), "gmega_sync")?;
-                            }
-                            rm.check_ll8b_timeout_val(to_cnt)?;
-                            let eff_nd = d_buf.iter().position(|&t| t == NEMOCHONK_EOS_ID).map(|i| i + 1).unwrap_or(MAX_MTP_DEPTH);
-                            let (n_acc, bonus_tok) = verify_greedy_mtp_draft(&d_buf[..eff_nd], &v_buf[..=eff_nd]);
-                            mega_done = Some((d_buf[..eff_nd].to_vec(), MAX_MTP_DEPTH, n_acc, bonus_tok));
-                        }
-                    }
-
-                    let (drafts, gdp_ran_steps, n_acc, bonus_tok) = if let Some(res) = mega_done {
-                        res
-                    } else {
-                        let mut drafts = Vec::with_capacity(depth);
-                        let mut tok_in = next_tok;
-                        unsafe {
-                            ck(v100_sm70_ml5_memcpy_d2d(sc.mtp_step_h.ptr, sc.mtp_prev_h.ptr, 3072 * 2, st), "mtp_init_step_h")?;
-                        }
-                        for d in 0..depth {
-                            let pos_d = pos - 1 + d;
-                            let mut d_tok_opt: Option<i32> = None;
-                            if pos_d + 1 <= DSA_TOPK && rm.graph_enabled && bus.p2p_all_ok {
-                                let gopt = ensure_graph_slot(3, rm, bus, |ar_cnt| {
-                                    let mut seq_off = 0u32;
-                                    let mut ar = ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 };
-                                    unsafe {
-                                        ck(v100_sm70_ml5_embed_lookup_f16(sc.d_tok_ids.as_i32(), rm.tok_emb.as_ref().expect("graph requires gpu tok_emb").ptr, sc.mtp_emb.ptr, 1, 3072, rm.vocab_size as i32, st), "g_mtp_emb")?;
-                                    }
-                                    run_mtp_forward(mtp, sc, bus, rm.rank, cfg, sc.mtp_emb.ptr, sc.mtp_step_h.ptr, 1, 0, Some(sc.d_pos.as_i32()), rm.max_seq as i32, st, &mut ar)?;
-                                    unsafe {
-                                        ml5_linear_f32out(sc.mtp_out.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), 1, rm.vocab_local as i32, 3072, st, "g_mtp_lm")?;
-                                        ck(v100_sm70_ml5_argmax_f32(sc.logits_f32.as_f32(), rm.vocab_local as i32, sc.top64_ids.as_i32_mut(), sc.top64_vals.as_f32_mut(), st), "g_mtp_argmax")?;
-                                        ck(v100_sm70_ml5_memcpy_d2d(sc.mtp_step_h.ptr, sc.mtp_out.ptr, 3072 * 2, st), "g_mtp_step_h")?;
-                                    }
-                                    *ar_cnt = seq_off;
-                                    Ok(())
-                                })?;
-                                if let Some((exec, ar_cnt)) = gopt {
-                                    let pos_i32 = pos_d as i32;
-                                    unsafe {
-                                        ck(v100_sm70_memcpy_h2d(sc.d_tok_ids.ptr, &tok_in as *const i32 as *const c_void, 4, st), "gm_tok_h2d")?;
-                                        ck(v100_sm70_memcpy_h2d(sc.d_pos.ptr, &pos_i32 as *const i32 as *const c_void, 4, st), "gm_pos_h2d")?;
-                                    }
-                                    let _ = prepare_ll8b_base_seq(rm, bus, ar_cnt)?;
-                                    unsafe { ck(v100_sm70_q4_graph_launch(exec, st), "gm_launch")?; }
-                                    d_tok_opt = Some(collect_greedy_batch_winners(rm, bus, 1)?[0]);
-                                }
-                            }
-                            let d_tok = if let Some(t) = d_tok_opt {
-                                t
-                            } else {
-                                if let Some(ref te) = rm.tok_emb {
-                                    unsafe {
-                                        ck(v100_sm70_memcpy_h2d(sc.d_tok_ids.ptr, &tok_in as *const i32 as *const c_void, 4, st), "mtp_tok_h2d")?;
-                                        ck(v100_sm70_ml5_embed_lookup_f16(sc.d_tok_ids.as_i32(), te.ptr, sc.mtp_emb.ptr, 1, 3072, rm.vocab_size as i32, st), "mtp_d_emb")?;
-                                    }
-                                } else if let Some(ref h_emb) = rm.tok_emb_host {
-                                    upload_host_emb_f16(rm, h_emb, &[tok_in], sc.mtp_emb.ptr, st)?;
-                                }
-                                if rm.graph_enabled && bus.p2p_all_ok {
-                                    let _ = prepare_ll8b_base_seq(rm, bus, MTP_AR_COUNT)?;
-                                    let mut seq_off = 0u32;
-                                    let mut ar = ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 };
-                                    run_mtp_forward(mtp, sc, bus, rm.rank, cfg, sc.mtp_emb.ptr, sc.mtp_step_h.ptr, 1, pos_d as i32, None, rm.max_seq as i32, st, &mut ar)?;
-                                } else {
-                                    let mut ar = ArMode::HostSync;
-                                    run_mtp_forward(mtp, sc, bus, rm.rank, cfg, sc.mtp_emb.ptr, sc.mtp_step_h.ptr, 1, pos_d as i32, None, rm.max_seq as i32, st, &mut ar)?;
-                                }
-                                let t = sample_greedy_batch_from_h(rm, bus, sc.mtp_out.ptr, 1)?[0];
-                                if d + 1 < depth && t != NEMOCHONK_EOS_ID {
-                                    unsafe {
-                                        ck(v100_sm70_ml5_memcpy_d2d(sc.mtp_step_h.ptr, sc.mtp_out.ptr, 3072 * 2, st), "mtp_step_h")?;
-                                    }
-                                }
-                                t
-                            };
-                            drafts.push(d_tok);
-                            if d + 1 < depth && d_tok != NEMOCHONK_EOS_ID {
-                                tok_in = d_tok;
-                            } else {
-                                break;
-                            }
-                        }
-                        let n_d = drafts.len();
-                        let mut v_toks = Vec::with_capacity(1 + n_d);
-                        v_toks.push(next_tok);
-                        v_toks.extend_from_slice(&drafts);
-                        let target_argmax = forward_verify_batch(rm, cfg, bus, &v_toks, 1 + n_d, pos)?;
-                        let (n_acc, bonus_tok) = verify_greedy_mtp_draft(&drafts, &target_argmax);
-                        (drafts, n_d, n_acc, bonus_tok)
-                    };
-
-                    if n_acc < gdp_ran_steps {
-                        rm.restore_gdp_verify_step(n_acc)?;
-                    }
-                    let mtp_h_base = if rm.mtp_pre_norm { sc.mtp_raw_h.ptr } else { sc.h_final.ptr };
-                    // 다음 스텝용 타깃 히든 H[pos + n_acc] 저장
-                    unsafe {
-                        let src_h = (mtp_h_base as *const u8).add(n_acc * 3072 * 2) as *const c_void;
-                        ck(v100_sm70_ml5_memcpy_d2d(sc.mtp_prev_h.ptr, src_h, 3072 * 2, st), "mtp_ver_prevh")?;
-                    }
-                    // 수락된 구간(n_acc > 0)의 MTP KV 캐시를 0-AllReduce로 진짜 타깃 히든 H[pos..pos+n_acc] 기준으로 정합
-                    if n_acc > 0 {
-                        if let Some(ref te) = rm.tok_emb {
-                            unsafe {
-                                ck(v100_sm70_memcpy_h2d(sc.d_tok_ids.ptr, drafts.as_ptr() as *const c_void, n_acc * 4, st), "mtp_acc_tok_h2d")?;
-                                ck(v100_sm70_ml5_embed_lookup_f16(sc.d_tok_ids.as_i32(), te.ptr, sc.mtp_emb.ptr, n_acc as i32, 3072, rm.vocab_size as i32, st), "mtp_acc_emb")?;
-                            }
-                        } else if let Some(ref h_emb) = rm.tok_emb_host {
-                            upload_host_emb_f16(rm, h_emb, &drafts[..n_acc], sc.mtp_emb.ptr, st)?;
-                        }
-                        run_mtp_kv_update_only(mtp, sc, cfg, sc.mtp_emb.ptr, mtp_h_base, n_acc as i32, pos as i32, rm.max_seq as i32, st)?;
-                    }
-                    pos += n_acc + 1;
-                    spec_steps += 1;
-                    spec_emitted_tokens += n_acc + 1;
-                    if n_acc > 0 && emit_batch_and_check_stop(&drafts[..n_acc], &mut gen_count, &mut finish_reason)? {
-                        break;
-                    }
-                    next_tok = bonus_tok;
-                    continue;
-                }
-            }
-            // 표준 1-토큰 경로 (샘플링 모드, MTP OFF, 또는 잔여 1토큰)
-            let tok_arr = [next_tok];
-            next_tok = forward_chunk(rm, cfg, bus, &tok_arr, 1, pos, true, false, &job.sampling, job.min_p, rng)?
-                .unwrap_or(NEMOCHONK_EOS_ID);
-            pos += 1;
+        if let Err(se) = sync_res {
+            bus.sync.fail_engine(format!("rank {} 오류 복구 스트림 동기화 실패: {}", rm.rank, se));
+            return false;
         }
-
-        if rm.graph_enabled && bus.p2p_all_ok {
-            rm.check_ll8b_timeouts()?;
+        if bus.sync.step_barrier().is_err() { return false; }
+        if let Err(re) = rm.reset_ll8b_state() {
+            bus.sync.fail_engine(format!("rank {} LL8B/P2P 상태 재설정 실패: {}", rm.rank, re));
+            return false;
         }
-        // [P1-1] 4랭크 전원 정상 종료 및 LL8B 타임아웃 0 합의 후에만 Done 방출
-        bus.sync.step_barrier()?;
-        if rm.rank == 0 && !job.cancelled.load(Ordering::Acquire) {
-            // [P3-03] 잔여 불완전 UTF-8 바이트 배출 + stop 버퍼 플러시
-            let tail_utf8 = TekkenTokenizer::flush_incremental_utf8(&mut pending_bytes);
-            if !tail_utf8.is_empty() {
-                let (emit, _hit) = stop_matcher.push(&tail_utf8);
-                if !emit.is_empty() {
-                    let _ = job.tx.send(StreamEv::Token { id: -1, text: emit });
-                }
-            }
-            let tail_stop = stop_matcher.flush();
-            if !tail_stop.is_empty() {
-                let _ = job.tx.send(StreamEv::Token { id: -1, text: tail_stop });
-            }
-            let _ = job.tx.send(StreamEv::Done {
-                finish_reason,
-                prompt_tokens: total_pf,
-                completion_tokens: gen_count,
-                prefill_ms,
-                decode_ms: t_dec.elapsed().as_millis() as u64,
-                spec_steps,
-                spec_emitted_tokens,
-            });
-        }
-        Ok(())
+        bus.sync.step_barrier().is_ok()
     }
 
     pub fn run_generate(model_dir: &str, gpu_spec: &str, max_new: usize, prompt: &str) -> Result<(), String> {
@@ -4242,9 +5489,12 @@ mod cuda_impl {
                 return write_json(&mut stream, "503 Service Unavailable", "{\"status\":\"unhealthy\"}");
             }
             let pm = eng.prefix_metrics();
+            let (active_s, queued_r, total_r) = eng.batch_stats();
+            let (ma, mp, ms) = eng.mtp_stats();
             let js = format!(
-                "{{\"status\":\"ok\",\"engine\":\"lucy-nemochonk-95b-tp4\",\"model\":\"{}\",\"max_seq\":{},\"prefix_cache\":{{\"entries\":{},\"hits\":{},\"misses\":{},\"saved_tokens\":{},\"evictions\":{},\"used_bytes\":{},\"capacity_bytes\":{}}}}}",
-                json_escape(model_name), eng.max_seq,
+                "{{\"status\":\"ok\",\"engine\":\"lucy-nemochonk-95b-tp4\",\"model\":\"{}\",\"max_seq\":{},\"max_slots\":{},\"active_slots\":{},\"queued_requests\":{},\"total_requests\":{},\"mtp_enabled\":{},\"mtp_stats\":{{\"accepted\":{},\"proposed\":{},\"steps\":{}}},\"prefix_cache\":{{\"entries\":{},\"hits\":{},\"misses\":{},\"saved_tokens\":{},\"evictions\":{},\"used_bytes\":{},\"capacity_bytes\":{}}}}}",
+                json_escape(model_name), eng.max_seq, eng.max_slots, active_s, queued_r, total_r, eng.has_mtp,
+                ma, mp, ms,
                 pm.entries, pm.hits, pm.misses, pm.saved_tokens, pm.evictions, pm.used_bytes, pm.capacity_bytes
             );
             return write_json(&mut stream, "200 OK", &js);
@@ -5020,5 +6270,36 @@ mod tests {
         let mut off = NemoPrefixCache::new(0);
         off.insert(vec![1, 2], true, mk_gdp(10), vec![0u8; 10]);
         assert_eq!(off.metrics().entries, 0);
+    }
+
+    #[test]
+    fn test_nemochonk_wave2_constants_and_lossless_mtp_rejection() {
+        assert_eq!(MAX_BATCH, 64);
+        assert!(MAX_QUEUE_DEPTH >= 128);
+        let sp = crate::serve_http::SamplingParams { temperature: 0.7, top_p: 0.95, top_k: 0, seed: 7 };
+        let cands = vec![(100, 3.0f32), (200, 2.2f32), (300, 1.0f32), (400, 0.2f32)];
+        let exact = crate::muse_glimmer_tp4::build_filtered_probs(&cands, &sp, 0.0);
+        let drafts = [200i32];
+        let cands_per_pos = vec![cands.clone(), cands.clone()];
+        let mut counts = [0usize; 4];
+        let n = 40_000usize;
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        for _ in 0..n {
+            let (na, bonus) = crate::muse_glimmer_tp4::verify_deterministic_draft_rejection(
+                &drafts, &cands_per_pos, &sp, 0.0, NEMOCHONK_EOS_ID, &mut rng,
+            );
+            let tok0 = if na >= 1 { drafts[0] } else { bonus };
+            match tok0 {
+                100 => counts[0] += 1,
+                200 => counts[1] += 1,
+                300 => counts[2] += 1,
+                400 => counts[3] += 1,
+                _ => panic!("unexpected {}", tok0),
+            }
+        }
+        for (i, &(_tid, p_true)) in exact.iter().enumerate() {
+            let emp = counts[i] as f32 / n as f32;
+            assert!((emp - p_true).abs() < 0.015, "idx={} emp={} true={}", i, emp, p_true);
+        }
     }
 }

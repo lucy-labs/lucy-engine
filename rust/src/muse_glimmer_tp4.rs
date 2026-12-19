@@ -87,8 +87,231 @@ pub const DF_SEL_RANK: usize = 256;
 pub const DF_SEL_TOPK: usize = 16;
 
 pub const MAX_PREFILL_CHUNK: usize = 128;
-pub const MAX_HTTP_CONNS: usize = 64;
-pub const MAX_QUEUE_DEPTH: usize = 32;
+pub const MAX_BATCH: usize = 64;
+pub const MAX_HTTP_CONNS: usize = 128;
+pub const MAX_QUEUE_DEPTH: usize = 128;
+
+pub fn muse_max_slots_from_env() -> Option<usize> {
+    std::env::var("LUCY_MUSE_MAX_SLOTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_BATCH))
+}
+
+/// IEEE-754 FP16 -> FP32 lookup table (256 KiB, initialized once) for fast CPU parallel PCIe AllReduce.
+pub fn f16_to_f32_lut() -> &'static [f32; 65536] {
+    static LUT: std::sync::OnceLock<Box<[f32; 65536]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut b = vec![0.0f32; 65536].into_boxed_slice();
+        for bits in 0u32..65536u32 {
+            let sign = (bits >> 15) & 1;
+            let exp = (bits >> 10) & 0x1F;
+            let frac = bits & 0x3FF;
+            let f = if exp == 0 {
+                if frac == 0 {
+                    f32::from_bits(sign << 31)
+                } else {
+                    let v = (frac as f32) * (1.0f32 / 16777216.0f32);
+                    if sign != 0 { -v } else { v }
+                }
+            } else if exp == 31 {
+                let fbits = (sign << 31) | (0xFF << 23) | (frac << 13);
+                f32::from_bits(fbits)
+            } else {
+                let fbits = (sign << 31) | ((exp + 112) << 23) | (frac << 13);
+                f32::from_bits(fbits)
+            };
+            b[bits as usize] = f;
+        }
+        b.try_into().unwrap()
+    })
+}
+
+#[inline]
+pub fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x7FFFFF;
+    if exp == 255 {
+        if mant != 0 { return sign | 0x7E00; }
+        return sign | 0x7C00;
+    }
+    let hexp = exp - 112;
+    if hexp >= 31 {
+        return sign | 0x7BFF;
+    }
+    if hexp <= 0 {
+        if hexp < -10 { return sign; }
+        let m = (mant | 0x800000) >> (1 - hexp);
+        let rounded = (m + 0x1000 + ((m >> 13) & 1)) >> 13;
+        return sign | (rounded as u16);
+    }
+    let rounded = mant + 0x1000 + ((mant >> 13) & 1);
+    if (rounded & 0x800000) != 0 {
+        if hexp + 1 >= 31 { return sign | 0x7BFF; }
+        return sign | (((hexp + 1) as u16) << 10);
+    }
+    sign | ((hexp as u16) << 10) | ((rounded >> 13) as u16)
+}
+
+/// Sum `srcs[0..tp][start..start+dst_chunk.len()]` into disjoint slice `dst_chunk`.
+pub fn sum_f16_slices_into_chunk(srcs: &[&[u16]], dst_chunk: &mut [u16], start: usize) {
+    let lut = f16_to_f32_lut();
+    let n = srcs.len();
+    let len = dst_chunk.len();
+    if n == 2 {
+        let s0 = &srcs[0][start..start + len];
+        let s1 = &srcs[1][start..start + len];
+        for j in 0..len {
+            let sum = lut[s0[j] as usize] + lut[s1[j] as usize];
+            dst_chunk[j] = f32_to_f16_bits(sum);
+        }
+    } else if n == 4 {
+        let s0 = &srcs[0][start..start + len];
+        let s1 = &srcs[1][start..start + len];
+        let s2 = &srcs[2][start..start + len];
+        let s3 = &srcs[3][start..start + len];
+        for j in 0..len {
+            let sum = (lut[s0[j] as usize] + lut[s1[j] as usize])
+                + (lut[s2[j] as usize] + lut[s3[j] as usize]);
+            dst_chunk[j] = f32_to_f16_bits(sum);
+        }
+    } else {
+        for j in 0..len {
+            let mut acc = 0.0f32;
+            for s in srcs {
+                acc += lut[s[start + j] as usize];
+            }
+            dst_chunk[j] = f32_to_f16_bits(acc);
+        }
+    }
+}
+
+/// Sum `srcs[0..tp][start..end]` (IEEE-754 f16 bits) into `dst[start..end]`.
+pub fn sum_f16_slices_into(srcs: &[&[u16]], dst: &mut [u16], start: usize, end: usize) {
+    if start < end {
+        sum_f16_slices_into_chunk(srcs, &mut dst[start..end], start);
+    }
+}
+
+#[inline]
+fn mg_next_f32_01(rng: &mut u64) -> f32 {
+    let mut x = *rng;
+    if x == 0 { x = 0x9E37_79B9_7F4A_7C15; }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *rng = x;
+    let u = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    ((u >> 40) as f32) * (1.0f32 / 16_777_216.0f32)
+}
+
+/// Build normalized filtered target distribution `(token_id, prob)` matching `serve_http::build_candidate_dist`.
+pub fn build_filtered_probs(
+    cands: &[(i32, f32)],
+    sampling: &crate::serve_http::SamplingParams,
+    min_p: f32,
+) -> Vec<(i32, f32)> {
+    let mut v: Vec<(i32, f32)> = cands
+        .iter()
+        .copied()
+        .filter(|&(id, val)| id >= 0 && val.is_finite())
+        .collect();
+    if v.is_empty() {
+        return Vec::new();
+    }
+    v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if sampling.is_greedy() {
+        return vec![(v[0].0, 1.0f32)];
+    }
+    if min_p > 0.0 && min_p.is_finite() {
+        let temp = sampling.temperature.max(1e-5);
+        let min_logit = v[0].1 + temp * min_p.ln();
+        let mut kept = 1usize;
+        while kept < v.len() && v[kept].1 >= min_logit {
+            kept += 1;
+        }
+        v.truncate(kept);
+    }
+    crate::serve_http::build_candidate_dist(&v, sampling)
+}
+
+fn sample_from_prob_slice(probs: &[(i32, f32)], fallback: i32, rng: &mut u64) -> i32 {
+    let mut total = 0.0f64;
+    let mut last_pos_id = None;
+    for &(id, p) in probs {
+        if p > 0.0 && p.is_finite() {
+            total += p as f64;
+            last_pos_id = Some(id);
+        }
+    }
+    if !(total > 0.0) || !total.is_finite() {
+        return probs.first().map(|&(id, _)| id).unwrap_or(fallback);
+    }
+    let target = (mg_next_f32_01(rng) as f64) * total;
+    let mut acc = 0.0f64;
+    for &(id, p) in probs {
+        if !(p > 0.0 && p.is_finite()) {
+            continue;
+        }
+        acc += p as f64;
+        if target < acc {
+            return id;
+        }
+    }
+    last_pos_id.unwrap_or(fallback)
+}
+
+/// Exact mathematically lossless rejection sampling for deterministic draft proposals (q(d_i) = 1).
+/// Accepts `drafts[i]` with probability `p_i(drafts[i]) / sum(p_i)`; on first rejection samples bonus
+/// from residual `p_i(x | x != drafts[i])`; if all drafts accepted, samples bonus from `p_{K}`.
+pub fn verify_deterministic_draft_rejection(
+    drafts: &[i32],
+    cands_per_pos: &[Vec<(i32, f32)>],
+    sampling: &crate::serve_http::SamplingParams,
+    min_p: f32,
+    fallback_tok: i32,
+    rng: &mut u64,
+) -> (usize, i32) {
+    let k = drafts.len();
+    for i in 0..k {
+        let probs = build_filtered_probs(&cands_per_pos[i], sampling, min_p);
+        if probs.is_empty() {
+            return (i, fallback_tok);
+        }
+        let total_p: f64 = probs
+            .iter()
+            .filter(|&&(_, p)| p > 0.0 && p.is_finite())
+            .map(|&(_, p)| p as f64)
+            .sum();
+        let d = drafts[i];
+        let p_d_raw = probs
+            .iter()
+            .find(|&&(id, _)| id == d)
+            .map(|&(_, p)| if p > 0.0 && p.is_finite() { p as f64 } else { 0.0 })
+            .unwrap_or(0.0);
+        let p_d = if total_p > 0.0 { (p_d_raw / total_p).clamp(0.0, 1.0) } else { 0.0 };
+        let u = mg_next_f32_01(rng) as f64;
+        if u < p_d {
+            continue;
+        }
+        let residual: Vec<(i32, f32)> = probs
+            .iter()
+            .copied()
+            .filter(|&(id, p)| id != d && p > 0.0 && p.is_finite())
+            .collect();
+        let bonus = if residual.is_empty() {
+            probs[0].0
+        } else {
+            sample_from_prob_slice(&residual, probs[0].0, rng)
+        };
+        return (i, bonus);
+    }
+    let bonus_probs = build_filtered_probs(&cands_per_pos[k], sampling, min_p);
+    let bonus = sample_from_prob_slice(&bonus_probs, fallback_tok, rng);
+    (k, bonus)
+}
 
 #[inline]
 pub fn mg_is_global_layer(il: usize) -> bool {
@@ -1057,6 +1280,27 @@ mod cuda_rt {
             my_bar: *mut u32, peer_bars: *const *mut u32, timeout_cnt: *mut u32,
             d_base_seq: *const u32, seq_off: u32, rank: i32, world_size: i32, st: *mut c_void,
         ) -> i32;
+        fn v100_sm70_mg_qk_norm_rope_kv_write_gqa_batch_f16(
+            q_f16: *mut c_void, k_f16: *const c_void, v_f16: *const c_void,
+            k_cache: *mut c_void, v_cache: *mut c_void,
+            d_slot_ids: *const i32, d_pos_arr: *const i32,
+            m: i32, n_qh: i32, n_kv: i32, hd: i32, kv_cap: i32, ring_cap: i32,
+            use_rope: i32, theta: f32, qk_scale: f32, eps: f32, st: *mut c_void,
+        ) -> i32;
+        fn v100_sm70_mg_mqa_attn_gated_gqa_batch_f16(
+            q_f16: *const c_void, gate_f16: *const c_void,
+            k_cache: *const c_void, v_cache: *const c_void, out_f16: *mut c_void,
+            d_slot_ids: *const i32, d_pos_arr: *const i32,
+            m: i32, n_qh: i32, n_kv: i32, hd: i32, kv_cap: i32, sliding_window: i32, ring_cap: i32, st: *mut c_void,
+        ) -> i32;
+        fn v100_sm70_mg_argmax_batch_f32(
+            logits_f32: *const f32, m: i32, n: i32,
+            out_ids: *mut i32, out_vals: *mut f32, st: *mut c_void,
+        ) -> i32;
+        fn v100_sm70_mg_host_alloc_pinned(out_ptr: *mut *mut c_void, bytes: usize) -> i32;
+        fn v100_sm70_mg_host_free_pinned(ptr: *mut c_void) -> i32;
+        fn v100_sm70_mg_mem_info(dev_id: i32, free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
+        fn v100_sm70_mg_p2p_nvlink_ok(dev_a: i32, dev_b: i32) -> i32;
     }
 
     const LL8B_M1_H2_STRIDE: usize = MG_H / 2; // 3328 -> 852 KB (100% L2-resident on V100!)
@@ -1355,7 +1599,7 @@ mod cuda_rt {
         mlp_down: Fq4Dev,
         k_cache: DevBuf,
         v_cache: DevBuf,
-        _kv_cap: usize,
+        kv_cap: usize,
     }
 
     struct DfLayerDev {
@@ -1391,6 +1635,8 @@ mod cuda_rt {
     struct RankScratch {
         d_tok_ids: DevBuf,
         d_pos: DevBuf,
+        d_slot_ids: DevBuf,
+        d_pos_arr: DevBuf,
         d_emb_raw: DevBuf,
         d_emb_norm: DevBuf,
         h_f32: DevBuf,
@@ -1460,6 +1706,8 @@ mod cuda_rt {
             Ok(Self {
                 d_tok_ids: DevBuf::alloc(dev, max_m * 4)?,
                 d_pos: DevBuf::alloc_zero(dev, 16, st)?,
+                d_slot_ids: DevBuf::alloc_zero(dev, MAX_BATCH * 4, st)?,
+                d_pos_arr: DevBuf::alloc_zero(dev, MAX_BATCH * 4, st)?,
                 d_emb_raw: DevBuf::alloc(dev, max_m * MG_H * 2)?,
                 d_emb_norm: DevBuf::alloc(dev, max_m * MG_H * 2)?,
                 h_f32: DevBuf::alloc(dev, max_m * MG_H * 4)?,
@@ -1475,12 +1723,12 @@ mod cuda_rt {
                 mlp_gu_buf: DevBuf::alloc(dev, max_m * 2 * inter_rank * 2)?,
                 mlp_mid: DevBuf::alloc(dev, max_m * inter_rank * 2)?,
                 deq_ws: DevBuf::alloc(dev, deq_ws_bytes)?,
-                logits_f32: DevBuf::alloc(dev, DF_BLOCK_SIZE * vocab_rank * 4)?,
-                d_arg_ids: DevBuf::alloc(dev, DF_BLOCK_SIZE * 4)?,
-                d_arg_vals: DevBuf::alloc(dev, DF_BLOCK_SIZE * 4)?,
-                d_global_ids: DevBuf::alloc(dev, DF_BLOCK_SIZE * 4)?,
-                d_top_ids: DevBuf::alloc(dev, DF_BLOCK_SIZE * 64 * 4)?,
-                d_top_vals: DevBuf::alloc(dev, DF_BLOCK_SIZE * 64 * 4)?,
+                logits_f32: DevBuf::alloc(dev, MAX_BATCH * vocab_rank * 4)?,
+                d_arg_ids: DevBuf::alloc(dev, MAX_BATCH * 4)?,
+                d_arg_vals: DevBuf::alloc(dev, MAX_BATCH * 4)?,
+                d_global_ids: DevBuf::alloc(dev, MAX_BATCH * 4)?,
+                d_top_ids: DevBuf::alloc(dev, MAX_BATCH * 64 * 4)?,
+                d_top_vals: DevBuf::alloc(dev, MAX_BATCH * 64 * 4)?,
                 d_tap: DevBuf::alloc(dev, max_m * 5 * MG_H * 2)?,
                 df_ctx_f16: DevBuf::alloc(dev, max_m * MG_H * 2)?,
                 df_ctx_f32: DevBuf::alloc(dev, max_m * MG_H * 4)?,
@@ -1522,6 +1770,7 @@ mod cuda_rt {
         df_kvh_rank: usize,
         df_inter_rank: usize,
         max_seq: usize,
+        max_slots: usize,
         graph_m1: Option<GraphSlot>,
         graph_m16: Option<GraphSlot>,
         embed: Fq4Dev,
@@ -1545,6 +1794,7 @@ mod cuda_rt {
             tp: usize,
             dev_id: i32,
             max_seq: usize,
+            bus: &SharedPeerBus,
         ) -> Result<Self, String> {
             if !(tp == 1 || tp == 2 || tp == 4) {
                 return Err(format!("지원하지 않는 TP 크기: {}", tp));
@@ -1581,7 +1831,6 @@ mod cuda_rt {
                 let p = format!("model.language_model.layers.{}", il);
                 let is_global = mg_is_global_layer(il);
                 let kv_cap = if is_global { max_seq } else { MG_SWA_RING_CAP };
-                let kv_bytes = kv_cap * kvh_rank * MG_HD * 2;
                 layers.push(LayerDev {
                     is_global,
                     in_ln: st_main.load_bf16_as_f16_dev(dev_id, &format!("{}.input_layernorm.weight", p), true, st)?,
@@ -1610,9 +1859,9 @@ mod cuda_rt {
                         )?
                     },
                     mlp_down: st_main.load_fq4_dev(dev_id, &format!("{}.mlp.down_proj", p), 0, MG_H, mlp_row0, inter_rank, st)?,
-                    k_cache: DevBuf::alloc(dev_id, kv_bytes)?,
-                    v_cache: DevBuf::alloc(dev_id, kv_bytes)?,
-                    _kv_cap: kv_cap,
+                    k_cache: DevBuf { ptr: std::ptr::null_mut(), bytes: 0, dev_id },
+                    v_cache: DevBuf { ptr: std::ptr::null_mut(), bytes: 0, dev_id },
+                    kv_cap,
                 });
             }
 
@@ -1676,6 +1925,51 @@ mod cuda_rt {
             };
 
             let sc = RankScratch::new(dev_id, tp, qh_rank, kvh_rank, inter_rank, vocab_rank, df_qh_rank, df_kvh_rank, st)?;
+
+            // Query free VRAM after weights+scratch and agree on max_slots across all TP ranks
+            let mut free_b: usize = 0;
+            let mut total_b: usize = 0;
+            unsafe {
+                ck(v100_sm70_mg_mem_info(dev_id, &mut free_b, &mut total_b), "mg_mem_info")?;
+            }
+            {
+                let mut mem = bus.rank_mem_info.lock().unwrap_or_else(|e| e.into_inner());
+                mem[rank] = (free_b, total_b);
+            }
+            bus.sync.step_barrier()?;
+            let (min_free, min_total) = {
+                let mem = bus.rank_mem_info.lock().unwrap_or_else(|e| e.into_inner());
+                let mut mf = usize::MAX;
+                let mut mt = usize::MAX;
+                for r in 0..tp {
+                    mf = mf.min(mem[r].0);
+                    mt = mt.min(mem[r].1);
+                }
+                (mf, mt)
+            };
+            let swa_n = layers.iter().filter(|l| !l.is_global).count();
+            let glb_n = layers.iter().filter(|l| l.is_global).count();
+            let per_slot_kv = (swa_n * MG_SWA_RING_CAP + glb_n * max_seq) * 2 * kvh_rank * MG_HD * 2;
+            let reserve = if min_total >= 24 * 1024 * 1024 * 1024 {
+                2_800 * 1024 * 1024usize
+            } else {
+                1_300 * 1024 * 1024usize
+            };
+            let max_fit = if per_slot_kv > 0 {
+                (min_free.saturating_sub(reserve) / per_slot_kv).clamp(1, MAX_BATCH)
+            } else {
+                1
+            };
+            let max_slots = match muse_max_slots_from_env() {
+                Some(req) => req.clamp(1, max_fit),
+                None => max_fit,
+            };
+            for lyr in &mut layers {
+                let kv_bytes = max_slots * lyr.kv_cap * kvh_rank * MG_HD * 2;
+                lyr.k_cache = DevBuf::alloc(dev_id, kv_bytes)?;
+                lyr.v_cache = DevBuf::alloc(dev_id, kv_bytes)?;
+            }
+
             Ok(Self {
                 rank,
                 tp,
@@ -1689,6 +1983,7 @@ mod cuda_rt {
                 df_kvh_rank,
                 df_inter_rank,
                 max_seq,
+                max_slots,
                 graph_m1: None,
                 graph_m16: None,
                 embed,
@@ -1718,7 +2013,7 @@ mod cuda_rt {
             swa_b + glb_b + df_b
         }
 
-        fn capture_prefix_blob(&self, prefix_len: usize, include_df: bool) -> Result<Vec<u8>, String> {
+        fn capture_prefix_blob(&self, slot: usize, prefix_len: usize, include_df: bool) -> Result<Vec<u8>, String> {
             let st = self.stream.raw;
             let total = self.est_prefix_rank_bytes(prefix_len, include_df);
             let mut out = vec![0u8; total];
@@ -1727,14 +2022,17 @@ mod cuda_rt {
             unsafe {
                 ck(v100_sm70_set_device(self.dev_id), "pf_cap_dev")?;
                 for lyr in &self.layers {
+                    let slot_off = slot * lyr.kv_cap * self.kvh_rank * MG_HD * 2;
                     let b = if lyr.is_global {
                         prefix_len * self.kvh_rank * MG_HD * 2
                     } else {
                         MG_SWA_RING_CAP * self.kvh_rank * MG_HD * 2
                     };
-                    ck(v100_sm70_memcpy_d2h(out[off..].as_mut_ptr() as *mut c_void, lyr.k_cache.ptr, b, st), "pf_cap_k")?;
+                    let kptr = (lyr.k_cache.ptr as *const u8).add(slot_off) as *const c_void;
+                    let vptr = (lyr.v_cache.ptr as *const u8).add(slot_off) as *const c_void;
+                    ck(v100_sm70_memcpy_d2h(out[off..].as_mut_ptr() as *mut c_void, kptr, b, st), "pf_cap_k")?;
                     off += b;
-                    ck(v100_sm70_memcpy_d2h(out[off..].as_mut_ptr() as *mut c_void, lyr.v_cache.ptr, b, st), "pf_cap_v")?;
+                    ck(v100_sm70_memcpy_d2h(out[off..].as_mut_ptr() as *mut c_void, vptr, b, st), "pf_cap_v")?;
                     off += b;
                 }
                 if include_df {
@@ -1754,7 +2052,7 @@ mod cuda_rt {
             Ok(out)
         }
 
-        fn restore_prefix_blob(&self, blob: &[u8], prefix_len: usize, include_df: bool) -> Result<(), String> {
+        fn restore_prefix_blob(&self, slot: usize, blob: &[u8], prefix_len: usize, include_df: bool) -> Result<(), String> {
             let st = self.stream.raw;
             let expect = self.est_prefix_rank_bytes(prefix_len, include_df);
             if blob.len() < expect {
@@ -1765,14 +2063,17 @@ mod cuda_rt {
             unsafe {
                 ck(v100_sm70_set_device(self.dev_id), "pf_res_dev")?;
                 for lyr in &self.layers {
+                    let slot_off = slot * lyr.kv_cap * self.kvh_rank * MG_HD * 2;
                     let b = if lyr.is_global {
                         prefix_len * self.kvh_rank * MG_HD * 2
                     } else {
                         MG_SWA_RING_CAP * self.kvh_rank * MG_HD * 2
                     };
-                    ck(v100_sm70_memcpy_h2d(lyr.k_cache.ptr, blob[off..].as_ptr() as *const c_void, b, st), "pf_res_k")?;
+                    let kptr = (lyr.k_cache.ptr as *mut u8).add(slot_off) as *mut c_void;
+                    let vptr = (lyr.v_cache.ptr as *mut u8).add(slot_off) as *mut c_void;
+                    ck(v100_sm70_memcpy_h2d(kptr, blob[off..].as_ptr() as *const c_void, b, st), "pf_res_k")?;
                     off += b;
-                    ck(v100_sm70_memcpy_h2d(lyr.v_cache.ptr, blob[off..].as_ptr() as *const c_void, b, st), "pf_res_v")?;
+                    ck(v100_sm70_memcpy_h2d(vptr, blob[off..].as_ptr() as *const c_void, b, st), "pf_res_v")?;
                     off += b;
                 }
                 if include_df {
@@ -1793,63 +2094,167 @@ mod cuda_rt {
         }
     }
 
+    struct PinnedBuf {
+        ptr: *mut c_void,
+        _bytes: usize,
+    }
+    unsafe impl Send for PinnedBuf {}
+    unsafe impl Sync for PinnedBuf {}
+    impl PinnedBuf {
+        fn alloc(bytes: usize) -> Option<Self> {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe { v100_sm70_mg_host_alloc_pinned(&mut p, bytes) };
+            if rc == 0 && !p.is_null() {
+                Some(Self { ptr: p, _bytes: bytes })
+            } else {
+                None
+            }
+        }
+    }
+    impl Drop for PinnedBuf {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { let _ = v100_sm70_mg_host_free_pinned(self.ptr); }
+                self.ptr = std::ptr::null_mut();
+            }
+        }
+    }
+
+    struct PinnedArHost {
+        stages: Vec<PinnedBuf>,
+        sum_buf: PinnedBuf,
+        cap_bytes: usize,
+    }
+    impl PinnedArHost {
+        fn try_new(tp: usize, cap_bytes: usize) -> Option<Self> {
+            if tp <= 1 { return None; }
+            let mut stages = Vec::with_capacity(tp);
+            for _ in 0..tp {
+                stages.push(PinnedBuf::alloc(cap_bytes)?);
+            }
+            let sum_buf = PinnedBuf::alloc(cap_bytes)?;
+            let _ = f16_to_f32_lut();
+            Some(Self { stages, sum_buf, cap_bytes })
+        }
+    }
+
+    #[derive(Clone)]
+    struct DecodeItemSpec {
+        slot: usize,
+        tok_id: i32,
+        pos: usize,
+        greedy: bool,
+        sampling: SamplingParams,
+        min_p: f32,
+    }
+
+    #[derive(Clone)]
+    enum BatchStep {
+        Shutdown,
+        RestorePrefix {
+            slot: usize,
+            entry: Arc<MusePrefixEntry>,
+            include_df: bool,
+        },
+        PrefillChunk {
+            slot: usize,
+            tok_ids: Vec<i32>,
+            pos_start: usize,
+            capture_taps: bool,
+            save_prefix_len: Option<usize>,
+            save_prefix_df: bool,
+            sample_after: Option<(SamplingParams, f32)>,
+        },
+        SingleDflash {
+            cur_tok: i32,
+            cur_pos: usize,
+            greedy: bool,
+            sampling: SamplingParams,
+            min_p: f32,
+        },
+        SingleM1Graph {
+            cur_tok: i32,
+            cur_pos: usize,
+        },
+        BatchedDecode {
+            items: Vec<DecodeItemSpec>,
+        },
+    }
+
     struct SharedPeerBus {
         tp: usize,
         sync: CancellableSyncBus,
         devs: Vec<i32>,
         p2p_all_ok: bool,
         graph_enabled: bool,
+        pinned_ar: Option<PinnedArHost>,
         ptrs: Mutex<[[usize; 4]; 2]>,
+        rank_mem_info: Mutex<[(usize, usize); 4]>,
         cands: Mutex<Vec<Vec<(i32, f32)>>>,
-        df_top16: Mutex<Vec<Vec<Vec<(i32, f32)>>>>, // [rank][slot 0..15] -> 16 cands
+        df_top16: Mutex<Vec<Vec<Vec<(i32, f32)>>>>, // [rank][row] -> cands
         full_shards: Mutex<Vec<Vec<f32>>>,
+        batch_full_need: Mutex<Vec<usize>>,
         next_token: Mutex<i32>,
         draft_tokens: Mutex<Vec<i32>>,
+        batch_next_tokens: Mutex<Vec<i32>>,
+        df_verify_res: Mutex<(usize, i32)>,
+        batch_step: Mutex<Option<BatchStep>>,
         ll8b_inboxes: Mutex<[u64; 4]>,
         p2p_bar_ptrs: Mutex<[u64; 4]>,
         p2p_branch_ptrs: Mutex<[usize; 4]>,
         p2p_dfo_ptrs: Mutex<[usize; 4]>,
         graph_ok_mask: Mutex<u32>,
-        step_cancelled: Mutex<bool>,
         quiesced: (Mutex<(usize, bool)>, Condvar),
         prefix_cache: Mutex<MusePrefixCache>,
-        prefix_restore: Mutex<Option<Arc<MusePrefixEntry>>>,
-        prefix_save_flag: Mutex<bool>,
         prefix_save_blobs: Mutex<Vec<Vec<u8>>>,
         total_draft_proposed: AtomicU64,
         total_draft_accepted: AtomicU64,
         total_draft_steps: AtomicU64,
+        active_slots: AtomicUsize,
+        queued_requests: AtomicUsize,
+        total_requests: AtomicU64,
     }
 
     impl SharedPeerBus {
         fn new(devs: Vec<i32>, p2p_all_ok: bool, graph_enabled: bool) -> Self {
             let tp = devs.len();
+            let pinned_ar = if tp > 1 && !p2p_all_ok {
+                PinnedArHost::try_new(tp, MAX_PREFILL_CHUNK * MG_H * 2)
+            } else {
+                None
+            };
             Self {
                 tp,
                 sync: CancellableSyncBus::new(tp),
                 devs,
                 p2p_all_ok,
                 graph_enabled,
+                pinned_ar,
                 ptrs: Mutex::new([[0usize; 4]; 2]),
+                rank_mem_info: Mutex::new([(0, 0); 4]),
                 cands: Mutex::new(vec![Vec::new(); tp]),
                 df_top16: Mutex::new(vec![Vec::new(); tp]),
                 full_shards: Mutex::new(vec![Vec::new(); tp]),
+                batch_full_need: Mutex::new(Vec::new()),
                 next_token: Mutex::new(MG_EOS_ID),
                 draft_tokens: Mutex::new(Vec::new()),
+                batch_next_tokens: Mutex::new(Vec::new()),
+                df_verify_res: Mutex::new((0, MG_EOS_ID)),
+                batch_step: Mutex::new(None),
                 ll8b_inboxes: Mutex::new([0u64; 4]),
                 p2p_bar_ptrs: Mutex::new([0u64; 4]),
                 p2p_branch_ptrs: Mutex::new([0usize; 4]),
                 p2p_dfo_ptrs: Mutex::new([0usize; 4]),
                 graph_ok_mask: Mutex::new(0u32),
-                step_cancelled: Mutex::new(false),
                 quiesced: (Mutex::new((0, false)), Condvar::new()),
                 prefix_cache: Mutex::new(MusePrefixCache::new(muse_prefix_cache_bytes_from_env())),
-                prefix_restore: Mutex::new(None),
-                prefix_save_flag: Mutex::new(false),
                 prefix_save_blobs: Mutex::new(vec![Vec::new(); tp]),
                 total_draft_proposed: AtomicU64::new(0),
                 total_draft_accepted: AtomicU64::new(0),
                 total_draft_steps: AtomicU64::new(0),
+                active_slots: AtomicUsize::new(0),
+                queued_requests: AtomicUsize::new(0),
+                total_requests: AtomicU64::new(0),
             }
         }
 
@@ -1879,13 +2284,43 @@ mod cuda_rt {
             if self.tp == 1 {
                 return Ok(());
             }
+            let bytes = n_elems * 2;
+            if !self.p2p_all_ok {
+                if let Some(ref pa) = self.pinned_ar {
+                    if bytes <= pa.cap_bytes {
+                        let stage_ptr = pa.stages[rank].ptr;
+                        let r1 = unsafe {
+                            ck(v100_sm70_memcpy_d2h(stage_ptr, my_buf, bytes, st), "ar_pin_d2h")
+                                .and_then(|_| ck(v100_sm70_stream_sync(st), "ar_pin_d2h_sync"))
+                        };
+                        if let Err(e) = r1 { self.sync.fail_engine(format!("rank {} {}", rank, e)); return Err(e); }
+                        self.sync.step_barrier()?;
+                        let chunk = (n_elems + self.tp - 1) / self.tp;
+                        let c0 = (rank * chunk).min(n_elems);
+                        let c1 = ((rank + 1) * chunk).min(n_elems);
+                        if c0 < c1 {
+                            unsafe {
+                                let mut srcs: Vec<&[u16]> = Vec::with_capacity(self.tp);
+                                for r in 0..self.tp {
+                                    srcs.push(std::slice::from_raw_parts(pa.stages[r].ptr as *const u16, n_elems));
+                                }
+                                let dst_chunk = std::slice::from_raw_parts_mut((pa.sum_buf.ptr as *mut u16).add(c0), c1 - c0);
+                                sum_f16_slices_into_chunk(&srcs, dst_chunk, c0);
+                            }
+                        }
+                        self.sync.step_barrier()?;
+                        let r2 = unsafe { ck(v100_sm70_memcpy_h2d(my_buf, pa.sum_buf.ptr, bytes, st), "ar_pin_h2d") };
+                        if let Err(e) = r2 { self.sync.fail_engine(format!("rank {} {}", rank, e)); return Err(e); }
+                        return Ok(());
+                    }
+                }
+            }
             if let Err(e) = unsafe { ck(v100_sm70_stream_sync(st), "ar_pre_sync") } {
                 self.sync.fail_engine(format!("rank {} {}", rank, e));
                 return Err(e);
             }
             { self.ptrs.lock().unwrap_or_else(|e| e.into_inner())[slot][rank] = my_buf as usize; }
             self.sync.step_barrier()?;
-            let bytes = n_elems * 2;
             if self.p2p_all_ok && self.tp == 4 {
                 let snap = { self.ptrs.lock().unwrap_or_else(|e| e.into_inner())[slot] };
                 let r1 = unsafe {
@@ -2049,6 +2484,19 @@ mod cuda_rt {
         capture_taps: bool,
         ar: &mut ArMode<'_>,
     ) -> Result<(), String> {
+        run_target_forward_slot(rm, bus, 0, m, pos_fallback, d_pos_opt, capture_taps, ar)
+    }
+
+    fn run_target_forward_slot(
+        rm: &RankModel,
+        bus: &SharedPeerBus,
+        slot: usize,
+        m: i32,
+        pos_fallback: i32,
+        d_pos_opt: Option<*const i32>,
+        capture_taps: bool,
+        ar: &mut ArMode<'_>,
+    ) -> Result<(), String> {
         let sc = &rm.sc;
         let st = rm.stream.raw;
         let d_pos = d_pos_opt.unwrap_or(std::ptr::null());
@@ -2092,15 +2540,18 @@ mod cuda_rt {
                 let ring_cap = if lyr.is_global { 0 } else { MG_SWA_RING_CAP as i32 };
                 let use_rope = if lyr.is_global { 0 } else { 1 };
                 let swa_win = if lyr.is_global { 0 } else { MG_SWA_WIN as i32 };
+                let slot_off = slot * lyr.kv_cap * rm.kvh_rank * MG_HD * 2;
+                let k_slot = (lyr.k_cache.ptr as *mut u8).add(slot_off) as *mut c_void;
+                let v_slot = (lyr.v_cache.ptr as *mut u8).add(slot_off) as *mut c_void;
                 ck(v100_sm70_mg_qk_norm_rope_kv_write_gqa_f16(
                     q_ptr, k_ptr, v_ptr,
-                    lyr.k_cache.ptr, lyr.v_cache.ptr,
+                    k_slot, v_slot,
                     d_pos, pos_fallback, m, rm.qh_rank as i32, rm.kvh_rank as i32, MG_HD as i32,
                     ring_cap, use_rope, MG_ROPE_THETA, MG_QK_SCALE, MG_RMS_EPS, st,
                 ), "qk_rope_kv")?;
                 ck(v100_sm70_mg_mqa_attn_gated_gqa_f16(
                     q_ptr, g_ptr,
-                    lyr.k_cache.ptr, lyr.v_cache.ptr, sc.att_out.ptr,
+                    k_slot as *const c_void, v_slot as *const c_void, sc.att_out.ptr,
                     d_pos, pos_fallback, m, rm.qh_rank as i32, rm.kvh_rank as i32, MG_HD as i32,
                     swa_win, ring_cap, st,
                 ), "mqa_gated")?;
@@ -2134,6 +2585,107 @@ mod cuda_rt {
     }
 
     /// DFlash-2 컨텍스트 KV에 `sc.d_tap[0..n_toks]`를 `pos_start .. pos_start + n_toks`로 append.
+    fn run_target_forward_batch(
+        rm: &RankModel,
+        bus: &SharedPeerBus,
+        m: i32,
+        ar: &mut ArMode<'_>,
+    ) -> Result<(), String> {
+        let sc = &rm.sc;
+        let st = rm.stream.raw;
+        unsafe {
+            ck(v100_sm70_mg_fq4_embed_lookup_f16(
+                sc.d_tok_ids.as_i32(), rm.embed.qw.as_u32(), rm.embed.wmeta.ptr,
+                std::ptr::null_mut(), sc.d_emb_norm.ptr,
+                m, MG_VOCAB as i32, MG_H as i32, MG_RMS_EPS, st,
+            ), "mg_b_embed")?;
+            ck(v100_sm70_dflash2_f16_to_f32(sc.d_emb_norm.ptr, sc.h_f32.as_f32_mut(), m * (MG_H as i32), st), "mg_b_emb_f32")?;
+        }
+        let n_ar = (m as usize) * MG_H;
+        for lyr in &rm.layers {
+            unsafe {
+                ck(v100_sm70_mg_rmsnorm_f32_to_f16(sc.h_f32.as_f32(), lyr.in_ln.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st), "b_in_ln")?;
+                fq4_lin(sc.x_norm.ptr, &lyr.qkvg_proj, sc.qkvg_buf.ptr, sc, m, st, "b_qkvg")?;
+                let (q_ptr, k_ptr, v_ptr, g_ptr) = if m == 1 {
+                    let base = sc.qkvg_buf.ptr as *mut u8;
+                    let q_b = rm.qh_rank * MG_HD * 2;
+                    let kv_b = rm.kvh_rank * MG_HD * 2;
+                    (
+                        base as *mut c_void,
+                        base.add(q_b) as *const c_void,
+                        base.add(q_b + kv_b) as *const c_void,
+                        base.add(q_b + 2 * kv_b) as *const c_void,
+                    )
+                } else {
+                    ck(v100_sm70_mg_split_qkvg_f16(
+                        sc.qkvg_buf.ptr, sc.q_buf.ptr, sc.k_buf.ptr, sc.v_buf.ptr, sc.gate_buf.ptr,
+                        m, (rm.qh_rank * MG_HD) as i32, (rm.kvh_rank * MG_HD) as i32, st,
+                    ), "b_split_qkvg")?;
+                    (sc.q_buf.ptr, sc.k_buf.ptr as *const c_void, sc.v_buf.ptr as *const c_void, sc.gate_buf.ptr as *const c_void)
+                };
+                let ring_cap = if lyr.is_global { 0 } else { MG_SWA_RING_CAP as i32 };
+                let use_rope = if lyr.is_global { 0 } else { 1 };
+                let swa_win = if lyr.is_global { 0 } else { MG_SWA_WIN as i32 };
+                ck(v100_sm70_mg_qk_norm_rope_kv_write_gqa_batch_f16(
+                    q_ptr, k_ptr, v_ptr,
+                    lyr.k_cache.ptr, lyr.v_cache.ptr,
+                    sc.d_slot_ids.as_i32(), sc.d_pos_arr.as_i32(),
+                    m, rm.qh_rank as i32, rm.kvh_rank as i32, MG_HD as i32,
+                    lyr.kv_cap as i32, ring_cap, use_rope, MG_ROPE_THETA, MG_QK_SCALE, MG_RMS_EPS, st,
+                ), "b_qk_rope_kv")?;
+                ck(v100_sm70_mg_mqa_attn_gated_gqa_batch_f16(
+                    q_ptr, g_ptr,
+                    lyr.k_cache.ptr, lyr.v_cache.ptr, sc.att_out.ptr,
+                    sc.d_slot_ids.as_i32(), sc.d_pos_arr.as_i32(),
+                    m, rm.qh_rank as i32, rm.kvh_rank as i32, MG_HD as i32,
+                    lyr.kv_cap as i32, swa_win, ring_cap, st,
+                ), "b_mqa_gated")?;
+                fq4_lin(sc.att_out.ptr, &lyr.o_proj, sc.branch_out.ptr, sc, m, st, "b_o_proj")?;
+            }
+            do_allreduce_f16(bus, sc, rm.rank, 0, sc.branch_out.ptr, n_ar, st, ar)?;
+            unsafe {
+                ck(v100_sm70_mg_post_norm_add_f16_to_f32(
+                    sc.branch_out.ptr, lyr.post_att_ln.ptr, sc.h_f32.as_f32_mut(), m, MG_H as i32, MG_POST_NORM_EPS, st,
+                ), "b_post_att_ln")?;
+                ck(v100_sm70_mg_rmsnorm_f32_to_f16(
+                    sc.h_f32.as_f32(), lyr.pre_ffn_ln.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st,
+                ), "b_pre_ffn_ln")?;
+                fq4_lin(sc.x_norm.ptr, &lyr.mlp_gu, sc.mlp_gu_buf.ptr, sc, m, st, "b_mlp_gu")?;
+                ck(v100_sm70_mg_fused_gu_swiglu_f16(sc.mlp_gu_buf.ptr, sc.mlp_mid.ptr, m, rm.inter_rank as i32, st), "b_gu_swiglu")?;
+                fq4_lin(sc.mlp_mid.ptr, &lyr.mlp_down, sc.branch_out.ptr, sc, m, st, "b_mlp_down")?;
+            }
+            do_allreduce_f16(bus, sc, rm.rank, 1, sc.branch_out.ptr, n_ar, st, ar)?;
+            unsafe {
+                ck(v100_sm70_mg_post_norm_add_f16_to_f32(
+                    sc.branch_out.ptr, lyr.post_ffn_ln.ptr, sc.h_f32.as_f32_mut(), m, MG_H as i32, MG_POST_NORM_EPS, st,
+                ), "b_post_ffn_ln")?;
+            }
+        }
+        unsafe {
+            ck(v100_sm70_mg_rmsnorm_f32_to_f16(
+                sc.h_f32.as_f32(), rm.final_norm.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st,
+            ), "b_final_norm")?;
+        }
+        Ok(())
+    }
+
+    fn check_p2p_timeouts_and_sync(rm: &RankModel, bus: &SharedPeerBus) -> Result<(), String> {
+        let st = rm.stream.raw;
+        let mut ll8b_to = 0u32;
+        unsafe {
+            if bus.tp > 1 && bus.p2p_all_ok {
+                ck(v100_sm70_memcpy_d2h(&mut ll8b_to as *mut u32 as *mut c_void, rm.sc.d_ll8b_timeouts.ptr, 4, st), "p2p_to_d2h")?;
+            }
+            ck(v100_sm70_stream_sync(st), "p2p_to_sync")?;
+        }
+        if ll8b_to != 0 {
+            let msg = format!("rank {} P2P/LL8B barrier timeout (timeouts={})", rm.rank, ll8b_to);
+            bus.sync.fail_engine(msg.clone());
+            return Err(msg);
+        }
+        Ok(())
+    }
+
     fn run_dflash_append_ctx(rm: &RankModel, n_toks: usize, pos_start: usize) -> Result<(), String> {
         let df = match rm.dflash.as_ref() {
             Some(d) => d,
@@ -2387,29 +2939,26 @@ mod cuda_rt {
         bus.sync.step_barrier()?;
         if rm.rank == 0 {
             let c = bus.cands.lock().unwrap_or_else(|e| e.into_inner());
-            if min_p <= 0.0 {
-                use crate::serve_http::sample_from_candidates;
+            let top64_bounded = sampling.top_k > 0 && sampling.top_k <= 64;
+            if top64_bounded && min_p <= 0.0 {
                 let mut merged: Vec<(i32, f32)> = Vec::with_capacity(bus.tp * 64);
                 for r in 0..bus.tp {
                     for &(id, v) in &c[r] {
-                        if id >= 0 && !v.is_nan() {
+                        if id >= 0 && v.is_finite() {
                             merged.push((id, v));
                         }
                     }
                 }
-                merged.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                if sampling.top_k > 0 && merged.len() > sampling.top_k {
-                    merged.truncate(sampling.top_k);
-                }
-                let tok = if merged.is_empty() {
-                    MG_EOS_ID
+                let probs = build_filtered_probs(&merged, sampling, 0.0);
+                let tok = sample_from_prob_slice(&probs, MG_EOS_ID, rng);
+                *bus.next_token.lock().unwrap_or_else(|e| e.into_inner()) = tok;
+            } else if min_p > 0.0 {
+                if let Some(min_logit) = nemochonk_min_p_top64_covers(&c, rm.vocab_rank, sampling.temperature, min_p) {
+                    let tok = sample_from_top64_with_min_p(&c, sampling, min_logit, rng);
+                    *bus.next_token.lock().unwrap_or_else(|e| e.into_inner()) = tok;
                 } else {
-                    sample_from_candidates(&merged, sampling, rng)
-                };
-                *bus.next_token.lock().unwrap_or_else(|e| e.into_inner()) = tok;
-            } else if let Some(min_logit) = nemochonk_min_p_top64_covers(&c, rm.vocab_rank, sampling.temperature, min_p) {
-                let tok = sample_from_top64_with_min_p(&c, sampling, min_logit, rng);
-                *bus.next_token.lock().unwrap_or_else(|e| e.into_inner()) = tok;
+                    *bus.next_token.lock().unwrap_or_else(|e| e.into_inner()) = -1;
+                }
             } else {
                 *bus.next_token.lock().unwrap_or_else(|e| e.into_inner()) = -1;
             }
@@ -2451,12 +3000,10 @@ mod cuda_rt {
                 m as i32, rm.vocab_rank as i32, MG_H as i32,
                 MG_OUTPUT_MULT, MG_SOFTCAP, st,
             ), "lmhead_b")?;
-            for i in 0..m {
-                ck(v100_sm70_ml5_argmax_f32(
-                    sc.logits_f32.as_f32().add(i * rm.vocab_rank), rm.vocab_rank as i32,
-                    sc.d_arg_ids.as_i32_mut().add(i), sc.d_arg_vals.as_f32_mut().add(i), st,
-                ), "arg_b")?;
-            }
+            ck(v100_sm70_mg_argmax_batch_f32(
+                sc.logits_f32.as_f32(), m as i32, rm.vocab_rank as i32,
+                sc.d_arg_ids.as_i32_mut(), sc.d_arg_vals.as_f32_mut(), st,
+            ), "arg_b")?;
             ck(v100_sm70_memcpy_d2h(lids.as_mut_ptr() as *mut c_void, sc.d_arg_ids.ptr, m * 4, st), "arg_bi")?;
             ck(v100_sm70_memcpy_d2h(lvals.as_mut_ptr() as *mut c_void, sc.d_arg_vals.ptr, m * 4, st), "arg_bv")?;
             ck(v100_sm70_stream_sync(st), "arg_bs")?;
@@ -2488,6 +3035,308 @@ mod cuda_rt {
     /// CUDA Graph 캡처 및 런치: 타깃 52층 + LM Head + Argmax
     /// - TP1: M=1 및 M=16 모두 단일 GPU 순수 CUDA Graph
     /// - TP2/TP4: M=1은 L2-상주 LL8B CUDA Graph, M=16은 16B GPU-side P2P 배리어 + 1-pass NVLink CUDA Graph
+    /// Batched sampling for M = 1..64 active slots (supports mixed greedy T=0 and T>0 in the same batch).
+    fn sample_batch_tokens(
+        rm: &RankModel,
+        bus: &SharedPeerBus,
+        items: &[DecodeItemSpec],
+        rngs: &mut [u64],
+    ) -> Result<Vec<i32>, String> {
+        let m = items.len();
+        let sc = &rm.sc;
+        let st = rm.stream.raw;
+        let all_greedy = items.iter().all(|it| it.greedy);
+        unsafe {
+            ck(v100_sm70_mg_fq4_lmhead_ws_f32(
+                sc.x_norm.ptr, rm.lm_head.qw.as_u32(), rm.lm_head.wmeta.ptr,
+                sc.logits_f32.as_f32_mut(), sc.deq_ws.ptr, sc.deq_ws.bytes,
+                m as i32, rm.vocab_rank as i32, MG_H as i32,
+                MG_OUTPUT_MULT, MG_SOFTCAP, st,
+            ), "b_lmhead")?;
+        }
+        if all_greedy {
+            let mut lids = vec![0i32; m];
+            let mut lvals = vec![f32::NEG_INFINITY; m];
+            let mut ll8b_to = 0u32;
+            unsafe {
+                ck(v100_sm70_mg_argmax_batch_f32(
+                    sc.logits_f32.as_f32(), m as i32, rm.vocab_rank as i32,
+                    sc.d_arg_ids.as_i32_mut(), sc.d_arg_vals.as_f32_mut(), st,
+                ), "b_arg")?;
+                ck(v100_sm70_memcpy_d2h(lids.as_mut_ptr() as *mut c_void, sc.d_arg_ids.ptr, m * 4, st), "b_argi")?;
+                ck(v100_sm70_memcpy_d2h(lvals.as_mut_ptr() as *mut c_void, sc.d_arg_vals.ptr, m * 4, st), "b_argv")?;
+                if bus.tp > 1 && bus.p2p_all_ok {
+                    ck(v100_sm70_memcpy_d2h(&mut ll8b_to as *mut u32 as *mut c_void, sc.d_ll8b_timeouts.ptr, 4, st), "b_to")?;
+                }
+                ck(v100_sm70_stream_sync(st), "b_args")?;
+            }
+            if ll8b_to != 0 {
+                let msg = format!("rank {} P2P barrier timeout (timeouts={})", rm.rank, ll8b_to);
+                bus.sync.fail_engine(msg.clone());
+                return Err(msg);
+            }
+            if bus.tp == 1 {
+                return Ok(lids);
+            }
+            let voff = rm.vocab_start as i32;
+            let pairs: Vec<(i32, f32)> = (0..m).map(|i| (voff + lids[i], lvals[i])).collect();
+            { bus.cands.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = pairs; }
+            bus.sync.step_barrier()?;
+            if rm.rank == 0 {
+                let c = bus.cands.lock().unwrap_or_else(|e| e.into_inner());
+                let mut out = vec![MG_EOS_ID; m];
+                for i in 0..m {
+                    let mut best = (MG_EOS_ID, f32::NEG_INFINITY);
+                    for r in 0..bus.tp {
+                        let (tid, tv) = c[r][i];
+                        if tv > best.1 { best = (tid, tv); }
+                    }
+                    out[i] = best.0;
+                }
+                *bus.batch_next_tokens.lock().unwrap_or_else(|e| e.into_inner()) = out;
+            }
+            bus.sync.step_barrier()?;
+            return Ok(bus.batch_next_tokens.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        }
+
+        // Mixed or non-greedy batch: run argmax for all rows + topk64 for non-greedy rows
+        let mut lids = vec![0i32; m];
+        let mut lvals = vec![f32::NEG_INFINITY; m];
+        let mut tids = vec![0i32; m * 64];
+        let mut tvals = vec![0.0f32; m * 64];
+        let mut ll8b_to = 0u32;
+        unsafe {
+            ck(v100_sm70_mg_argmax_batch_f32(
+                sc.logits_f32.as_f32(), m as i32, rm.vocab_rank as i32,
+                sc.d_arg_ids.as_i32_mut(), sc.d_arg_vals.as_f32_mut(), st,
+            ), "bm_arg")?;
+            for (i, it) in items.iter().enumerate() {
+                if !it.greedy {
+                    ck(v100_sm70_ml5_topk64_f32(
+                        sc.logits_f32.as_f32().add(i * rm.vocab_rank), rm.vocab_rank as i32, 64,
+                        sc.d_top_ids.as_i32_mut().add(i * 64), sc.d_top_vals.as_f32_mut().add(i * 64), st,
+                    ), "bm_t64")?;
+                }
+            }
+            ck(v100_sm70_memcpy_d2h(lids.as_mut_ptr() as *mut c_void, sc.d_arg_ids.ptr, m * 4, st), "bm_ai")?;
+            ck(v100_sm70_memcpy_d2h(lvals.as_mut_ptr() as *mut c_void, sc.d_arg_vals.ptr, m * 4, st), "bm_av")?;
+            ck(v100_sm70_memcpy_d2h(tids.as_mut_ptr() as *mut c_void, sc.d_top_ids.ptr, m * 64 * 4, st), "bm_ti")?;
+            ck(v100_sm70_memcpy_d2h(tvals.as_mut_ptr() as *mut c_void, sc.d_top_vals.ptr, m * 64 * 4, st), "bm_tv")?;
+            if bus.tp > 1 && bus.p2p_all_ok {
+                ck(v100_sm70_memcpy_d2h(&mut ll8b_to as *mut u32 as *mut c_void, sc.d_ll8b_timeouts.ptr, 4, st), "bm_to")?;
+            }
+            ck(v100_sm70_stream_sync(st), "bm_sync")?;
+        }
+        if ll8b_to != 0 {
+            let msg = format!("rank {} P2P barrier timeout (timeouts={})", rm.rank, ll8b_to);
+            bus.sync.fail_engine(msg.clone());
+            return Err(msg);
+        }
+        let voff = rm.vocab_start as i32;
+        let mut per_row: Vec<Vec<(i32, f32)>> = Vec::with_capacity(m);
+        for (i, it) in items.iter().enumerate() {
+            if it.greedy {
+                per_row.push(vec![(voff + lids[i], lvals[i])]);
+            } else {
+                let base = i * 64;
+                per_row.push((0..64).map(|k| (voff + tids[base + k], tvals[base + k])).collect());
+            }
+        }
+        { bus.df_top16.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = per_row; }
+        bus.sync.step_barrier()?;
+
+        if rm.rank == 0 {
+            let all = bus.df_top16.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = vec![MG_EOS_ID; m];
+            let mut need_full: Vec<usize> = Vec::new();
+            for (i, it) in items.iter().enumerate() {
+                if it.greedy {
+                    let mut best = (MG_EOS_ID, f32::NEG_INFINITY);
+                    for r in 0..bus.tp {
+                        if let Some(&(tid, tv)) = all[r][i].first() {
+                            if tv > best.1 { best = (tid, tv); }
+                        }
+                    }
+                    out[i] = best.0;
+                } else {
+                    let row_ranks: Vec<Vec<(i32, f32)>> = (0..bus.tp).map(|r| all[r][i].clone()).collect();
+                    let top64_bounded = it.sampling.top_k > 0 && it.sampling.top_k <= 64;
+                    if top64_bounded && it.min_p <= 0.0 {
+                        let mut merged: Vec<(i32, f32)> = Vec::with_capacity(bus.tp * 64);
+                        for r in 0..bus.tp {
+                            for &(id, v) in &row_ranks[r] {
+                                if id >= 0 && v.is_finite() { merged.push((id, v)); }
+                            }
+                        }
+                        let probs = build_filtered_probs(&merged, &it.sampling, 0.0);
+                        out[i] = sample_from_prob_slice(&probs, MG_EOS_ID, &mut rngs[it.slot]);
+                    } else if it.min_p > 0.0 {
+                        if let Some(min_l) = nemochonk_min_p_top64_covers(&row_ranks, rm.vocab_rank, it.sampling.temperature, it.min_p) {
+                            out[i] = sample_from_top64_with_min_p(&row_ranks, &it.sampling, min_l, &mut rngs[it.slot]);
+                        } else {
+                            need_full.push(i);
+                        }
+                    } else {
+                        need_full.push(i);
+                    }
+                }
+            }
+            *bus.batch_next_tokens.lock().unwrap_or_else(|e| e.into_inner()) = out;
+            *bus.batch_full_need.lock().unwrap_or_else(|e| e.into_inner()) = need_full;
+        }
+        bus.sync.step_barrier()?;
+        let need_full = bus.batch_full_need.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for row_i in need_full {
+            let mut shard = vec![0.0f32; rm.vocab_rank];
+            unsafe {
+                let src = sc.logits_f32.as_f32().add(row_i * rm.vocab_rank) as *const c_void;
+                ck(v100_sm70_memcpy_d2h(shard.as_mut_ptr() as *mut c_void, src, rm.vocab_rank * 4, st), "bm_fd2h")?;
+                ck(v100_sm70_stream_sync(st), "bm_fsync")?;
+            }
+            { bus.full_shards.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = shard; }
+            bus.sync.step_barrier()?;
+            if rm.rank == 0 {
+                let fs = bus.full_shards.lock().unwrap_or_else(|e| e.into_inner());
+                let mut full = Vec::with_capacity(MG_VOCAB);
+                for r in 0..bus.tp { full.extend_from_slice(&fs[r]); }
+                let it = &items[row_i];
+                let tok = sample_from_full_logits(&full, &it.sampling, it.min_p, &mut rngs[it.slot]);
+                bus.batch_next_tokens.lock().unwrap_or_else(|e| e.into_inner())[row_i] = tok;
+            }
+            bus.sync.step_barrier()?;
+        }
+        Ok(bus.batch_next_tokens.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// Lossless T > 0 DFlash-2 verification: runs target M=16 forward (zero host sync on V100 P2P),
+    /// extracts top64 candidates per position, and applies exact deterministic-draft rejection sampling.
+    fn verify_dflash_block_sampling(
+        rm: &mut RankModel,
+        bus: &SharedPeerBus,
+        v_ids: &[i32],
+        drafts: &[i32],
+        cur_pos: usize,
+        sampling: &SamplingParams,
+        min_p: f32,
+        rng: &mut u64,
+    ) -> Result<(usize, i32), String> {
+        let m = v_ids.len();
+        let sc = &rm.sc;
+        let st = rm.stream.raw;
+        let use_p2p = bus.tp > 1 && bus.p2p_all_ok;
+        let mut p2p_off = 0u32;
+        unsafe {
+            ck(v100_sm70_memcpy_h2d(sc.d_tok_ids.ptr, v_ids.as_ptr() as *const c_void, m * 4, st), "dfs_ids")?;
+            if use_p2p {
+                let p2p_seq = rm.p2p_bar_seq;
+                rm.p2p_bar_seq = rm.p2p_bar_seq.wrapping_add(TARGET_P2P_BAR_COUNT_M16);
+                ck(v100_sm70_memcpy_h2d(sc.d_p2p_base_seq.ptr, &p2p_seq as *const u32 as *const c_void, 4, st), "dfs_seq")?;
+            }
+        }
+        let mut ar = if use_p2p {
+            ArMode::P2pGpu { seq_off: &mut p2p_off, d_base_seq: sc.d_p2p_base_seq.ptr as *const u32, peer_bufs: rm.peer_branch_ptrs }
+        } else {
+            ArMode::HostSync
+        };
+        run_target_forward(rm, bus, m as i32, cur_pos as i32, None, true, &mut ar)?;
+        let mut tids = vec![0i32; m * 64];
+        let mut tvals = vec![0.0f32; m * 64];
+        let mut ll8b_to = 0u32;
+        unsafe {
+            ck(v100_sm70_mg_fq4_lmhead_ws_f32(
+                sc.x_norm.ptr, rm.lm_head.qw.as_u32(), rm.lm_head.wmeta.ptr,
+                sc.logits_f32.as_f32_mut(), sc.deq_ws.ptr, sc.deq_ws.bytes,
+                m as i32, rm.vocab_rank as i32, MG_H as i32,
+                MG_OUTPUT_MULT, MG_SOFTCAP, st,
+            ), "dfs_lm")?;
+            for i in 0..m {
+                ck(v100_sm70_ml5_topk64_f32(
+                    sc.logits_f32.as_f32().add(i * rm.vocab_rank), rm.vocab_rank as i32, 64,
+                    sc.d_top_ids.as_i32_mut().add(i * 64), sc.d_top_vals.as_f32_mut().add(i * 64), st,
+                ), "dfs_t64")?;
+            }
+            ck(v100_sm70_memcpy_d2h(tids.as_mut_ptr() as *mut c_void, sc.d_top_ids.ptr, m * 64 * 4, st), "dfs_ti")?;
+            ck(v100_sm70_memcpy_d2h(tvals.as_mut_ptr() as *mut c_void, sc.d_top_vals.ptr, m * 64 * 4, st), "dfs_tv")?;
+            if use_p2p {
+                ck(v100_sm70_memcpy_d2h(&mut ll8b_to as *mut u32 as *mut c_void, sc.d_ll8b_timeouts.ptr, 4, st), "dfs_to")?;
+            }
+            ck(v100_sm70_stream_sync(st), "dfs_sync")?;
+        }
+        if ll8b_to != 0 {
+            let msg = format!("rank {} P2P barrier timeout in DFlash sampling (timeouts={})", rm.rank, ll8b_to);
+            bus.sync.fail_engine(msg.clone());
+            return Err(msg);
+        }
+        let voff = rm.vocab_start as i32;
+        let mut per_row: Vec<Vec<(i32, f32)>> = Vec::with_capacity(m);
+        for i in 0..m {
+            let base = i * 64;
+            per_row.push((0..64).map(|k| (voff + tids[base + k], tvals[base + k])).collect());
+        }
+        { bus.df_top16.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = per_row; }
+        bus.sync.step_barrier()?;
+        let top64_bounded = sampling.top_k > 0 && sampling.top_k <= 64;
+        let need_full_rows: Vec<usize> = if top64_bounded {
+            Vec::new()
+        } else {
+            let all = bus.df_top16.lock().unwrap_or_else(|e| e.into_inner());
+            let mut nf = Vec::new();
+            for i in 0..m {
+                let row_ranks: Vec<Vec<(i32, f32)>> = (0..bus.tp).map(|r| all[r][i].clone()).collect();
+                let covered = min_p > 0.0
+                    && nemochonk_min_p_top64_covers(&row_ranks, rm.vocab_rank, sampling.temperature, min_p).is_some();
+                if !covered {
+                    nf.push(i);
+                }
+            }
+            nf
+        };
+        let mut full_rows: Vec<(usize, Vec<(i32, f32)>)> = Vec::new();
+        for &row_i in &need_full_rows {
+            let mut shard = vec![0.0f32; rm.vocab_rank];
+            unsafe {
+                let row_ptr = sc.logits_f32.as_f32().add(row_i * rm.vocab_rank) as *const c_void;
+                ck(v100_sm70_memcpy_d2h(shard.as_mut_ptr() as *mut c_void, row_ptr, rm.vocab_rank * 4, st), "dfs_full_d2h")?;
+                ck(v100_sm70_stream_sync(st), "dfs_full_sync")?;
+            }
+            { bus.full_shards.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = shard; }
+            bus.sync.step_barrier()?;
+            if rm.rank == 0 {
+                let fs = bus.full_shards.lock().unwrap_or_else(|e| e.into_inner());
+                let mut full_cands: Vec<(i32, f32)> = Vec::with_capacity(MG_VOCAB);
+                for r in 0..bus.tp {
+                    let base = (r * rm.vocab_rank) as i32;
+                    for (idx, &val) in fs[r].iter().enumerate() {
+                        if val.is_finite() {
+                            full_cands.push((base + idx as i32, val));
+                        }
+                    }
+                }
+                full_rows.push((row_i, full_cands));
+            }
+            bus.sync.step_barrier()?;
+        }
+        if rm.rank == 0 {
+            let all = bus.df_top16.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cands_per_pos: Vec<Vec<(i32, f32)>> = Vec::with_capacity(m);
+            for i in 0..m {
+                if let Some(pos) = full_rows.iter().position(|(ri, _)| *ri == i) {
+                    cands_per_pos.push(std::mem::take(&mut full_rows[pos].1));
+                } else {
+                    let mut merged: Vec<(i32, f32)> = Vec::with_capacity(bus.tp * 64);
+                    for r in 0..bus.tp {
+                        merged.extend_from_slice(&all[r][i]);
+                    }
+                    cands_per_pos.push(merged);
+                }
+            }
+            let res = verify_deterministic_draft_rejection(drafts, &cands_per_pos, sampling, min_p, MG_EOS_ID, rng);
+            *bus.df_verify_res.lock().unwrap_or_else(|e| e.into_inner()) = res;
+        }
+        bus.sync.step_barrier()?;
+        Ok(*bus.df_verify_res.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     fn capture_target_graph(
         rm: &mut RankModel, bus: &SharedPeerBus, m: usize, capture_taps: bool,
     ) -> Result<bool, String> {
@@ -2710,241 +3559,575 @@ mod cuda_rt {
         }
     }
 
-    fn execute_job(
-        rm: &mut RankModel,
-        bus: &SharedPeerBus,
-        job: &GenJob,
-        tok: &BpeTokenizer,
-    ) -> Result<(), String> {
-        let prompt_len = job.prompt_ids.len();
-        if prompt_len == 0 || prompt_len >= rm.max_seq {
-            return Err(format!("prompt_len={} out of max_seq={}", prompt_len, rm.max_seq));
-        }
-        let greedy = job.sampling.temperature <= 1e-5;
-        let use_df = rm.dflash.is_some() && greedy && muse_dflash_enabled_from_env();
-        let mut rng: u64 = job.sampling.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
-        if rng == 0 { rng = 0x5555_AAAA_1234_5678; }
+    enum SlotPhase {
+        CheckPrefix,
+        Prefilling { next_pos: usize },
+        Decoding { cur_tok: i32, cur_pos: usize },
+    }
 
-        // 1. Prefix Cache lookup (rank 0) & broadcast
-        if rm.rank == 0 {
-            let hit = bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).lookup_longest(&job.prompt_ids, use_df);
-            *bus.prefix_restore.lock().unwrap_or_else(|e| e.into_inner()) = hit;
-        }
-        bus.sync.step_barrier()?;
-        let mut start_pos = 0usize;
-        if let Some(entry) = bus.prefix_restore.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            let plen = entry.tokens.len();
-            rm.restore_prefix_blob(&entry.rank_blobs[rm.rank], plen, use_df)?;
-            start_pos = plen;
-        }
-        bus.sync.step_barrier()?;
+    struct ActiveSlot {
+        job_id: u64,
+        job: Arc<GenJob>,
+        phase: SlotPhase,
+        use_df: bool,
+        generated: usize,
+        finish_reason: &'static str,
+        draft_accepted: usize,
+        draft_proposed: usize,
+        stop_m: NemoStopMatcher,
+        utf8_pend: Vec<u8>,
+    }
 
-        // 2. Prefill [start_pos .. prompt_len - 1], save prefix snapshot at prompt_len - 1, then final token
-        let save_len = prompt_len.saturating_sub(1);
-        let mut p = start_pos;
-        while p < save_len {
-            if rm.rank == 0 {
-                *bus.step_cancelled.lock().unwrap_or_else(|e| e.into_inner()) = job.cancel.load(Ordering::Acquire);
-            }
-            bus.sync.step_barrier()?;
-            if *bus.step_cancelled.lock().unwrap_or_else(|e| e.into_inner()) {
-                return Ok(());
-            }
-            let chunk = (save_len - p).min(MAX_PREFILL_CHUNK);
-            let ids = &job.prompt_ids[p..p + chunk];
-            unsafe {
-                ck(v100_sm70_memcpy_h2d(rm.sc.d_tok_ids.ptr, ids.as_ptr() as *const c_void, chunk * 4, rm.stream.raw), "pf_ids")?;
-            }
-            let mut ar = ArMode::HostSync;
-            run_target_forward(rm, bus, chunk as i32, p as i32, None, use_df, &mut ar)?;
-            if use_df {
-                run_dflash_append_ctx(rm, chunk, p)?;
-            }
-            p += chunk;
-        }
+    struct SchedulerState {
+        slots: Vec<Option<ActiveSlot>>,
+        rngs: Vec<u64>,
+        pending: VecDeque<Arc<GenJob>>,
+        next_job_id: u64,
+        df_owner_job_id: u64,
+        consec_prefill: usize,
+    }
 
-        // 3. Prefix Cache save at prompt_ids[..prompt_len - 1] (enables exact same-prompt warm hit!)
-        if save_len >= 16 {
-            if rm.rank == 0 {
-                let est = rm.est_prefix_rank_bytes(save_len, use_df) * rm.tp;
-                let want = bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).should_save(&job.prompt_ids[..save_len], use_df, est);
-                *bus.prefix_save_flag.lock().unwrap_or_else(|e| e.into_inner()) = want;
-            }
-            bus.sync.step_barrier()?;
-            if *bus.prefix_save_flag.lock().unwrap_or_else(|e| e.into_inner()) {
-                let blob = rm.capture_prefix_blob(save_len, use_df)?;
-                { bus.prefix_save_blobs.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = blob; }
-                bus.sync.step_barrier()?;
-                if rm.rank == 0 {
-                    let mut guard = bus.prefix_save_blobs.lock().unwrap_or_else(|e| e.into_inner());
-                    let blobs = std::mem::replace(&mut *guard, vec![Vec::new(); rm.tp]);
-                    drop(guard);
-                    bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(job.prompt_ids[..save_len].to_vec(), use_df, blobs);
-                }
-                bus.sync.step_barrier()?;
+    impl SchedulerState {
+        fn new(max_slots: usize) -> Self {
+            let mut slots = Vec::with_capacity(max_slots);
+            for _ in 0..max_slots { slots.push(None); }
+            Self {
+                slots,
+                rngs: vec![0x5555_AAAA_1234_5678u64; max_slots],
+                pending: VecDeque::new(),
+                next_job_id: 1,
+                df_owner_job_id: 0,
+                consec_prefill: 0,
             }
         }
 
-        // 4. Final prompt token [prompt_len - 1] -> first generated token
-        let last_tok_id = job.prompt_ids[prompt_len - 1];
-        unsafe {
-            ck(v100_sm70_memcpy_h2d(rm.sc.d_tok_ids.ptr, &last_tok_id as *const i32 as *const c_void, 4, rm.stream.raw), "pf_last_id")?;
+        fn active_count(&self) -> usize {
+            self.slots.iter().filter(|s| s.is_some()).count()
         }
-        let mut ar_last = ArMode::HostSync;
-        run_target_forward(rm, bus, 1, (prompt_len - 1) as i32, None, use_df, &mut ar_last)?;
-        if use_df {
-            run_dflash_append_ctx(rm, 1, prompt_len - 1)?;
-        }
-        let last_x = rm.sc.x_norm.ptr as *const c_void;
-        let mut cur_tok = sample_single_token(rm, bus, last_x, &job.sampling, job.min_p, &mut rng)?;
-        let mut cur_pos = prompt_len;
-        let mut generated = 0usize;
-        let mut finish_reason: &'static str = "length";
-        let mut draft_accepted_job = 0usize;
-        let mut draft_proposed_job = 0usize;
-        let mut stop_m = NemoStopMatcher::new(job.stop.clone());
-        let mut utf8_pend: Vec<u8> = Vec::new();
 
-        let my_rank = rm.rank;
-        let max_seq_lim = rm.max_seq;
-        let mut emit_and_check = |tid: i32, cpos: usize, gen_cnt: &mut usize, fin: &mut &'static str| -> bool {
+        fn emit_token_for_slot(
+            slot_opt: &mut Option<ActiveSlot>,
+            tid: i32,
+            new_pos: usize,
+            max_seq: usize,
+            tok: &BpeTokenizer,
+        ) -> bool {
+            let sl = match slot_opt.as_mut() {
+                Some(s) => s,
+                None => return true,
+            };
             if tid == MG_EOS_ID || tid == MG_EOT_ID {
-                *fin = "stop";
+                sl.finish_reason = "stop";
                 return true;
             }
-            *gen_cnt += 1;
-            if my_rank == 0 {
-                let mut piece = String::new();
-                tok.decode_token_incremental(tid, true, &mut utf8_pend, &mut piece);
-                let (_, hit_stop) = stop_m.push(&piece);
-                let _ = job.tx.send(StreamEv::Token(tid));
-                if hit_stop {
-                    *fin = "stop";
-                    return true;
-                }
+            sl.generated += 1;
+            let mut piece = String::new();
+            tok.decode_token_incremental(tid, true, &mut sl.utf8_pend, &mut piece);
+            let (_, hit_stop) = sl.stop_m.push(&piece);
+            let _ = sl.job.tx.send(StreamEv::Token(tid));
+            if hit_stop {
+                sl.finish_reason = "stop";
+                return true;
             }
-            if *gen_cnt >= job.max_new || cpos + 1 >= max_seq_lim {
-                *fin = "length";
+            if sl.generated >= sl.job.max_new || new_pos + 1 >= max_seq {
+                sl.finish_reason = "length";
                 return true;
             }
             false
+        }
+
+        fn finish_slot(&mut self, idx: usize) {
+            if let Some(sl) = self.slots[idx].take() {
+                if self.df_owner_job_id == sl.job_id {
+                    self.df_owner_job_id = 0;
+                }
+                let _ = sl.job.tx.send(StreamEv::Done {
+                    prompt_tokens: sl.job.prompt_ids.len(),
+                    completion_tokens: sl.generated,
+                    finish_reason: sl.finish_reason,
+                    draft_accepted: sl.draft_accepted,
+                    draft_proposed: sl.draft_proposed,
+                });
+            }
+        }
+
+        fn fail_all(&mut self, err: &str) {
+            for idx in 0..self.slots.len() {
+                if let Some(sl) = self.slots[idx].take() {
+                    let _ = sl.job.tx.send(StreamEv::Error(err.to_string()));
+                }
+            }
+            while let Some(j) = self.pending.pop_front() {
+                let _ = j.tx.send(StreamEv::Error(err.to_string()));
+            }
+            self.df_owner_job_id = 0;
+        }
+    }
+
+    fn run_continuous_worker(
+        rm: &mut RankModel,
+        bus: &SharedPeerBus,
+        tok: &BpeTokenizer,
+        jrx: &Mutex<std::sync::mpsc::Receiver<Arc<GenJob>>>,
+    ) {
+        let mut sched = if rm.rank == 0 {
+            Some(SchedulerState::new(rm.max_slots))
+        } else {
+            None
         };
+        let mut dummy_rngs = vec![0x5555_AAAA_1234_5678u64; rm.max_slots];
+        let df_env_on = muse_dflash_enabled_from_env();
 
-        let stop0 = emit_and_check(cur_tok, cur_pos, &mut generated, &mut finish_reason);
-        if rm.rank == 0 { *bus.next_token.lock().unwrap_or_else(|e| e.into_inner()) = if stop0 { 1 } else { 0 }; }
-        bus.sync.step_barrier()?;
-        if *bus.next_token.lock().unwrap_or_else(|e| e.into_inner()) != 0 {
-            if rm.rank == 0 {
-                let _ = job.tx.send(StreamEv::Done { prompt_tokens: prompt_len, completion_tokens: generated, finish_reason, draft_accepted: 0, draft_proposed: 0 });
-            }
-            return Ok(());
-        }
-
-        // 5. Decode loop
         loop {
+            // Rank 0 decides the next BatchStep
             if rm.rank == 0 {
-                *bus.step_cancelled.lock().unwrap_or_else(|e| e.into_inner()) = job.cancel.load(Ordering::Acquire);
+                let st = sched.as_mut().unwrap();
+                let step = loop {
+                    // 1) Poll queue (blocking only when completely idle)
+                    if st.active_count() == 0 && st.pending.is_empty() {
+                        bus.active_slots.store(0, Ordering::Relaxed);
+                        bus.queued_requests.store(0, Ordering::Relaxed);
+                        let first = jrx.lock().unwrap_or_else(|e| e.into_inner()).recv().ok();
+                        match first {
+                            Some(j) => st.pending.push_back(j),
+                            None => break BatchStep::Shutdown,
+                        }
+                    }
+                    {
+                        let rx_g = jrx.lock().unwrap_or_else(|e| e.into_inner());
+                        while let Ok(j) = rx_g.try_recv() {
+                            st.pending.push_back(j);
+                        }
+                    }
+                    // 2) Cancel check on active slots
+                    for idx in 0..st.slots.len() {
+                        let is_c = st.slots[idx].as_ref().map(|s| s.job.cancel.load(Ordering::Acquire)).unwrap_or(false);
+                        if is_c {
+                            if let Some(ref mut sl) = st.slots[idx] {
+                                sl.finish_reason = "cancelled";
+                            }
+                            st.finish_slot(idx);
+                        }
+                    }
+                    // 3) Admit pending jobs into free slots (preferring slot 0)
+                    while !st.pending.is_empty() {
+                        let free_idx = st.slots.iter().position(|s| s.is_none());
+                        let idx = match free_idx {
+                            Some(i) => i,
+                            None => break,
+                        };
+                        let job = st.pending.pop_front().unwrap();
+                        if job.cancel.load(Ordering::Acquire) {
+                            let _ = job.tx.send(StreamEv::Done {
+                                prompt_tokens: job.prompt_ids.len(),
+                                completion_tokens: 0,
+                                finish_reason: "cancelled",
+                                draft_accepted: 0,
+                                draft_proposed: 0,
+                            });
+                            continue;
+                        }
+                        let plen = job.prompt_ids.len();
+                        if plen == 0 || plen >= rm.max_seq {
+                            let _ = job.tx.send(StreamEv::Error(format!(
+                                "prompt_len={} out of max_seq={}", plen, rm.max_seq
+                            )));
+                            continue;
+                        }
+                        let jid = st.next_job_id;
+                        st.next_job_id = st.next_job_id.wrapping_add(1).max(1);
+                        let mut seed = if job.sampling.seed != 0 { job.sampling.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F } else { 0xA076_1D64_78BD_642F ^ jid.wrapping_mul(0x9E37_79B9_7F4A_7C15) };
+                        if seed == 0 { seed = 0x5555_AAAA_1234_5678; }
+                        st.rngs[idx] = seed;
+                        let use_df = rm.dflash.is_some() && df_env_on;
+                        let stop_m = NemoStopMatcher::new(job.stop.clone());
+                        st.slots[idx] = Some(ActiveSlot {
+                            job_id: jid,
+                            job,
+                            phase: SlotPhase::CheckPrefix,
+                            use_df,
+                            generated: 0,
+                            finish_reason: "length",
+                            draft_accepted: 0,
+                            draft_proposed: 0,
+                            stop_m,
+                            utf8_pend: Vec::new(),
+                        });
+                        bus.total_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    let active_n = st.active_count();
+                    bus.active_slots.store(active_n, Ordering::Relaxed);
+                    bus.queued_requests.store(st.pending.len(), Ordering::Relaxed);
+                    if active_n == 0 {
+                        continue;
+                    }
+                    if active_n >= 2 {
+                        st.df_owner_job_id = 0;
+                    }
+
+                    // 4) CheckPrefix transition for any newly admitted slot
+                    let mut restore_step: Option<BatchStep> = None;
+                    for idx in 0..st.slots.len() {
+                        let is_chk = matches!(st.slots[idx].as_ref().map(|s| &s.phase), Some(SlotPhase::CheckPrefix));
+                        if is_chk {
+                            let (jid, use_df, pids) = {
+                                let sl = st.slots[idx].as_ref().unwrap();
+                                (sl.job_id, sl.use_df, sl.job.prompt_ids.clone())
+                            };
+                            let want_df = idx == 0 && active_n == 1 && st.pending.is_empty() && use_df;
+                            let hit = bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).lookup_longest(&pids, want_df);
+                            if let Some(entry) = hit {
+                                let plen = entry.tokens.len();
+                                if want_df {
+                                    st.df_owner_job_id = jid;
+                                }
+                                st.slots[idx].as_mut().unwrap().phase = SlotPhase::Prefilling { next_pos: plen };
+                                restore_step = Some(BatchStep::RestorePrefix { slot: idx, entry, include_df: want_df });
+                                break;
+                            } else {
+                                if want_df {
+                                    st.df_owner_job_id = jid;
+                                }
+                                st.slots[idx].as_mut().unwrap().phase = SlotPhase::Prefilling { next_pos: 0 };
+                            }
+                        }
+                    }
+                    if let Some(rs) = restore_step {
+                        break rs;
+                    }
+
+                    // 5) Prefill scheduling (interleave decode every 4 chunks so active streams stay responsive,
+                    //    while admitting simultaneous batch arrivals quickly)
+                    let has_decoding = st.slots.iter().any(|s| matches!(s.as_ref().map(|x| &x.phase), Some(SlotPhase::Decoding { .. })));
+                    let pf_idx = st.slots.iter().position(|s| matches!(s.as_ref().map(|x| &x.phase), Some(SlotPhase::Prefilling { .. })));
+                    if let Some(idx) = pf_idx {
+                        let rem_pf = {
+                            let sl = st.slots[idx].as_ref().unwrap();
+                            if let SlotPhase::Prefilling { next_pos } = sl.phase {
+                                sl.job.prompt_ids.len().saturating_sub(next_pos)
+                            } else {
+                                0
+                            }
+                        };
+                        if !has_decoding || st.consec_prefill < 8 || rem_pf <= MAX_PREFILL_CHUNK {
+                            let sl = st.slots[idx].as_ref().unwrap();
+                            let next_pos = match sl.phase { SlotPhase::Prefilling { next_pos } => next_pos, _ => 0 };
+                            let prompt_len = sl.job.prompt_ids.len();
+                            let save_len = prompt_len.saturating_sub(1);
+                            let capture_taps = idx == 0 && active_n == 1 && st.df_owner_job_id == sl.job_id;
+                            let can_single_shot = !capture_taps
+                                && (prompt_len - next_pos) <= MAX_PREFILL_CHUNK
+                                && prompt_len <= MG_SWA_WIN;
+                            if can_single_shot {
+                                let want_save = if save_len >= 16 {
+                                    let est = rm.est_prefix_rank_bytes(save_len, false) * rm.tp;
+                                    bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).should_save(&sl.job.prompt_ids[..save_len], false, est)
+                                } else {
+                                    false
+                                };
+                                st.consec_prefill += 1;
+                                break BatchStep::PrefillChunk {
+                                    slot: idx,
+                                    tok_ids: sl.job.prompt_ids[next_pos..prompt_len].to_vec(),
+                                    pos_start: next_pos,
+                                    capture_taps: false,
+                                    save_prefix_len: if want_save { Some(save_len) } else { None },
+                                    save_prefix_df: false,
+                                    sample_after: Some((sl.job.sampling.clone(), sl.job.min_p)),
+                                };
+                            } else if next_pos < save_len {
+                                let chunk = (save_len - next_pos).min(MAX_PREFILL_CHUNK);
+                                let end_pos = next_pos + chunk;
+                                let want_save = if end_pos == save_len && save_len >= 16 {
+                                    let est = rm.est_prefix_rank_bytes(save_len, capture_taps) * rm.tp;
+                                    bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).should_save(&sl.job.prompt_ids[..save_len], capture_taps, est)
+                                } else {
+                                    false
+                                };
+                                st.consec_prefill += 1;
+                                break BatchStep::PrefillChunk {
+                                    slot: idx,
+                                    tok_ids: sl.job.prompt_ids[next_pos..end_pos].to_vec(),
+                                    pos_start: next_pos,
+                                    capture_taps,
+                                    save_prefix_len: if want_save { Some(save_len) } else { None },
+                                    save_prefix_df: capture_taps,
+                                    sample_after: None,
+                                };
+                            } else {
+                                // Final prompt token [prompt_len - 1]
+                                st.consec_prefill += 1;
+                                break BatchStep::PrefillChunk {
+                                    slot: idx,
+                                    tok_ids: vec![sl.job.prompt_ids[prompt_len - 1]],
+                                    pos_start: prompt_len - 1,
+                                    capture_taps,
+                                    save_prefix_len: None,
+                                    save_prefix_df: false,
+                                    sample_after: Some((sl.job.sampling.clone(), sl.job.min_p)),
+                                };
+                            }
+                        }
+                    }
+
+                    // 6) Decode scheduling
+                    st.consec_prefill = 0;
+                    // 6a) Single-request fast path in slot 0 (DFlash-2 T=0 & lossless T>0, or M=1 CUDA Graph)
+                    if active_n == 1 && st.pending.is_empty() {
+                        if let Some(ref sl) = st.slots[0] {
+                            if let SlotPhase::Decoding { cur_tok, cur_pos } = sl.phase {
+                                let greedy = sl.job.sampling.temperature <= 1e-5;
+                                let rem_toks = sl.job.max_new.saturating_sub(sl.generated);
+                                let rem_seq = rm.max_seq.saturating_sub(cur_pos + 1);
+                                if sl.use_df && st.df_owner_job_id == sl.job_id && rem_toks >= 2 && rem_seq >= DF_BLOCK_SIZE {
+                                    break BatchStep::SingleDflash {
+                                        cur_tok,
+                                        cur_pos,
+                                        greedy,
+                                        sampling: sl.job.sampling.clone(),
+                                        min_p: sl.job.min_p,
+                                    };
+                                }
+                                if greedy && !sl.use_df && rm.graph_m1.is_some() {
+                                    break BatchStep::SingleM1Graph { cur_tok, cur_pos };
+                                }
+                            }
+                        }
+                    }
+
+                    // 6b) Continuous batched decode across all Decoding slots
+                    let mut items = Vec::with_capacity(active_n);
+                    for idx in 0..st.slots.len() {
+                        if let Some(ref sl) = st.slots[idx] {
+                            if let SlotPhase::Decoding { cur_tok, cur_pos } = sl.phase {
+                                items.push(DecodeItemSpec {
+                                    slot: idx,
+                                    tok_id: cur_tok,
+                                    pos: cur_pos,
+                                    greedy: sl.job.sampling.temperature <= 1e-5,
+                                    sampling: sl.job.sampling.clone(),
+                                    min_p: sl.job.min_p,
+                                });
+                            }
+                        }
+                    }
+                    break BatchStep::BatchedDecode { items };
+                };
+                *bus.batch_step.lock().unwrap_or_else(|e| e.into_inner()) = Some(step);
             }
-            bus.sync.step_barrier()?;
-            if *bus.step_cancelled.lock().unwrap_or_else(|e| e.into_inner()) {
-                finish_reason = "cancelled";
+
+            if bus.sync.step_barrier().is_err() {
+                if let Some(ref mut st) = sched {
+                    st.fail_all(&bus.sync.fatal_error().unwrap_or_else(|| "engine shutdown".into()));
+                }
                 break;
             }
-            let rem_tokens = job.max_new.saturating_sub(generated);
-            let rem_seq = rm.max_seq.saturating_sub(cur_pos + 1);
-            let can_df = use_df && rem_tokens >= 2 && rem_seq >= DF_BLOCK_SIZE;
-
-            if can_df {
-                let drafts = run_dflash_propose(rm, bus, cur_tok, cur_pos)?;
-                let mut v_ids = Vec::with_capacity(DF_BLOCK_SIZE);
-                v_ids.push(cur_tok);
-                v_ids.extend_from_slice(&drafts);
-                let target_arg = if rm.graph_m16.is_some() {
-                    launch_target_graph(rm, bus, &v_ids, cur_pos)?
-                } else {
-                    unsafe {
-                        ck(v100_sm70_memcpy_h2d(rm.sc.d_tok_ids.ptr, v_ids.as_ptr() as *const c_void, DF_BLOCK_SIZE * 4, rm.stream.raw), "v_ids")?;
-                    }
-                    let mut ar = ArMode::HostSync;
-                    run_target_forward(rm, bus, DF_BLOCK_SIZE as i32, cur_pos as i32, None, true, &mut ar)?;
-                    argmax_batch_host_sync(rm, bus, DF_BLOCK_SIZE)?
-                };
-                let (n_acc, bonus) = verify_greedy_mtp_draft(&drafts, &target_arg);
-                let n_commit = n_acc + 1;
-                // 확정된 n_commit개 위치 [cur_pos .. cur_pos + n_commit] 의 tap 을 DFlash 컨텍스트 KV에 반영
-                run_dflash_append_ctx(rm, n_commit, cur_pos)?;
-                draft_proposed_job += DF_DRAFT_K;
-                draft_accepted_job += n_acc;
-                if rm.rank == 0 {
-                    bus.total_draft_proposed.fetch_add(DF_DRAFT_K as u64, Ordering::Relaxed);
-                    bus.total_draft_accepted.fetch_add(n_acc as u64, Ordering::Relaxed);
-                    bus.total_draft_steps.fetch_add(1, Ordering::Relaxed);
-                }
-                cur_pos += n_commit;
-                let mut stopped = false;
-                for &dt in &drafts[..n_acc] {
-                    if emit_and_check(dt, cur_pos, &mut generated, &mut finish_reason) { stopped = true; break; }
-                }
-                if !stopped {
-                    if emit_and_check(bonus, cur_pos, &mut generated, &mut finish_reason) { stopped = true; }
-                }
-                cur_tok = bonus;
-                if rm.rank == 0 { *bus.next_token.lock().unwrap_or_else(|e| e.into_inner()) = if stopped { 1 } else { 0 }; }
-                bus.sync.step_barrier()?;
-                if *bus.next_token.lock().unwrap_or_else(|e| e.into_inner()) != 0 {
-                    break;
-                }
-                continue;
-            }
-
-            // 1-token decode path (M=1 CUDA Graph when greedy & graph_m1 available)
-            let next_tok = if greedy && rm.graph_m1.is_some() && !use_df {
-                launch_target_graph(rm, bus, &[cur_tok], cur_pos)?[0]
-            } else {
-                unsafe {
-                    ck(v100_sm70_memcpy_h2d(rm.sc.d_tok_ids.ptr, &cur_tok as *const i32 as *const c_void, 4, rm.stream.raw), "d1_id")?;
-                }
-                let use_ll8b_m1 = bus.tp > 1 && bus.p2p_all_ok;
-                let mut seq_off = 0u32;
-                if use_ll8b_m1 {
-                    let base_seq = rm.ll8b_seq;
-                    rm.ll8b_seq = rm.ll8b_seq.wrapping_add((MG_LAYERS as u32) * 2);
-                    if rm.ll8b_seq == 0 { rm.ll8b_seq = 1; }
-                    unsafe {
-                        ck(v100_sm70_memcpy_h2d(rm.sc.d_ll8b_base_seq.ptr, &base_seq as *const u32 as *const c_void, 4, rm.stream.raw), "d1_seq")?;
-                    }
-                }
-                let mut ar = if use_ll8b_m1 {
-                    ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: rm.sc.d_ll8b_base_seq.ptr as *const u32, h2_stride: LL8B_M1_H2_STRIDE as i32 }
-                } else {
-                    ArMode::HostSync
-                };
-                run_target_forward(rm, bus, 1, cur_pos as i32, None, use_df, &mut ar)?;
-                if use_df {
-                    run_dflash_append_ctx(rm, 1, cur_pos)?;
-                }
-                sample_single_token(rm, bus, rm.sc.x_norm.ptr, &job.sampling, job.min_p, &mut rng)?
+            let step = match bus.batch_step.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                Some(s) => s,
+                None => break,
             };
-            cur_pos += 1;
-            let stopped = emit_and_check(next_tok, cur_pos, &mut generated, &mut finish_reason);
-            cur_tok = next_tok;
-            if rm.rank == 0 { *bus.next_token.lock().unwrap_or_else(|e| e.into_inner()) = if stopped { 1 } else { 0 }; }
-            bus.sync.step_barrier()?;
-            if *bus.next_token.lock().unwrap_or_else(|e| e.into_inner()) != 0 {
+            if matches!(step, BatchStep::Shutdown) {
+                break;
+            }
+
+            let step_res: Result<(), String> = (|| -> Result<(), String> {
+                match step {
+                    BatchStep::Shutdown => Ok(()),
+                    BatchStep::RestorePrefix { slot, entry, include_df } => {
+                        let plen = entry.tokens.len();
+                        rm.restore_prefix_blob(slot, &entry.rank_blobs[rm.rank], plen, include_df)?;
+                        Ok(())
+                    }
+                    BatchStep::PrefillChunk { slot, tok_ids, pos_start, capture_taps, save_prefix_len, save_prefix_df, sample_after } => {
+                        let chunk = tok_ids.len();
+                        let use_p2p = bus.tp > 1 && bus.p2p_all_ok;
+                        let mut p2p_off = 0u32;
+                        unsafe {
+                            ck(v100_sm70_memcpy_h2d(rm.sc.d_tok_ids.ptr, tok_ids.as_ptr() as *const c_void, chunk * 4, rm.stream.raw), "pf_ids")?;
+                            if use_p2p {
+                                let p2p_seq = rm.p2p_bar_seq;
+                                rm.p2p_bar_seq = rm.p2p_bar_seq.wrapping_add(TARGET_P2P_BAR_COUNT_M16);
+                                ck(v100_sm70_memcpy_h2d(rm.sc.d_p2p_base_seq.ptr, &p2p_seq as *const u32 as *const c_void, 4, rm.stream.raw), "pf_p2p_seq")?;
+                            }
+                        }
+                        let mut ar = if use_p2p {
+                            ArMode::P2pGpu { seq_off: &mut p2p_off, d_base_seq: rm.sc.d_p2p_base_seq.ptr as *const u32, peer_bufs: rm.peer_branch_ptrs }
+                        } else {
+                            ArMode::HostSync
+                        };
+                        run_target_forward_slot(rm, bus, slot, chunk as i32, pos_start as i32, None, capture_taps, &mut ar)?;
+                        if capture_taps {
+                            run_dflash_append_ctx(rm, chunk, pos_start)?;
+                        }
+                        if use_p2p && sample_after.is_none() {
+                            check_p2p_timeouts_and_sync(rm, bus)?;
+                        }
+                        if let Some(save_len) = save_prefix_len {
+                            let blob = rm.capture_prefix_blob(slot, save_len, save_prefix_df)?;
+                            { bus.prefix_save_blobs.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = blob; }
+                            bus.sync.step_barrier()?;
+                            if rm.rank == 0 {
+                                let mut guard = bus.prefix_save_blobs.lock().unwrap_or_else(|e| e.into_inner());
+                                let blobs = std::mem::replace(&mut *guard, vec![Vec::new(); rm.tp]);
+                                drop(guard);
+                                let ptoks = sched.as_ref().unwrap().slots[slot].as_ref().unwrap().job.prompt_ids[..save_len].to_vec();
+                                bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(ptoks, save_prefix_df, blobs);
+                            }
+                            bus.sync.step_barrier()?;
+                        }
+                        if let Some((sp, mp)) = sample_after {
+                            let last_x = unsafe {
+                                (rm.sc.x_norm.ptr as *const u8).add((chunk - 1) * MG_H * 2) as *const c_void
+                            };
+                            let rng_ref = if let Some(ref mut st) = sched { &mut st.rngs[slot] } else { &mut dummy_rngs[slot] };
+                            let first_tok = sample_single_token(rm, bus, last_x, &sp, mp, rng_ref)?;
+                            if use_p2p {
+                                check_p2p_timeouts_and_sync(rm, bus)?;
+                            }
+                            if let Some(ref mut st) = sched {
+                                let new_pos = pos_start + chunk;
+                                let stopped = SchedulerState::emit_token_for_slot(&mut st.slots[slot], first_tok, new_pos, rm.max_seq, tok);
+                                if stopped {
+                                    st.finish_slot(slot);
+                                } else if let Some(ref mut sl) = st.slots[slot] {
+                                    sl.phase = SlotPhase::Decoding { cur_tok: first_tok, cur_pos: new_pos };
+                                }
+                            }
+                        } else if let Some(ref mut st) = sched {
+                            if let Some(ref mut sl) = st.slots[slot] {
+                                sl.phase = SlotPhase::Prefilling { next_pos: pos_start + chunk };
+                            }
+                        }
+                        Ok(())
+                    }
+                    BatchStep::SingleDflash { cur_tok, cur_pos, greedy, sampling, min_p } => {
+                        let drafts = run_dflash_propose(rm, bus, cur_tok, cur_pos)?;
+                        let mut v_ids = Vec::with_capacity(DF_BLOCK_SIZE);
+                        v_ids.push(cur_tok);
+                        v_ids.extend_from_slice(&drafts);
+                        let (n_acc, bonus) = if greedy {
+                            let target_arg = if rm.graph_m16.is_some() {
+                                launch_target_graph(rm, bus, &v_ids, cur_pos)?
+                            } else {
+                                unsafe {
+                                    ck(v100_sm70_memcpy_h2d(rm.sc.d_tok_ids.ptr, v_ids.as_ptr() as *const c_void, DF_BLOCK_SIZE * 4, rm.stream.raw), "v_ids")?;
+                                }
+                                let mut ar = ArMode::HostSync;
+                                run_target_forward(rm, bus, DF_BLOCK_SIZE as i32, cur_pos as i32, None, true, &mut ar)?;
+                                argmax_batch_host_sync(rm, bus, DF_BLOCK_SIZE)?
+                            };
+                            verify_greedy_mtp_draft(&drafts, &target_arg)
+                        } else {
+                            let rng_ref = if let Some(ref mut st) = sched { &mut st.rngs[0] } else { &mut dummy_rngs[0] };
+                            verify_dflash_block_sampling(rm, bus, &v_ids, &drafts, cur_pos, &sampling, min_p, rng_ref)?
+                        };
+                        let n_commit = n_acc + 1;
+                        run_dflash_append_ctx(rm, n_commit, cur_pos)?;
+                        if rm.rank == 0 {
+                            bus.total_draft_proposed.fetch_add(DF_DRAFT_K as u64, Ordering::Relaxed);
+                            bus.total_draft_accepted.fetch_add(n_acc as u64, Ordering::Relaxed);
+                            bus.total_draft_steps.fetch_add(1, Ordering::Relaxed);
+                            let st = sched.as_mut().unwrap();
+                            if let Some(ref mut sl) = st.slots[0] {
+                                sl.draft_proposed += DF_DRAFT_K;
+                                sl.draft_accepted += n_acc;
+                            }
+                            let new_pos = cur_pos + n_commit;
+                            let mut stopped = false;
+                            for &dt in &drafts[..n_acc] {
+                                if SchedulerState::emit_token_for_slot(&mut st.slots[0], dt, new_pos, rm.max_seq, tok) {
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                            if !stopped {
+                                if SchedulerState::emit_token_for_slot(&mut st.slots[0], bonus, new_pos, rm.max_seq, tok) {
+                                    stopped = true;
+                                }
+                            }
+                            if stopped {
+                                st.finish_slot(0);
+                            } else if let Some(ref mut sl) = st.slots[0] {
+                                sl.phase = SlotPhase::Decoding { cur_tok: bonus, cur_pos: new_pos };
+                            }
+                        }
+                        Ok(())
+                    }
+                    BatchStep::SingleM1Graph { cur_tok, cur_pos } => {
+                        let next_tok = launch_target_graph(rm, bus, &[cur_tok], cur_pos)?[0];
+                        if let Some(ref mut st) = sched {
+                            let new_pos = cur_pos + 1;
+                            let stopped = SchedulerState::emit_token_for_slot(&mut st.slots[0], next_tok, new_pos, rm.max_seq, tok);
+                            if stopped {
+                                st.finish_slot(0);
+                            } else if let Some(ref mut sl) = st.slots[0] {
+                                sl.phase = SlotPhase::Decoding { cur_tok: next_tok, cur_pos: new_pos };
+                            }
+                        }
+                        Ok(())
+                    }
+                    BatchStep::BatchedDecode { items } => {
+                        let b = items.len();
+                        if b == 0 { return Ok(()); }
+                        let toks: Vec<i32> = items.iter().map(|it| it.tok_id).collect();
+                        let sids: Vec<i32> = items.iter().map(|it| it.slot as i32).collect();
+                        let poss: Vec<i32> = items.iter().map(|it| it.pos as i32).collect();
+                        let use_p2p = bus.tp > 1 && bus.p2p_all_ok;
+                        let use_ll8b_m1 = use_p2p && b == 1;
+                        let mut seq_off = 0u32;
+                        let mut p2p_off = 0u32;
+                        unsafe {
+                            ck(v100_sm70_memcpy_h2d(rm.sc.d_tok_ids.ptr, toks.as_ptr() as *const c_void, b * 4, rm.stream.raw), "bd_toks")?;
+                            ck(v100_sm70_memcpy_h2d(rm.sc.d_slot_ids.ptr, sids.as_ptr() as *const c_void, b * 4, rm.stream.raw), "bd_sids")?;
+                            ck(v100_sm70_memcpy_h2d(rm.sc.d_pos_arr.ptr, poss.as_ptr() as *const c_void, b * 4, rm.stream.raw), "bd_poss")?;
+                            if use_ll8b_m1 {
+                                let base_seq = rm.ll8b_seq;
+                                rm.ll8b_seq = rm.ll8b_seq.wrapping_add((MG_LAYERS as u32) * 2);
+                                if rm.ll8b_seq == 0 { rm.ll8b_seq = 1; }
+                                ck(v100_sm70_memcpy_h2d(rm.sc.d_ll8b_base_seq.ptr, &base_seq as *const u32 as *const c_void, 4, rm.stream.raw), "bd_ll8b")?;
+                            } else if use_p2p {
+                                let p2p_seq = rm.p2p_bar_seq;
+                                rm.p2p_bar_seq = rm.p2p_bar_seq.wrapping_add(TARGET_P2P_BAR_COUNT_M16);
+                                ck(v100_sm70_memcpy_h2d(rm.sc.d_p2p_base_seq.ptr, &p2p_seq as *const u32 as *const c_void, 4, rm.stream.raw), "bd_p2p")?;
+                            }
+                        }
+                        let mut ar = if use_ll8b_m1 {
+                            ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: rm.sc.d_ll8b_base_seq.ptr as *const u32, h2_stride: LL8B_M1_H2_STRIDE as i32 }
+                        } else if use_p2p {
+                            ArMode::P2pGpu { seq_off: &mut p2p_off, d_base_seq: rm.sc.d_p2p_base_seq.ptr as *const u32, peer_bufs: rm.peer_branch_ptrs }
+                        } else {
+                            ArMode::HostSync
+                        };
+                        run_target_forward_batch(rm, bus, b as i32, &mut ar)?;
+                        let rngs_slice: &mut [u64] = if let Some(ref mut st) = sched { &mut st.rngs } else { &mut dummy_rngs };
+                        let next_toks = sample_batch_tokens(rm, bus, &items, rngs_slice)?;
+                        if let Some(ref mut st) = sched {
+                            for (i, it) in items.iter().enumerate() {
+                                let ntok = next_toks[i];
+                                let new_pos = it.pos + 1;
+                                let stopped = SchedulerState::emit_token_for_slot(&mut st.slots[it.slot], ntok, new_pos, rm.max_seq, tok);
+                                if stopped {
+                                    st.finish_slot(it.slot);
+                                } else if let Some(ref mut sl) = st.slots[it.slot] {
+                                    sl.phase = SlotPhase::Decoding { cur_tok: ntok, cur_pos: new_pos };
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                }
+            })();
+
+            if let Err(e) = step_res {
+                bus.sync.fail_engine(format!("rank {}: {}", rm.rank, e));
+                if let Some(ref mut st) = sched {
+                    st.fail_all(&e);
+                }
                 break;
             }
         }
-
-        if rm.rank == 0 {
-            let _ = job.tx.send(StreamEv::Done {
-                prompt_tokens: prompt_len,
-                completion_tokens: generated,
-                finish_reason,
-                draft_accepted: draft_accepted_job,
-                draft_proposed: draft_proposed_job,
-            });
-        }
-        Ok(())
+        let _ = unsafe { v100_sm70_stream_sync(rm.stream.raw) };
     }
 
     pub struct MuseTp4Engine {
@@ -2953,6 +4136,7 @@ mod cuda_rt {
         handles: Vec<std::thread::JoinHandle<()>>,
         pub tok: Arc<BpeTokenizer>,
         pub max_seq: usize,
+        pub max_slots: usize,
         pub has_dflash: bool,
         pub graph_m1_ok: bool,
         pub graph_m16_ok: bool,
@@ -2968,6 +4152,13 @@ mod cuda_rt {
                 self.bus.total_draft_accepted.load(Ordering::Relaxed),
                 self.bus.total_draft_proposed.load(Ordering::Relaxed),
                 self.bus.total_draft_steps.load(Ordering::Relaxed),
+            )
+        }
+        pub fn batch_stats(&self) -> (usize, usize, u64) {
+            (
+                self.bus.active_slots.load(Ordering::Relaxed),
+                self.bus.queued_requests.load(Ordering::Relaxed),
+                self.bus.total_requests.load(Ordering::Relaxed),
             )
         }
 
@@ -3003,7 +4194,7 @@ mod cuda_rt {
             for i in 0..tp {
                 for j in 0..tp {
                     if i == j { continue; }
-                    let rc = unsafe { v100_sm70_enable_peer_access(gpu_ids[i], gpu_ids[j]) };
+                    let rc = unsafe { v100_sm70_mg_p2p_nvlink_ok(gpu_ids[i], gpu_ids[j]) };
                     if rc != 0 { p2p_all_ok = false; }
                 }
             }
@@ -3012,9 +4203,7 @@ mod cuda_rt {
             let bus = Arc::new(SharedPeerBus::new(gpu_ids, p2p_all_ok, want_graph));
             let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<Arc<GenJob>>(MAX_QUEUE_DEPTH);
             let job_rx = Arc::new(Mutex::new(job_rx));
-            let cur_job: Arc<Mutex<Option<Arc<GenJob>>>> = Arc::new(Mutex::new(None));
-
-            let (init_tx, init_rx) = std::sync::mpsc::channel::<(usize, Result<(bool, bool), String>)>();
+            let (init_tx, init_rx) = std::sync::mpsc::channel::<(usize, Result<(bool, bool, usize), String>)>();
             let mut handles = Vec::with_capacity(tp);
             for rank in 0..tp {
                 let st_m = Arc::clone(&st_main);
@@ -3022,13 +4211,12 @@ mod cuda_rt {
                 let bus_c = Arc::clone(&bus);
                 let tok_c = Arc::clone(&tok);
                 let jrx = Arc::clone(&job_rx);
-                let cjob = Arc::clone(&cur_job);
                 let itx = init_tx.clone();
                 let dev_id = bus.devs[rank];
                 let h = std::thread::Builder::new()
                     .name(format!("mg-tp{}-r{}", tp, rank))
                     .spawn(move || {
-                        let mut rm = match RankModel::load(&st_m, st_d.as_deref(), rank, tp, dev_id, max_seq) {
+                        let mut rm = match RankModel::load(&st_m, st_d.as_deref(), rank, tp, dev_id, max_seq, &bus_c) {
                             Ok(m) => m,
                             Err(e) => {
                                 bus_c.abort_quiesce();
@@ -3089,31 +4277,8 @@ mod cuda_rt {
                         } else {
                             false
                         };
-                        let _ = itx.send((rank, Ok((g1, g16))));
-
-                        loop {
-                            if rank == 0 {
-                                let next = jrx.lock().unwrap_or_else(|e| e.into_inner()).recv().ok();
-                                *cjob.lock().unwrap_or_else(|e| e.into_inner()) = next;
-                            }
-                            if bus_c.sync.step_barrier().is_err() {
-                                break;
-                            }
-                            let job_opt = cjob.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            let job = match job_opt {
-                                Some(j) => j,
-                                None => break,
-                            };
-                            if let Err(e) = execute_job(&mut rm, &bus_c, &job, &tok_c) {
-                                bus_c.sync.abort_job(e.clone());
-                                if rank == 0 {
-                                    let _ = job.tx.send(StreamEv::Error(e));
-                                }
-                            }
-                            if bus_c.sync.end_job_barrier().is_err() {
-                                break;
-                            }
-                        }
+                        let _ = itx.send((rank, Ok((g1, g16, rm.max_slots))));
+                        run_continuous_worker(&mut rm, &bus_c, &tok_c, &jrx);
                     })
 ;
                 match h {
@@ -3130,11 +4295,13 @@ mod cuda_rt {
             drop(init_tx);
             let mut g1_ok = true;
             let mut g16_ok = has_dflash;
+            let mut max_slots = 1usize;
             for _ in 0..tp {
                 match init_rx.recv() {
-                    Ok((_, Ok((g1, g16)))) => {
+                    Ok((_, Ok((g1, g16, ms)))) => {
                         g1_ok &= g1;
                         g16_ok &= g16;
+                        max_slots = ms;
                     }
                     Ok((r, Err(e))) => {
                         drop(job_tx);
@@ -3153,10 +4320,10 @@ mod cuda_rt {
                 }
             }
             eprintln!(
-                "[Muse-Glimmer-1.5-30B TP{}] {}xGPU {:?} 적재 완료 ({:.1}s | max_seq={} | p2p={} | dflash2={} | graph_m1={} | graph_m16={})",
-                tp, tp, gpu_ids_log, t0.elapsed().as_secs_f64(), max_seq, p2p_all_ok, has_dflash, g1_ok, g16_ok
+                "[Muse-Glimmer-1.5-30B TP{}] {}xGPU {:?} 적재 완료 ({:.1}s | max_seq={} | max_slots={} | p2p={} | pinned_ar={} | dflash2={} | graph_m1={} | graph_m16={})",
+                tp, tp, gpu_ids_log, t0.elapsed().as_secs_f64(), max_seq, max_slots, p2p_all_ok, bus.pinned_ar.is_some(), has_dflash, g1_ok, g16_ok
             );
-            Ok(Self { job_tx: Some(job_tx), bus, handles, tok, max_seq, has_dflash, graph_m1_ok: g1_ok, graph_m16_ok: g16_ok })
+            Ok(Self { job_tx: Some(job_tx), bus, handles, tok, max_seq, max_slots, has_dflash, graph_m1_ok: g1_ok, graph_m16_ok: g16_ok })
         }
 
         pub fn submit(
@@ -3335,9 +4502,10 @@ mod cuda_rt {
             }
             let pm = eng.prefix_metrics();
             let (da, dp, ds) = eng.dflash_stats();
+            let (active_s, queued_r, total_r) = eng.batch_stats();
             let js = format!(
-                "{{\"status\":\"ok\",\"engine\":\"lucy-muse-glimmer-1.5-30b-tp4\",\"model\":\"{}\",\"max_seq\":{},\"dflash2\":{},\"graph_m1\":{},\"graph_m16\":{},\"dflash_stats\":{{\"accepted\":{},\"proposed\":{},\"steps\":{}}},\"prefix_cache\":{{\"entries\":{},\"hits\":{},\"misses\":{},\"saved_tokens\":{},\"evictions\":{},\"used_bytes\":{},\"capacity_bytes\":{}}}}}",
-                json_escape(model_name), eng.max_seq, eng.has_dflash, eng.graph_m1_ok, eng.graph_m16_ok,
+                "{{\"status\":\"ok\",\"engine\":\"lucy-muse-glimmer-1.5-30b-tp4\",\"model\":\"{}\",\"max_seq\":{},\"max_slots\":{},\"active_slots\":{},\"queued_requests\":{},\"total_requests\":{},\"dflash2\":{},\"graph_m1\":{},\"graph_m16\":{},\"dflash_stats\":{{\"accepted\":{},\"proposed\":{},\"steps\":{}}},\"prefix_cache\":{{\"entries\":{},\"hits\":{},\"misses\":{},\"saved_tokens\":{},\"evictions\":{},\"used_bytes\":{},\"capacity_bytes\":{}}}}}",
+                json_escape(model_name), eng.max_seq, eng.max_slots, active_s, queued_r, total_r, eng.has_dflash, eng.graph_m1_ok, eng.graph_m16_ok,
                 da, dp, ds, pm.entries, pm.hits, pm.misses, pm.saved_tokens, pm.evictions, pm.used_bytes, pm.capacity_bytes
             );
             return write_json(&mut stream, "200 OK", &js);
@@ -3651,5 +4819,66 @@ mod tests {
         assert!(parse_gpu_ids_tp124("0,1,2").is_err());
         assert!(parse_gpu_ids_tp124("4,4").is_err());
         assert!(parse_gpu_ids_tp124("-1").is_err());
+    }
+
+    #[test]
+    fn test_f16_lut_and_sum_parity() {
+        let lut = f16_to_f32_lut();
+        for &v in &[0.0f32, -0.0f32, 1.0, -1.0, 0.5, 3.25, -12.5, 100.0, 0.0001] {
+            let h = f32_to_f16_bits(v);
+            let back = lut[h as usize];
+            assert!((back - v).abs() <= v.abs() * 2e-3 + 1e-4, "v={} back={}", v, back);
+        }
+        let a = [f32_to_f16_bits(1.25), f32_to_f16_bits(-2.5)];
+        let b = [f32_to_f16_bits(0.75), f32_to_f16_bits(4.0)];
+        let c = [f32_to_f16_bits(2.0), f32_to_f16_bits(1.5)];
+        let d = [f32_to_f16_bits(-0.5), f32_to_f16_bits(-1.0)];
+        let mut dst = [0u16; 2];
+        sum_f16_slices_into(&[&a, &b, &c, &d], &mut dst, 0, 2);
+        assert!((lut[dst[0] as usize] - 3.5).abs() < 1e-2);
+        assert!((lut[dst[1] as usize] - 2.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn test_build_filtered_probs_matches_serve_http_dist() {
+        let cands = vec![
+            (10, 5.2f32), (20, 4.7), (30, 4.1), (40, 2.8), (50, f32::NAN), (60, f32::INFINITY),
+            (70, -1.0), (80, f32::NEG_INFINITY),
+        ];
+        let sp = crate::serve_http::SamplingParams { temperature: 0.7, top_p: 0.9, top_k: 4, seed: 42 };
+        let a = build_filtered_probs(&cands, &sp, 0.0);
+        let b = crate::serve_http::build_candidate_dist(&cands, &sp);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.0, y.0);
+            assert!((x.1 - y.1).abs() < 1e-6, "prob mismatch: {:?} vs {:?}", x, y);
+        }
+    }
+
+    #[test]
+    fn test_lossless_dflash_rejection_marginal_distribution() {
+        let sp = crate::serve_http::SamplingParams { temperature: 0.8, top_p: 1.0, top_k: 0, seed: 1 };
+        let cands = vec![(10, 2.0f32), (20, 1.2f32), (30, 0.5f32), (40, -0.1f32)];
+        let exact = build_filtered_probs(&cands, &sp, 0.0);
+        let cands_per_pos = vec![cands.clone(), cands.clone()];
+        let drafts = [20i32];
+        let mut counts = [0usize; 4];
+        let n = 40_000usize;
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        for _ in 0..n {
+            let (n_acc, bonus) = verify_deterministic_draft_rejection(&drafts, &cands_per_pos, &sp, 0.0, 10, &mut rng);
+            let emitted0 = if n_acc >= 1 { drafts[0] } else { bonus };
+            match emitted0 {
+                10 => counts[0] += 1,
+                20 => counts[1] += 1,
+                30 => counts[2] += 1,
+                40 => counts[3] += 1,
+                _ => panic!("unexpected token {}", emitted0),
+            }
+        }
+        for (i, &(tid, p_true)) in exact.iter().enumerate() {
+            let emp = counts[i] as f32 / n as f32;
+            assert!((emp - p_true).abs() < 0.015, "tid={} emp={} true={}", tid, emp, p_true);
+        }
     }
 }

@@ -213,10 +213,18 @@ pub const KNOWN_LUCY_ENV_VARS: &[KnownEnvVar] = &[
     KnownEnvVar { name: "LUCY_ROUTER_MIN_AFFINITY_BYTES", category: "router", desc: "Minimum prompt prefix bytes for router prefix-affinity" },
     KnownEnvVar { name: "LUCY_ROUTER_OVERLOAD_DIFF", category: "router", desc: "Slot load delta before router shifts affinity to idle backend" },
     KnownEnvVar { name: "LUCY_ROUTER_READ_SECS", category: "router", desc: "Smart router backend read timeout in seconds (0=unlimited)" },
-    KnownEnvVar { name: "LUCY_MUSE_DFLASH", category: "serving", desc: "Enable Muse-Glimmer-1.5-30B DFlash-2 speculative decoding on greedy mode (1=default on, 0=off)" },
+    KnownEnvVar { name: "LUCY_NEMOCHONK_MTP", category: "serving", desc: "Enable NemoChonk-95B built-in 3-depth MTP speculative decoding (greedy & lossless T>0, 1=default on, 0=off)" },
+    KnownEnvVar { name: "LUCY_NEMOCHONK_MTP_PRE_NORM", category: "serving", desc: "Feed pre-final_norm WideResidual hidden into NemoChonk-95B MTP h_prev (1=on, 0=default post-norm)" },
+    KnownEnvVar { name: "LUCY_NEMOCHONK_GRAPH", category: "serving", desc: "Enable NemoChonk-95B CUDA Graph + GPU-side LL8B NVLink PTX AllReduce (1=default on, 0=off)" },
+    KnownEnvVar { name: "LUCY_NEMOCHONK_PREFIX_CACHE_GB", category: "cache", desc: "Host RAM capacity in GiB for NemoChonk-95B multi-turn prefix state cache (default 4.0, 0=off)" },
+    KnownEnvVar { name: "LUCY_NEMOCHONK_HOST_EMB", category: "serving", desc: "Keep NemoChonk TP4 tok_embeddings (1.5 GiB/GPU) in shared host RAM to save VRAM on 16 GiB GPUs (1=force, default=auto fallback)" },
+    KnownEnvVar { name: "LUCY_NEMOCHONK_MAX_SLOTS", category: "serving", desc: "Maximum concurrent continuous-batching KV/GDP slots for NemoChonk-Nano-95B TP4 (1..=64, default=auto from free VRAM)" },
+    KnownEnvVar { name: "LUCY_MUSE_DFLASH", category: "serving", desc: "Enable Muse-Glimmer-1.5-30B DFlash-2 speculative decoding (greedy & lossless T>0, 1=default on, 0=off)" },
     KnownEnvVar { name: "LUCY_MUSE_DFLASH_DIR", category: "serving", desc: "Explicit directory path for Muse-Glimmer-1.5-30B-INT4-assistant DFlash-2 drafter" },
     KnownEnvVar { name: "LUCY_MUSE_GRAPH", category: "serving", desc: "Enable Muse-Glimmer-1.5-30B CUDA Graph + GPU-side LL8B NVLink PTX AllReduce (1=default on, 0=off)" },
     KnownEnvVar { name: "LUCY_MUSE_PREFIX_CACHE_GB", category: "cache", desc: "Host RAM capacity in GiB for Muse-Glimmer-1.5-30B multi-turn prefix state cache (default 4.0, 0=off)" },
+    KnownEnvVar { name: "LUCY_MUSE_MAX_SLOTS", category: "serving", desc: "Maximum concurrent continuous-batching KV slots for Muse-Glimmer-1.5-30B (1..=64, default=auto from free VRAM)" },
+    KnownEnvVar { name: "LUCY_SM60_FP16_GEMM", category: "perf", desc: "Enable FP16 accumulate cuBLAS GEMM on Pascal sm_60 P100 (1=on, 0=default FP32 accumulate)" },
 ];
 
 pub fn levenshtein(a: &str, b: &str) -> usize {

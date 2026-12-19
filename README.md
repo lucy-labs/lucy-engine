@@ -65,6 +65,9 @@ All recordings below are strict **1× real-time** playback from unedited SSE tim
 
 ## Latest Updates
 
+- **2026-12-20 (`v1.5.4` · V100 & P100 Continuous Batching, Lossless `T>0` Speculation & Kernel Optimizations)** — Upgraded both **Muse-Glimmer-1.5-30B** and **Mistral 5 (`NemoChonk-Nano-95B-A7B`)** from `C=1`-only serving to **`C=1..64` continuous batching + lossless `T>0` speculative decoding + V100/P100 kernel optimizations**:
+  - **Muse-Glimmer-1.5-30B (`--serve-muse-glimmer`)**: `MAX_BATCH=64` continuous batching (auto VRAM `max_slots` sizing + `LUCY_MUSE_MAX_SLOTS`), lossless `T>0` `DFlash-2` rejection sampling (both full-vocab `top_k=0` and `top_k<=64`), `PinnedArHost` parallel PCIe AllReduce, `ArMode::P2pGpu` NVLink, V100 `sm_70` `M=17..64` WMMA, zero-HBM-dequant Pascal `sm_60` `sm60_mg_fq4_hfma2_tiled_kernel<8/16>` (`M=5..24`, cuBLAS handoff at `M>=25`), and strict non-NVLink PCIe P2P deadlock guard (`v100_sm70_mg_p2p_nvlink_ok`). **Live `4× P100`**: `TP4 C=8` **`73.46 tok/s`** (`+130.6%`), `C=16` **`87.16 tok/s`** (`+66.9%`), `C=64` **`109.54 tok/s`**; same-socket `PHB` **`TP2×2` (`DF=0`) `C=64` `112.04 tok/s`** (`C=92` zero errors, best `4× P100` throughput); `0/4` exact parity.
+  - **Mistral 5 (`NemoChonk-Nano-95B-A7B`, `--serve-nemochonk-tp4`)**: `MAX_BATCH=64` continuous batching (4 batched multi-slot kernels: `gdp_conv3_silu`, `gdp_rank3`, `fp4_pack_e8m0`, `mqa_nope` + `LUCY_NEMOCHONK_MAX_SLOTS`), lossless `T>0` `MTP-3` rejection sampling, `PinnedArHost` parallel PCIe AllReduce + coalesced `72 AR/step` MoE AllReduce, `MAX_C=8` MXFP4 LatentMoE grouped kernel (`M=5..24` `c4`, `M>=25` `c8`), and `ArMode::P2pGpu` NVLink. **Live `4× P100`**: `C=1` non-spec **`69.87 tok/s`** (`+61%`), `MTP-3` **`83.36 tok/s`** (peak `106.86`, `+20.6%`), lossless `T=0.7` `MTP-3` **`80.13 tok/s`** (peak `105.82`), `8K` `C=15` **`236.56 tok/s`**, **`4K` `C=28` `325.93 tok/s`** (`11.66 tok/s/req`, `0/4` exact parity).
 - **2026-12-20 (`v1.5.3` · Tesla V100 & P100 Release)** — Added native pure-Rust + CUDA backends for **Mistral 5 (`NemoChonk-Nano-95B-A7B`)** and **Muse-Glimmer-1.5-30B (`QAD INT4` + official `DFlash-2`)** targeting **Tesla V100 (`sm_70`)** and **Tesla P100 (`sm_60`)**:
   - **Mistral 5 (`NemoChonk-Nano-95B-A7B`, `--serve-nemochonk-tp4`)**: `MXFP4` MoE + `MTP-3` mega-graph + `LL8B` P2P AllReduce + `HostPrefixCache`. **`4× V100 NVLink`**: **`178.0 tok/s`** 10-domain avg (`+44.1%`, peak **`257.1`**, `10/10 0-mis`, `12.8K` warm **`181.8 ms` · `100.8×`**). **`4× P100 PCIe`** (host embedding offload + `sm_60` kernels): **`69.1 tok/s`** avg (`+59.2%`, peak **`114.6`**, `10/10 0-mis`, `12.8K` warm **`252.0 ms` · `145.5×`**).
   - **Muse-Glimmer-1.5-30B (`--serve-muse-glimmer`)**: Official `fractional_q4` INT4 + official `DFlash-2` (`B=16`) drafter + **automatic `TP1 / TP2 / TP4` sharding** + 16-byte NVLink GPU barrier `M=16` CUDA Graph + 1-stage pipelined `FQ4 WMMA`. **`4× V100`**: **`284.5 tok/s`** avg (**`3.44×`**, peak **`591.6`**, `T=0.7` `79.5`, `12.7K` warm **`265.0 ms` · `49.9×`**); **`2× V100`**: **`194.1 tok/s`** (**`3.06×`**); **`1× V100`**: **`118.7 tok/s`** (**`2.79×`**), all `10/10 0-mis`. **`4× P100` / `2× P100` PCIe**: non-speculative `DF=0` **`31.0` / `25.4 tok/s`**, `T=0.7` **`31.2 tok/s`**, `12.7K` warm **`201.9 ms` (`296.6×`)** (`DF=0` currently recommended on P100 due to no Tensor Cores for `M=16` verify; `DFlash-2` structured peak `57.8 tok/s`).
@@ -193,6 +196,32 @@ All results below were measured end-to-end against live OpenAI HTTP/SSE endpoint
 | **4× V100 32GB** (`sm_70` `TP4` 4-Rank Sharded) | `4× 32GB` HBM2 (`48/48`) | — | **`106.2–108.0 tok/s`** | **`155.3 tok/s`** | **`623.7 tok/s`** (`C=16` sJSON) | `C=32` `594.6 tok/s` · GPU-packed KV |
 | **1× GB10 128GB** (`sm_121a` `TP1` Pure-GGUF) | `98 GiB` Unified (`48/48`) | `29.4 tok/s` | `62.4` (`T=0.7` **`66.0`**) `tok/s` | **`108.8 tok/s`** | **`227.6 tok/s`** (`C=8` code) | `29K`: **`13.9 ms`** (`2,495×`) · sJSON `218.0` |
 
+### Models 3 & 4 — `Mistral 5` & `Muse-Glimmer-1.5-30B` Continuous Batching, Lossless `T>0` & Optimal Parallel Conditions (**V100 & P100 · `v1.5.4`**)
+
+![Lucy Engine v1.5.4 Continuous Batching & Kernel Optimization Report (V100 & P100)](docs/lucy_v154_parallel.png)
+
+> **Measurement Transparency**: All multi-batch (`C=2..92`) and lossless `T=0.7` numbers below were measured end-to-end over OpenAI HTTP/SSE on **`4× Tesla P100-PCIE-16GB` (`sm_60`)** (`0/4` exact token match, `0` errors, `0` CUDA Xid). **Tesla V100 (`sm_70`)** `C=1` figures are live `v1.5.3` measurements; `v1.5.4` `sm_70` `M=17..64` WMMA, `MAX_BATCH=64`, `ArMode::P2pGpu`, coalesced `72 AR/step` MoE AllReduce, and lossless `T>0` paths are compiled, ABI-verified (384 symbols), and unit-tested (live V100 multi-batch sweeps will be added in the next benchmark pass).
+
+#### Live `4× Tesla P100-PCIE-16GB` (`sm_60`) `v1.5.4` Continuous Batching & Lossless `T=0.7`
+
+| Model & Setup | `C=1` `T=0.0` (No-Spec / Spec) | `C=1` Lossless `T=0.7` | `C=4` (`0/4` exact) | `C=8` / `C=16` | Peak Parallel Throughput (Winner) | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **Mistral 5 (`95B` · `4K` `TP4`)** | `69.87` / **`83.36 tok/s`** | **`80.13 tok/s`** (pk `105.82`) | — | `C=16`: **`244.25`** | **`325.93 tok/s`** (`C=28`, `11.66/req`) | `HOST_EMB=1`, `MTP-3=1`, `max_slots=28` |
+| **Mistral 5 (`95B` · `8K` `TP4`)** | `69.87` / **`83.36 tok/s`** | **`80.13 tok/s`** (`+13.7%`) | **`169.25 tok/s`** (`42.33/req`) | `C=8`: `161.41` / `C=12`: `209.78` | **`236.56 tok/s`** (`C=15`, `15.79/req`) | `HOST_EMB=1`, `72 AR/step`, `MAX_C=8` MoE |
+| **Muse-Glimmer (`30B` · `16K` `TP2×2`)** | `19.80` / `13.66` (single island) | `12.89` (1-island `DF=1`) | — | `C=16`: **`87.32`** | **`112.04 tok/s`** (`C=64`, `1.77/req`) | **Same-socket `PHB` pairs (`DF=0`, 92 slots)** |
+| **Muse-Glimmer (`30B` · `16K` `TP4`)** | **`31.20`** / `21.87` (pk `35.97`) | **`31.06`** (`DF=0`) / `20.94` (`DF=1`) | **`44.34 tok/s`** | `C=8`: **`73.46`** / `C=16`: **`87.16`** | **`109.54 tok/s`** (`C=64`, `1.72/req`) | `C=32`: `97.54`, `sm60 hfma2_tiled` (`M=5..24`) |
+
+#### Optimal Parallel Throughput Conditions & Launch Profiles (V100 & P100)
+
+| Target & Hardware | Winning Topology | Key Flags & Regime | Why It Wins |
+| --- | --- | --- | --- |
+| **Muse-Glimmer · `4× P100` Max Throughput** | **`TP2×2` (same-socket `PHB` pairs) + `--serve-router`** | `LUCY_MUSE_DFLASH=0`, `max_seq=16384`, `C=32..64` | Eliminates cross-socket QPI (`SYS`) AllReduce + unlocks `46×2=92` slots (`C=64`: **`112.04 tok/s`** vs `TP4` `109.54`) |
+| **Muse-Glimmer · `4× P100` Single Instance** | **`TP4` (`16K`, `max_slots=64`)** | `LUCY_MUSE_DFLASH=0` (`C=1` `31.2 tok/s`), auto batch at `C>=2` | Zero-HBM-dequant `sm60` tiled kernel for `M=5..24` (`+130.6%`), cuBLAS for `M>=25` (`C=64`: **`109.54 tok/s`**) |
+| **Mistral 5 · `4× P100` Max Throughput** | **`TP4` + `max_seq=4096` (`max_slots=28`)** | `LUCY_NEMOCHONK_HOST_EMB=1`, `LUCY_NEMOCHONK_MTP=1`, `C=24..28` | Host-RAM embeddings maximize KV/GDP slots + coalesced `72 AR/step` (`C=28`: **`325.93 tok/s`**) |
+| **Mistral 5 · `4× P100` `8K` Long Context** | **`TP4` + `max_seq=8192` (`max_slots=15`)** | `LUCY_NEMOCHONK_HOST_EMB=1`, `LUCY_NEMOCHONK_MTP=1`, `C=12..15` | `M=5..24` `c4` / `M>=25` `c8` MXFP4 MoE (`C=15`: **`236.56 tok/s`**, `C=1 T=0.7`: `80.13`) |
+| **Muse-Glimmer · `4× V100` NVLink** | **`TP4` (`C=1` latency) / `TP2×2` or `TP1×4` (max batch)** | `LUCY_MUSE_DFLASH=1` (`T=0.0` & lossless `T>0`), `LUCY_MUSE_GRAPH=1`, `16K` | `C=1` **`284.5 tok/s`** (`3.44×`); batched `sm_70 M=17..64` WMMA + `ArMode::P2pGpu` NVLink + `64` slots/island |
+| **Mistral 5 · `4× V100` NVLink** | **`TP4` (`16K`, auto `max_slots` up to `64`)** | `LUCY_NEMOCHONK_MTP=1` (`T=0.0` & lossless `T>0`), `LUCY_NEMOCHONK_GRAPH=1` | `C=1` **`178.0 tok/s`**, `LL8B`/`P2pGpu` NVLink + coalesced `72 AR/step` + `MAX_C=8` MXFP4 MoE |
+
 ### Model 3 — `Mistral 5 (NemoChonk-Nano-95B-A7B)` (`95B MoE · MXFP4` · **V100 & P100**)
 
 ![Mistral 5 V100 & P100 Live Benchmarks](docs/lucy_mistral5_v100_p100_overview_ko.png)
@@ -227,13 +256,27 @@ All results below were measured end-to-end against live OpenAI HTTP/SSE endpoint
 ![Muse-Glimmer 1.5 V100 & P100 10-Domain Matrix](docs/lucy_muse_glimmer_v100_p100_10domain_matrix_ko.png)
 
 ```bash
-# Mistral 5 (NemoChonk-Nano-95B-A7B) — 4× V100 / 4× P100 TP4
-./rust/target/release/lucy-engine --serve-nemochonk-tp4   ./models/NemoChonk-Nano-95B-A7B-MXFP4 0,1,2,3 0.0.0.0:18095 16384 nemochonk-nano-95b
+# Mistral 5 (NemoChonk-Nano-95B-A7B) — 4× V100 NVLink (16K, MTP-3 + continuous batching)
+./rust/target/release/lucy-engine --serve-nemochonk-tp4 \
+  ./models/NemoChonk-Nano-95B-A7B-MXFP4 0,1,2,3 0.0.0.0:18095 16384 nemochonk-nano-95b
 
-# Muse-Glimmer-1.5-30B-INT4 — auto TP1 / TP2 / TP4 (1, 2, or 4 GPUs)
-# (auto-detects official DFlash-2 drafter if <model_dir>-assistant exists)
-./rust/target/release/lucy-engine --serve-muse-glimmer   ./models/Muse-Glimmer-1.5-30B-INT4 0,1,2,3 0.0.0.0:18097 16384 muse-glimmer-1.5-30b
-# On Tesla P100, LUCY_MUSE_DFLASH=0 is recommended for general chat/prose.
+# Mistral 5 — 4× P100 PCIe max parallel throughput (4K -> max_slots=28, 325.9 tok/s; 8K -> max_slots=15, 236.6 tok/s)
+LUCY_NEMOCHONK_HOST_EMB=1 LUCY_NEMOCHONK_MTP=1 \
+  ./rust/target/release/lucy-engine --serve-nemochonk-tp4 \
+  ./models/NemoChonk-Nano-95B-A7B-MXFP4 0,1,2,3 0.0.0.0:18095 4096 nemochonk-nano-95b
+
+# Muse-Glimmer-1.5-30B-INT4 — V100 (1/2/4 GPUs) auto TP1/TP2/TP4 + DFlash-2 (T=0.0 & lossless T>0)
+./rust/target/release/lucy-engine --serve-muse-glimmer \
+  ./models/Muse-Glimmer-1.5-30B-INT4 0,1,2,3 0.0.0.0:18097 16384 muse-glimmer-1.5-30b
+
+# Muse-Glimmer-1.5-30B-INT4 — 4× P100 PCIe max parallel throughput (same-socket PHB TP2×2 + Smart Router, 112.0 tok/s)
+LUCY_MUSE_DFLASH=0 ./rust/target/release/lucy-engine --serve-muse-glimmer \
+  ./models/Muse-Glimmer-1.5-30B-INT4 0,1 127.0.0.1:18097 16384 muse-glimmer-1.5-30b &
+LUCY_MUSE_DFLASH=0 ./rust/target/release/lucy-engine --serve-muse-glimmer \
+  ./models/Muse-Glimmer-1.5-30B-INT4 2,3 127.0.0.1:18098 16384 muse-glimmer-1.5-30b &
+./rust/target/release/lucy-engine --serve-router 0.0.0.0:18088 \
+  --backend muse-glimmer-1.5-30b=127.0.0.1:18097 \
+  --backend muse-glimmer-1.5-30b=127.0.0.1:18098 --default-model muse-glimmer-1.5-30b
 ```
 
 </details>

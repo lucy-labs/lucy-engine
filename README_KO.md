@@ -65,6 +65,9 @@
 
 ## 최근 업데이트
 
+- **2026-12-20 (`v1.5.4` · V100 · P100 연속 배칭 · 무손실 `T>0` 투기 · 아키텍처 최적화)** — **Muse-Glimmer-1.5-30B**와 **Mistral 5 (`NemoChonk-Nano-95B-A7B`)** 양쪽 엔진을 `C=1` 전용에서 **`C=1..64` 연속 배칭 + 무손실 `T>0` 투기 디코딩 + V100/P100 전용 커널 최적화**로 대폭 업그레이드했습니다:
+  - **Muse-Glimmer-1.5-30B (`--serve-muse-glimmer`)**: `MAX_BATCH=64` 연속 배칭(VRAM 자동 `max_slots` 산출, `LUCY_MUSE_MAX_SLOTS`), 무손실 `T>0` `DFlash-2` 기각 샘플링(전 어휘 `top_k=0` 및 `top_k<=64` 모두 지원), `PinnedArHost` 병렬 PCIe AllReduce, `ArMode::P2pGpu` NVLink, V100 `sm_70` `M=17..64` WMMA, P100 `sm_60` 무-HBM 역양자화 타일 커널 `sm60_mg_fq4_hfma2_tiled_kernel<8/16>`(`M=5..24` 적용, `M>=25` cuBLAS 자동 전환) 및 비-NVLink PCIe P2P 데드락 영구 차단 가드(`v100_sm70_mg_p2p_nvlink_ok`)를 적용했습니다. **`4× P100` 실측**: `TP4 C=8` **`73.46 tok/s`**(`+130.6%`), `C=16` **`87.16 tok/s`**(`+66.9%`), `C=64` **`109.54 tok/s`**; 동일 소켓 `PHB` **`TP2×2` (`DF=0`) `C=64` `112.04 tok/s`**(`C=92` 0오류, 4× P100 최고 처리량); `DF=1` `C=1` `T=0.0`/`0.7` 모두 `0/4` 일치.
+  - **Mistral 5 (`NemoChonk-Nano-95B-A7B`, `--serve-nemochonk-tp4`)**: `MAX_BATCH=64` 연속 배칭(멀티슬롯 배치 커널 4종: `gdp_conv3_silu`·`gdp_rank3`·`fp4_pack_e8m0`·`mqa_nope`, `LUCY_NEMOCHONK_MAX_SLOTS`), 무손실 `T>0` `MTP-3` 기각 샘플링, `PinnedArHost` 병렬 PCIe AllReduce + MoE 통합 `72 AR/step` AllReduce, `MAX_C=8` MXFP4 LatentMoE 그룹 커널(`M=5..24` `c4`, `M>=25` `c8`), `ArMode::P2pGpu` NVLink를 적용했습니다. **`4× P100` 실측**: `C=1` 비투기 **`69.87 tok/s`**(`+61%`), `MTP-3` **`83.36 tok/s`**(피크 `106.86`, `+20.6%`), 무손실 `T=0.7` `MTP-3` **`80.13 tok/s`**(피크 `105.82`), `8K` `C=15` **`236.56 tok/s`**, **`4K` `C=28` `325.93 tok/s`**(`11.66 tok/s/req`, `0/4` 일치).
 - **2026-12-20 (`v1.5.3` · V100 · P100 전용 공개)** — **Mistral 5 (`NemoChonk-Nano-95B-A7B`)** 및 **Muse-Glimmer-1.5-30B (`QAD INT4` + 공식 `DFlash-2`)** 네이티브 순수 Rust + CUDA 백엔드를 **Tesla V100 (`sm_70`)** 및 **Tesla P100 (`sm_60`)** 대상으로 공개했습니다:
   - **Mistral 5 (`NemoChonk-Nano-95B-A7B`, `--serve-nemochonk-tp4`)**: `MXFP4` MoE + `MTP-3` 메가그래프 + `LL8B` P2P AllReduce + `HostPrefixCache` 통합. **`4× V100 NVLink`** 10도메인 평균 **`178.0 tok/s`**(`+44.1%`, 피크 **`257.1`**, `10/10 0-mis`, `12.8K` 웜 **`181.8 ms` · `100.8×`**), **`4× P100 PCIe`** 호스트 임베딩 오프로드 + `sm_60` 커널로 10도메인 평균 **`69.1 tok/s`**(`+59.2%`, 피크 **`114.6`**, `10/10 0-mis`, `12.8K` 웜 **`252.0 ms` · `145.5×`**).
   - **Muse-Glimmer-1.5-30B (`--serve-muse-glimmer`)**: 공식 `fractional_q4` INT4 가중치 + 공식 `DFlash-2` (`B=16`) 드래프터 + **`TP1 / TP2 / TP4` 자동 분기** + 16바이트 NVLink GPU 배리어 `M=16` CUDA Graph + 1-stage 파이프라인 `FQ4 WMMA`. **`4× V100`** 평균 **`284.5 tok/s`**(**`3.44×`**, 피크 **`591.6`**, `T=0.7` `79.5`, `12.7K` 웜 **`265.0 ms` · `49.9×`**), **`2× V100`** **`194.1 tok/s`**(**`3.06×`**), **`1× V100`** **`118.7 tok/s`**(**`2.79×`**) 전 구간 `10/10 0-mis`. **`4× P100`** / **`2× P100`** PCIe에서는 비투기(`DF=0` **`31.0`** / **`25.4 tok/s`**), `T=0.7` **`31.2 tok/s`**, `12.7K` 웜 **`201.9 ms` (`296.6×`)** 실동작(P100은 Tensor Core 부재로 현재 `DF=0` 기본 권장, 구조화 `DFlash-2` 피크 `57.8 tok/s`).
@@ -193,7 +196,33 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 | **4× V100 32GB** (`sm_70` `TP4` 4-랭크 분산) | `4× 32GB` HBM2 (`48/48`) | — | **`106.2~108.0 tok/s`** | **`155.3 tok/s`** | **`623.7 tok/s`** (`C=16` 정형) | `C=32` `594.6 tok/s` · GPU 패킹 KV |
 | **1× GB10 128GB** (`sm_121a` `TP1` 순수 GGUF) | `98 GiB` 통합 (`48/48`) | `29.4 tok/s` | `62.4` (`T=0.7` **`66.0`**) `tok/s` | **`108.8 tok/s`** | **`227.6 tok/s`** (`C=8` 코드) | `29K`: **`13.9 ms`** (`2,495×`) · 정형 `218.0` |
 
-### 모델 3 — `Mistral 5 (NemoChonk-Nano-95B-A7B)` (`95B MoE · MXFP4` · **V100 · P100**) 
+### 모델 3 & 4 — `Mistral 5` · `Muse-Glimmer-1.5-30B` 연속 배칭 · 무손실 `T>0` · 최대 병렬 처리량 조건 (**V100 · P100 · `v1.5.4`**)
+
+![Lucy Engine v1.5.4 Muse-Glimmer 및 Mistral 5 연속 배칭·최적화 실측 리포트 (V100 · P100)](docs/lucy_v154_parallel_ko.png)
+
+> **측정 투명성**: 아래 연속 배칭·무손실 `T=0.7` 다중 요청 수치는 **`4× Tesla P100-PCIE-16GB` (`sm_60`)** 실기 OpenAI HTTP/SSE 종단간 측정치(`0/4` 토큰 일치, `0` 오류, `0` Xid)입니다. **Tesla V100 (`sm_70`)** `C=1` 수치는 `v1.5.3` 실측치이며, `v1.5.4`의 `sm_70` `M=17..64` WMMA·`MAX_BATCH=64`·`ArMode::P2pGpu`·`72 AR/step` 통합·무손실 `T>0` 커널은 빌드·ABI(384 심볼)·단위 테스트 검증을 마쳤습니다(V100 다중 배치 실측은 추후 업데이트 예정).
+
+#### `4× Tesla P100-PCIE-16GB` (`sm_60`) `v1.5.4` 연속 배칭 및 무손실 `T=0.7` 실측
+
+| 모델 · 구성 | `C=1` `T=0.0` (비투기 / 투기) | `C=1` 무손실 `T=0.7` | `C=4` (`0/4` 일치) | `C=8` / `C=16` | 최대 병렬 처리량 (우승 조건) | 비고 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **Mistral 5 (`95B` · `4K` `TP4`)** | `69.87` / **`83.36 tok/s`** | **`80.13 tok/s`** (피크 `105.82`) | — | `C=16`: **`244.25`** | **`325.93 tok/s`** (`C=28`, `11.66/req`) | `HOST_EMB=1`, `MTP-3=1`, `max_slots=28` |
+| **Mistral 5 (`95B` · `8K` `TP4`)** | `69.87` / **`83.36 tok/s`** | **`80.13 tok/s`** (`+13.7%`) | **`169.25 tok/s`** (`42.33/req`) | `C=8`: `161.41` / `C=12`: `209.78` | **`236.56 tok/s`** (`C=15`, `15.79/req`) | `HOST_EMB=1`, `72 AR/step`, `MAX_C=8` MoE |
+| **Muse-Glimmer (`30B` · `16K` `TP2×2`)** | `19.80` / `13.66` (단일 섬) | `12.89` (단일 섬 `DF=1`) | — | `C=16`: **`87.32`** | **`112.04 tok/s`** (`C=64`, `1.77/req`) | **동일 소켓 `PHB` 2쌍 (`DF=0`, 92슬롯)** |
+| **Muse-Glimmer (`30B` · `16K` `TP4`)** | **`31.20`** / `21.87` (피크 `35.97`) | **`31.06`** (`DF=0`) / `20.94` (`DF=1`) | **`44.34 tok/s`** | `C=8`: **`73.46`** / `C=16`: **`87.16`** | **`109.54 tok/s`** (`C=64`, `1.72/req`) | `C=32`: `97.54`, `sm60 hfma2_tiled` (`M=5..24`) |
+
+#### 최대 병렬 처리량 우승 조건 및 권장 실행 명령 (V100 · P100 전용)
+
+| 목표 · 하드웨어 | 우승 구성 | 핵심 환경변수 · 경계 조건 | 이유 |
+| --- | --- | --- | --- |
+| **Muse-Glimmer · `4× P100` 최대 처리량** | **`TP2×2` (동일 소켓 `PHB` 2쌍) + `--serve-router`** | `LUCY_MUSE_DFLASH=0`, `max_seq=16384`, `C=32..64` | QPI 교차(`SYS`) 트래픽 완전 제거 + 슬롯 `46×2=92` 확보 (`C=64`: **`112.04 tok/s`** vs `TP4` `109.54`) |
+| **Muse-Glimmer · `4× P100` 단일 인스턴스** | **`TP4` (`16K`, `max_slots=64`)** | `LUCY_MUSE_DFLASH=0` (일반 `C=1` `31.2 tok/s`), `C>=2` 자동 연속 배칭 | `M=5..24` 무-HBM 역양자화 타일(`+130.6%`), `M>=25` cuBLAS 자동 전환 (`C=64`: **`109.54 tok/s`**) |
+| **Mistral 5 · `4× P100` 최대 처리량** | **`TP4` + `max_seq=4096` (`max_slots=28`)** | `LUCY_NEMOCHONK_HOST_EMB=1`, `LUCY_NEMOCHONK_MTP=1`, `C=24..28` | 호스트 임베딩으로 VRAM 확보 + 4K 슬롯 극대화 + `72 AR/step` 통합 (`C=28`: **`325.93 tok/s`**) |
+| **Mistral 5 · `4× P100` `8K` 장문 병렬** | **`TP4` + `max_seq=8192` (`max_slots=15`)** | `LUCY_NEMOCHONK_HOST_EMB=1`, `LUCY_NEMOCHONK_MTP=1`, `C=12..15` | `M=5..24` `c4` / `M>=25` `c8` MXFP4 MoE (`C=15`: **`236.56 tok/s`**, `C=1 T=0.7`: `80.13`) |
+| **Muse-Glimmer · `4× V100` NVLink** | **`TP4` (`C=1` 최소 지연) / `TP2×2`·`TP1×4` (최대 병렬)** | `LUCY_MUSE_DFLASH=1` (`T=0.0`/`T>0` 무손실), `LUCY_MUSE_GRAPH=1`, `max_seq=16384` | `C=1` **`284.5 tok/s`** (`3.44×`), 다중 배치 시 `sm_70 M=17..64` WMMA + `ArMode::P2pGpu` NVLink + 슬롯 `64×섬` |
+| **Mistral 5 · `4× V100` NVLink** | **`TP4` (`16K`, `max_slots` 자동 최대 `64`)** | `LUCY_NEMOCHONK_MTP=1` (`T=0.0`/`T>0` 무손실), `LUCY_NEMOCHONK_GRAPH=1` | `C=1` **`178.0 tok/s`**, `LL8B`/`P2pGpu` NVLink + `72 AR/step` 통합 + `MAX_C=8` MXFP4 MoE |
+
+### 모델 3 — `Mistral 5 (NemoChonk-Nano-95B-A7B)` (`95B MoE · MXFP4` · **V100 · P100**)
 
 ![Mistral 5 V100 · P100 실측 개요](docs/lucy_mistral5_v100_p100_overview_ko.png)
 
@@ -227,13 +256,27 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 ![Muse-Glimmer 1.5 V100 · P100 10도메인 매트릭스](docs/lucy_muse_glimmer_v100_p100_10domain_matrix_ko.png)
 
 ```bash
-# Mistral 5 (NemoChonk-Nano-95B-A7B) — 4× V100 / 4× P100 TP4 서빙
-./rust/target/release/lucy-engine --serve-nemochonk-tp4   ./models/NemoChonk-Nano-95B-A7B-MXFP4 0,1,2,3 0.0.0.0:18095 16384 nemochonk-nano-95b
+# Mistral 5 (NemoChonk-Nano-95B-A7B) — 4× V100 NVLink (16K, MTP-3 + 연속 배칭)
+./rust/target/release/lucy-engine --serve-nemochonk-tp4 \
+  ./models/NemoChonk-Nano-95B-A7B-MXFP4 0,1,2,3 0.0.0.0:18095 16384 nemochonk-nano-95b
 
-# Muse-Glimmer-1.5-30B-INT4 — V100(1/2/4장) · P100(2/4장) TP1/TP2/TP4 자동 분기 서빙
-# (같은 상위 경로에 <모델명>-assistant 디렉터리가 있으면 공식 DFlash-2 드래프터 자동 감지)
-./rust/target/release/lucy-engine --serve-muse-glimmer   ./models/Muse-Glimmer-1.5-30B-INT4 0,1,2,3 0.0.0.0:18097 16384 muse-glimmer-1.5-30b
-# P100 기본 권장 (비투기 DF=0): LUCY_MUSE_DFLASH=0 지정
+# Mistral 5 — 4× P100 PCIe 최대 병렬 처리량 (4K -> max_slots=28, 325.9 tok/s; 8K -> max_slots=15, 236.6 tok/s)
+LUCY_NEMOCHONK_HOST_EMB=1 LUCY_NEMOCHONK_MTP=1 \
+  ./rust/target/release/lucy-engine --serve-nemochonk-tp4 \
+  ./models/NemoChonk-Nano-95B-A7B-MXFP4 0,1,2,3 0.0.0.0:18095 4096 nemochonk-nano-95b
+
+# Muse-Glimmer-1.5-30B-INT4 — V100(1/2/4장) 자동 TP1/TP2/TP4 + DFlash-2 (T=0.0 및 무손실 T>0)
+./rust/target/release/lucy-engine --serve-muse-glimmer \
+  ./models/Muse-Glimmer-1.5-30B-INT4 0,1,2,3 0.0.0.0:18097 16384 muse-glimmer-1.5-30b
+
+# Muse-Glimmer-1.5-30B-INT4 — 4× P100 PCIe 최대 병렬 처리량 (동일 소켓 PHB TP2×2 + 스마트 라우터, 112.0 tok/s)
+LUCY_MUSE_DFLASH=0 ./rust/target/release/lucy-engine --serve-muse-glimmer \
+  ./models/Muse-Glimmer-1.5-30B-INT4 0,1 127.0.0.1:18097 16384 muse-glimmer-1.5-30b &
+LUCY_MUSE_DFLASH=0 ./rust/target/release/lucy-engine --serve-muse-glimmer \
+  ./models/Muse-Glimmer-1.5-30B-INT4 2,3 127.0.0.1:18098 16384 muse-glimmer-1.5-30b &
+./rust/target/release/lucy-engine --serve-router 0.0.0.0:18088 \
+  --backend muse-glimmer-1.5-30b=127.0.0.1:18097 \
+  --backend muse-glimmer-1.5-30b=127.0.0.1:18098 --default-model muse-glimmer-1.5-30b
 ```
 
 </details>
