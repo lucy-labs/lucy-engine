@@ -3989,12 +3989,23 @@ mod cuda_impl {
                                 };
                                 if let Some(req) = maybe_req {
                                     if let Some(free_idx) = active_slots.iter().position(|s| s.is_none()) {
-                                        {
+                                        let pages_ok = {
                                             let mut pt = shared_page_table.lock().unwrap();
                                             let need_toks = (req.prompt_ids.len() + 1).min(max_seq);
-                                            let _ = kv_pool.ensure_pages(free_idx, need_toks, &mut pt);
-                                            kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
-                                            mark_pt_dirty();
+                                            match kv_pool.ensure_pages(free_idx, need_toks, &mut pt) {
+                                                Ok(_) => {
+                                                    kv_metrics.pages_used.store(kv_pool.used_pages(), Ordering::Relaxed);
+                                                    mark_pt_dirty();
+                                                    true
+                                                }
+                                                Err(()) => false,
+                                            }
+                                        };
+                                        if !pages_ok {
+                                            let mut q = req_queue.lock().unwrap();
+                                            q.push_front(req);
+                                            queued_count.store(q.len(), Ordering::Relaxed);
+                                            continue;
                                         }
                                         let lookup_slice = if (req.sampling.is_greedy() && req.json_schema_guide.is_none()) || req.prompt_ids.len() <= 1 {
                                             &req.prompt_ids[..]

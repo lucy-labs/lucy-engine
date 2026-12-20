@@ -14,7 +14,7 @@ Verifies:
   4. With --strict-single-ffi:
        - rust/src/cuda_ffi.rs exists and declares > 0 CUDA symbols.
        - No extern "C" declarations exist outside rust/src/cuda_ffi.rs except explicitly
-         allowlisted local POSIX symbols (`mmap`, `munmap`) per AGENTS.md.
+         allowlisted local POSIX/Linux libc symbols (`mmap`, `munmap`, `syscall`) per AGENTS.md.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from collections import defaultdict
 from pathlib import Path
 
 # Local extern "C" symbols explicitly permitted outside cuda_ffi.rs per AGENTS.md
-LOCAL_POSIX_ALLOWLIST = {"mmap", "munmap"}
+LOCAL_POSIX_ALLOWLIST = {"mmap", "munmap", "syscall"}
 
 
 def strip_c_comments(text: str) -> str:
@@ -758,7 +758,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Check CUDA <-> Rust extern 'C' ABI parity.")
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     ap.add_argument("--strict-single-ffi", action="store_true",
-                    help="Enforce single FFI in rust/src/cuda_ffi.rs (except mmap/munmap) and non-empty symbols")
+                    help="Enforce single FFI in rust/src/cuda_ffi.rs (except mmap/munmap/syscall) and non-empty symbols")
     ap.add_argument("--dump-rust-ffi", type=Path, default=None,
                     help="Write full Rust/CUDA FFI inventory JSON to this path")
     args = ap.parse_args()

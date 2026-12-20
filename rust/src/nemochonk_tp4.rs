@@ -99,7 +99,9 @@ pub struct NemoPrefixCache {
     used_bytes: usize,
     next_id: u64,
     clock: u64,
-    entries: Vec<(u64, std::sync::Arc<NemoPrefixEntry>)>,
+    inflation_l: f64,
+    /// (last_clock, freq, gdsf_priority, entry)
+    entries: Vec<(u64, u64, f64, std::sync::Arc<NemoPrefixEntry>)>,
     hits: u64,
     misses: u64,
     saved_tokens: u64,
@@ -113,12 +115,18 @@ impl NemoPrefixCache {
             used_bytes: 0,
             next_id: 1,
             clock: 0,
+            inflation_l: 0.0,
             entries: Vec::new(),
             hits: 0,
             misses: 0,
             saved_tokens: 0,
             evictions: 0,
         }
+    }
+
+    #[inline]
+    fn gdsf_prio(l: f64, freq: u64, toks: usize, bytes: usize) -> f64 {
+        l + (freq as f64) * ((toks.max(1) as f64) / (bytes.max(1) as f64))
     }
 
     pub fn metrics(&self) -> NemoPrefixMetrics {
@@ -149,7 +157,7 @@ impl NemoPrefixCache {
         }
         let mut best_idx: Option<usize> = None;
         let mut best_len: usize = 0;
-        for (i, (_, e)) in self.entries.iter().enumerate() {
+        for (i, (_, _, _, e)) in self.entries.iter().enumerate() {
             let elen = e.tokens.len();
             if elen == 0 || elen >= prompt_ids.len() || elen <= best_len {
                 continue;
@@ -167,8 +175,11 @@ impl NemoPrefixCache {
         }
         if let Some(idx) = best_idx {
             self.clock = self.clock.saturating_add(1);
-            self.entries[idx].0 = self.clock;
-            let arc = std::sync::Arc::clone(&self.entries[idx].1);
+            let ent = &mut self.entries[idx];
+            ent.0 = self.clock;
+            ent.1 = ent.1.saturating_add(1);
+            ent.2 = Self::gdsf_prio(self.inflation_l, ent.1, ent.3.tokens.len(), ent.3.bytes);
+            let arc = std::sync::Arc::clone(&ent.3);
             self.hits += 1;
             self.saved_tokens += best_len as u64;
             Some(arc)
@@ -187,7 +198,7 @@ impl NemoPrefixCache {
             return false;
         }
         let prefix_vis: Vec<(usize, u64)> = vis_spans.iter().copied().filter(|&(p, _)| p < tokens.len()).collect();
-        for (_, e) in &self.entries {
+        for (_, _, _, e) in &self.entries {
             if e.tokens.as_slice() == tokens && e.vis_spans == prefix_vis {
                 if !has_mtp || e.has_mtp {
                     return false;
@@ -212,18 +223,49 @@ impl NemoPrefixCache {
         if self.cap_bytes == 0 || tokens.is_empty() {
             return;
         }
-        let bytes = gdp_ranks.iter().map(|v| v.len()).sum::<usize>() + dsa_shared.len() + tokens.len() * 4;
+        let prefix_vis: Vec<(usize, u64)> = vis_spans.into_iter().filter(|&(p, _)| p < tokens.len()).collect();
+        let bytes = gdp_ranks.iter().map(|v| v.len()).sum::<usize>()
+            + dsa_shared.len()
+            + tokens.len() * 4
+            + prefix_vis.len() * 16;
         if bytes == 0 || bytes > self.cap_bytes {
             return;
         }
-        let prefix_vis: Vec<(usize, u64)> = vis_spans.into_iter().filter(|&(p, _)| p < tokens.len()).collect();
-        if let Some(pos) = self.entries.iter().position(|(_, e)| e.tokens == tokens && e.vis_spans == prefix_vis) {
-            if self.entries[pos].1.has_mtp && !has_mtp {
+        let replace_pos = self.entries.iter().position(|(_, _, _, e)| e.tokens == tokens && e.vis_spans == prefix_vis);
+        if let Some(pos) = replace_pos {
+            if self.entries[pos].3.has_mtp && !has_mtp {
                 self.clock = self.clock.saturating_add(1);
-                self.entries[pos].0 = self.clock;
+                let ent = &mut self.entries[pos];
+                ent.0 = self.clock;
+                ent.1 = ent.1.saturating_add(1);
+                ent.2 = Self::gdsf_prio(self.inflation_l, ent.1, ent.3.tokens.len(), ent.3.bytes);
                 return;
             }
-            let (_, old) = self.entries.remove(pos);
+        }
+        let replace_bytes = replace_pos.map(|p| self.entries[p].3.bytes).unwrap_or(0);
+        let base_used = self.used_bytes.saturating_sub(replace_bytes);
+        let cand_prio = Self::gdsf_prio(self.inflation_l, 1, tokens.len(), bytes);
+        if base_used.saturating_add(bytes) > self.cap_bytes {
+            let mut ord: Vec<(f64, u64, u64, usize)> = self.entries.iter().enumerate()
+                .filter(|(i, _)| Some(*i) != replace_pos)
+                .map(|(_, (clk, freq, prio, e))| (*prio, *clk, *freq, e.bytes))
+                .collect();
+            ord.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let needed = base_used.saturating_add(bytes) - self.cap_bytes;
+            let mut freed = 0usize;
+            for (vp, _, vfreq, vsz) in ord {
+                if vfreq >= 3 && vp > cand_prio * 4.0 {
+                    return;
+                }
+                freed += vsz;
+                if freed >= needed { break; }
+            }
+            if freed < needed {
+                return;
+            }
+        }
+        if let Some(pos) = replace_pos {
+            let (_, _, _, old) = self.entries.remove(pos);
             self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
         }
         while self.used_bytes.saturating_add(bytes) > self.cap_bytes && !self.entries.is_empty() {
@@ -231,10 +273,13 @@ impl NemoPrefixCache {
                 .entries
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, (last_used, _))| *last_used)
+                .min_by(|(_, a), (_, b)| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)))
                 .map(|(i, _)| i)
                 .unwrap();
-            let (_, removed) = self.entries.remove(victim);
+            let (_, _, v_prio, removed) = self.entries.remove(victim);
+            if v_prio <= cand_prio {
+                self.inflation_l = self.inflation_l.max(v_prio);
+            }
             self.used_bytes = self.used_bytes.saturating_sub(removed.bytes);
             self.evictions += 1;
         }
@@ -244,6 +289,8 @@ impl NemoPrefixCache {
         self.clock = self.clock.saturating_add(1);
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
+        let tlen = tokens.len();
+        let prio = Self::gdsf_prio(self.inflation_l, 1, tlen, bytes);
         let entry = std::sync::Arc::new(NemoPrefixEntry {
             id,
             tokens,
@@ -254,7 +301,7 @@ impl NemoPrefixCache {
             bytes,
         });
         self.used_bytes += bytes;
-        self.entries.push((self.clock, entry));
+        self.entries.push((self.clock, 1, prio, entry));
     }
 }
 
@@ -801,6 +848,9 @@ impl CancellableSyncBus {
         }
         if g.engine_failed || g.shutdown {
             return Err(g.fatal_err.clone().unwrap_or_else(|| "엔진 중단".to_string()));
+        }
+        if g.step_epoch != my_ep {
+            return Ok(());
         }
         if g.job_aborted {
             return Err(g.job_err.clone().unwrap_or_else(|| "작업 중단".to_string()));
@@ -2120,6 +2170,17 @@ mod cuda_impl {
     enum BatchAction {
         Shutdown,
         AdmitPrefill { slot: usize, job: Arc<GenJob>, want_mtp: bool },
+        PrefillInit { slot: usize, job: Arc<GenJob>, want_mtp: bool },
+        PrefillChunkStep {
+            slot: usize,
+            job: Arc<GenJob>,
+            pos: usize,
+            chunk_len: usize,
+            want_logits: bool,
+            want_mtp: bool,
+            save_ckpt: bool,
+            seed_rng: u64,
+        },
         SingleMtpStep { slot: usize, cur_tok: i32, pos: usize, rem: usize, sampling: SamplingParams, min_p: f32, seed_rng: u64 },
         SingleM1Step { slot: usize, cur_tok: i32, pos: usize, sampling: SamplingParams, min_p: f32, seed_rng: u64 },
         BatchedDecode {
@@ -2160,6 +2221,9 @@ mod cuda_impl {
         prefix_save_dsa: Mutex<Vec<u8>>,
         active_slots: AtomicUsize,
         queued_requests: AtomicUsize,
+        pending_prefill_tokens: AtomicUsize,
+        used_kv_blocks: AtomicUsize,
+        switchboard: crate::runtime::switchboard::RuntimeSwitchBoard,
         total_requests: AtomicU64,
         mtp_accepted: AtomicU64,
         mtp_proposed: AtomicU64,
@@ -2207,6 +2271,24 @@ mod cuda_impl {
                 prefix_save_dsa: Mutex::new(Vec::new()),
                 active_slots: AtomicUsize::new(0),
                 queued_requests: AtomicUsize::new(0),
+                pending_prefill_tokens: AtomicUsize::new(0),
+                used_kv_blocks: AtomicUsize::new(0),
+                switchboard: {
+                    let mut sw = crate::runtime::switchboard::RuntimeSwitchBoard::mistral5_default();
+                    sw.mixed_prefill_decode = false; // NemoChonk runs chunked prefill rather than fused mixed pass
+                    sw.apply_env_overrides();
+                    let mut warns = sw.resolve(crate::runtime::switchboard::HardwareArchGuard {
+                        sm_arch: 70, tp_size: 4, p2p_ok: p2p_all_ok, is_uma: false,
+                    });
+                    if sw.prefill_chunk_tokens > MAX_PREFILL_CHUNK {
+                        warns.push(format!("NemoChonk prefill_chunk_tokens={} clamped to MAX_PREFILL_CHUNK={}", sw.prefill_chunk_tokens, MAX_PREFILL_CHUNK));
+                        sw.prefill_chunk_tokens = MAX_PREFILL_CHUNK;
+                    }
+                    sw.mixed_prefill_decode = false;
+                    eprintln!("[NemoChonk v1.6] {}", sw.format_summary());
+                    for w in &warns { eprintln!("[NemoChonk v1.6 WARN] {}", w); }
+                    sw
+                },
                 total_requests: AtomicU64::new(0),
                 mtp_accepted: AtomicU64::new(0),
                 mtp_proposed: AtomicU64::new(0),
@@ -4556,6 +4638,15 @@ mod cuda_impl {
         pub fn prefix_metrics(&self) -> NemoPrefixMetrics {
             self.bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).metrics()
         }
+        pub fn kv_pressure_stats(&self) -> (usize, usize, usize) {
+            let blk = crate::runtime::paged_kv::KV_PAGE_SIZE;
+            let tot_blk = (self.max_slots * self.max_seq) / blk;
+            let used_blk = self.bus.used_kv_blocks.load(Ordering::Relaxed);
+            let free_blk = tot_blk.saturating_sub(used_blk);
+            let pend_pf = self.bus.pending_prefill_tokens.load(Ordering::Relaxed);
+            (free_blk, tot_blk, pend_pf)
+        }
+
         pub fn batch_stats(&self) -> (usize, usize, u64) {
             (
                 self.bus.active_slots.load(Ordering::Relaxed),
@@ -5001,7 +5092,8 @@ mod cuda_impl {
             if cancel_flag {
                 return Ok((true, NEMOCHONK_EOS_ID, t_pf.elapsed().as_millis() as u64));
             }
-            let chunk_len = (total_pf - pos).min(MAX_PREFILL_CHUNK);
+            let eff_pf_chunk = bus.switchboard.prefill_chunk_tokens.clamp(1, MAX_PREFILL_CHUNK);
+            let chunk_len = (total_pf - pos).min(eff_pf_chunk);
             let pos_after = pos + chunk_len;
             let want_logits = pos_after == total_pf;
             let chunk_toks = &job.prompt_ids[pos..pos_after];
@@ -5049,8 +5141,11 @@ mod cuda_impl {
                     }
                 }
             }
-            let is_penultimate = !want_logits && (total_pf - pos_after) <= MAX_PREFILL_CHUNK && pos_after >= 128;
-            let want_save = (want_logits && total_pf >= 128) || is_penultimate;
+            let ckpt_stride = bus.switchboard.prefix_ckpt_stride.max(128);
+            let tier_stride = if pos_after <= 4096 { ckpt_stride } else if pos_after <= 16384 { 1024 } else { 4096 };
+            let is_periodic = pos_after < total_pf && pos_after >= ckpt_stride && (pos / tier_stride) < (pos_after / tier_stride);
+            let is_penultimate = !want_logits && (total_pf - pos_after) <= eff_pf_chunk && pos_after >= 128;
+            let want_save = (want_logits && total_pf >= 128) || is_penultimate || is_periodic;
             if want_save {
                 if rm.rank == 0 {
                     let est = rm.estimate_prefix_snapshot_bytes(pos_after, eff_mtp);
@@ -5294,7 +5389,17 @@ mod cuda_impl {
         rx_opt: Option<std::sync::mpsc::Receiver<GenJob>>,
     ) {
         let max_slots = rm.max_slots;
+        struct PendingPrefill {
+            slot: usize,
+            job: Arc<GenJob>,
+            want_mtp: bool,
+            pos: usize,
+            rng: u64,
+            t_pf: Instant,
+        }
         let mut slots: Vec<Option<ActiveSlot>> = (0..max_slots).map(|_| None).collect();
+        let mut pending_pf: Option<PendingPrefill> = None;
+        let mut consec_pf: usize = 0;
         let mut queue: std::collections::VecDeque<Arc<GenJob>> = std::collections::VecDeque::new();
         let mut rx_closed = false;
         let mut global_rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ (rm.rank as u64);
@@ -5303,7 +5408,11 @@ mod cuda_impl {
             if rm.rank == 0 {
                 if let Some(ref rx) = rx_opt {
                     let mut active_cnt = slots.iter().filter(|s| s.is_some()).count();
-                    if active_cnt == 0 && queue.is_empty() && !rx_closed {
+                    if active_cnt == 0 && pending_pf.is_none() && queue.is_empty() && !rx_closed {
+                        bus.active_slots.store(0, Ordering::Relaxed);
+                        bus.queued_requests.store(0, Ordering::Relaxed);
+                        bus.pending_prefill_tokens.store(0, Ordering::Relaxed);
+                        bus.used_kv_blocks.store(0, Ordering::Relaxed);
                         match rx.recv() {
                             Ok(j) => queue.push_back(Arc::new(j)),
                             Err(_) => rx_closed = true,
@@ -5318,7 +5427,7 @@ mod cuda_impl {
                             }
                         }
                     }
-                    // Purge cancelled active slots before scheduling
+                    // Purge cancelled active/prefilling slots before scheduling
                     for sl in slots.iter_mut() {
                         if let Some(ref mut a) = sl {
                             if a.job.cancelled.load(Ordering::Acquire) {
@@ -5327,33 +5436,99 @@ mod cuda_impl {
                             }
                         }
                     }
+                    if let Some(ref p) = pending_pf {
+                        if p.job.cancelled.load(Ordering::Acquire) {
+                            pending_pf = None;
+                            consec_pf = 0;
+                        }
+                    }
                     active_cnt = slots.iter().filter(|s| s.is_some()).count();
-                    bus.active_slots.store(active_cnt, Ordering::Relaxed);
+                    let pf_slot_opt = pending_pf.as_ref().map(|p| p.slot);
+                    let kv_blk = crate::runtime::paged_kv::KV_PAGE_SIZE;
+                    let used_blks: usize = slots.iter().flatten().map(|a| a.pos.div_ceil(kv_blk)).sum::<usize>()
+                        + pending_pf.as_ref().map(|p| p.pos.div_ceil(kv_blk)).unwrap_or(0);
+                    let rem_pf_toks: usize = pending_pf.as_ref()
+                        .map(|p| p.job.prompt_ids.len().saturating_sub(p.pos))
+                        .unwrap_or(0)
+                        + queue.iter().map(|j| j.prompt_ids.len()).sum::<usize>();
+                    bus.active_slots.store(active_cnt + usize::from(pending_pf.is_some()), Ordering::Relaxed);
                     bus.queued_requests.store(queue.len(), Ordering::Relaxed);
+                    bus.pending_prefill_tokens.store(rem_pf_toks, Ordering::Relaxed);
+                    bus.used_kv_blocks.store(used_blks, Ordering::Relaxed);
 
-                    let action = if active_cnt == 0 && queue.is_empty() && rx_closed {
+                    let pf_interval = bus.switchboard.prefill_decode_interval.max(1);
+                    let ckpt_stride = bus.switchboard.prefix_ckpt_stride.max(128);
+                    let free_slot_opt = slots.iter().enumerate().position(|(i, s)| s.is_none() && pf_slot_opt != Some(i));
+
+                    let action = if active_cnt == 0 && pending_pf.is_none() && queue.is_empty() && rx_closed {
                         BatchAction::Shutdown
-                    } else if let Some(free_s) = slots.iter().position(|s| s.is_none()).filter(|_| !queue.is_empty()) {
+                    } else if pending_pf.is_some() && (active_cnt == 0 || !bus.switchboard.chunked_prefill || consec_pf < pf_interval) {
+                        let p = pending_pf.as_ref().unwrap();
+                        let total_pf = p.job.prompt_ids.len();
+                        let eff_pf_chunk = bus.switchboard.prefill_chunk_tokens.clamp(1, MAX_PREFILL_CHUNK);
+                        let chunk_len = total_pf.saturating_sub(p.pos).min(eff_pf_chunk).max(1);
+                        let pos_after = p.pos + chunk_len;
+                        let want_logits = pos_after >= total_pf;
+                        let tier_stride = if pos_after <= 4096 { ckpt_stride } else if pos_after <= 16384 { 1024 } else { 4096 };
+                        let is_periodic = pos_after < total_pf && pos_after >= ckpt_stride && (p.pos / tier_stride) < (pos_after / tier_stride);
+                        let is_penultimate = !want_logits && (total_pf - pos_after) <= eff_pf_chunk && pos_after >= 128;
+                        let save_ckpt = (want_logits && total_pf >= 128) || is_penultimate || is_periodic;
+                        consec_pf += 1;
+                        BatchAction::PrefillChunkStep {
+                            slot: p.slot,
+                            job: Arc::clone(&p.job),
+                            pos: p.pos,
+                            chunk_len,
+                            want_logits,
+                            want_mtp: p.want_mtp,
+                            save_ckpt,
+                            seed_rng: p.rng,
+                        }
+                    } else if pending_pf.is_none() && free_slot_opt.is_some() && !queue.is_empty() {
+                        let free_s = free_slot_opt.unwrap();
                         let job = queue.pop_front().unwrap();
                         bus.total_requests.fetch_add(1, Ordering::Relaxed);
                         bus.queued_requests.store(queue.len(), Ordering::Relaxed);
                         let want_mtp = free_s == 0 && active_cnt == 0 && queue.is_empty() && rm.mtp.is_some() && cfg.mtp_depth > 0;
-                        BatchAction::AdmitPrefill { slot: free_s, job, want_mtp }
-                    } else if active_cnt == 1 && slots[0].is_some() && queue.is_empty() {
-                        let a = slots[0].as_ref().unwrap();
+                        if bus.switchboard.chunked_prefill && active_cnt > 0 && job.prompt_ids.len() > MAX_PREFILL_CHUNK {
+                            let rng = if job.sampling.seed != 0 {
+                                job.sampling.seed ^ 0xA076_1D64_78BD_642Fu64
+                            } else {
+                                global_rng = global_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                global_rng
+                            };
+                            pending_pf = Some(PendingPrefill {
+                                slot: free_s,
+                                job: Arc::clone(&job),
+                                want_mtp: false,
+                                pos: 0,
+                                rng,
+                                t_pf: Instant::now(),
+                            });
+                            consec_pf = 0;
+                            BatchAction::PrefillInit { slot: free_s, job, want_mtp: false }
+                        } else {
+                            BatchAction::AdmitPrefill { slot: free_s, job, want_mtp }
+                        }
+                    } else if active_cnt == 1 && (queue.is_empty() || pending_pf.is_some()) {
+                        // Report #110 live bug fix: sole survivor in ANY slot (not only slot 0!) recovers FastSingle
+                        consec_pf = 0;
+                        let sole_s = slots.iter().position(|s| s.is_some()).unwrap();
+                        let a = slots[sole_s].as_ref().unwrap();
                         let rem = a.max_steps.saturating_sub(a.gen_count);
-                        if a.mtp_valid && rem >= 2 && a.pos + 1 < rm.max_seq && rm.mtp.is_some() && cfg.mtp_depth > 0 {
+                        if sole_s == 0 && a.mtp_valid && pending_pf.is_none() && rem >= 2 && a.pos + 1 < rm.max_seq && rm.mtp.is_some() && cfg.mtp_depth > 0 {
                             BatchAction::SingleMtpStep {
                                 slot: 0, cur_tok: a.next_tok, pos: a.pos, rem,
                                 sampling: a.job.sampling.clone(), min_p: a.job.min_p, seed_rng: a.rng,
                             }
                         } else {
                             BatchAction::SingleM1Step {
-                                slot: 0, cur_tok: a.next_tok, pos: a.pos,
+                                slot: sole_s, cur_tok: a.next_tok, pos: a.pos,
                                 sampling: a.job.sampling.clone(), min_p: a.job.min_p, seed_rng: a.rng,
                             }
                         }
                     } else {
+                        consec_pf = 0;
                         let mut slot_ids = Vec::with_capacity(active_cnt);
                         let mut positions = Vec::with_capacity(active_cnt);
                         let mut tok_ids = Vec::with_capacity(active_cnt);
@@ -5439,6 +5614,186 @@ mod cuda_impl {
                         }
                     }
                 }
+                BatchAction::PrefillInit { slot, job, want_mtp } => {
+                    let eff_mtp = want_mtp && slot == 0 && rm.mtp.is_some() && cfg.mtp_depth > 0;
+                    let init_res: Result<usize, String> = (|| {
+                        if job.prompt_ids.is_empty() {
+                            return Err("프롬프트 토큰이 비어 있습니다".to_string());
+                        }
+                        if job.prompt_ids.len() >= rm.max_seq {
+                            return Err(format!("프롬프트 길이({}) >= max_seq({})", job.prompt_ids.len(), rm.max_seq));
+                        }
+                        for &tid in &job.prompt_ids {
+                            if tid < 0 || (tid as usize) >= cfg.vocab_size {
+                                return Err(format!("토큰 ID 범위 초과: {} (vocab={})", tid, cfg.vocab_size));
+                            }
+                        }
+                        if rm.rank == 0 {
+                            let found = bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).lookup_longest_mm(&job.prompt_ids, &job.vis_spans, eff_mtp);
+                            *bus.prefix_restore.lock().unwrap_or_else(|e| e.into_inner()) = found;
+                        }
+                        bus.sync.step_barrier()?;
+                        let restore_entry = bus.prefix_restore.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let start_pos = if let Some(ref entry) = restore_entry {
+                            rm.restore_prefix_rank_state(slot, entry, eff_mtp)?;
+                            entry.tokens.len()
+                        } else {
+                            rm.reset_slot_state(slot)?;
+                            0usize
+                        };
+                        bus.sync.step_barrier()?;
+                        if rm.rank == 0 {
+                            *bus.prefix_restore.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        }
+                        Ok(start_pos)
+                    })();
+                    if let Err(ref e) = init_res {
+                        bus.sync.abort_job(format!("rank {}: {}", rm.rank, e));
+                    }
+                    match bus.sync.end_job_barrier() {
+                        Ok(Some(err_msg)) => {
+                            if rm.rank == 0 {
+                                pending_pf = None;
+                                consec_pf = 0;
+                                let _ = job.tx.send(StreamEv::Error(err_msg));
+                            }
+                            if !recover_worker_after_err(rm, bus) { break; }
+                        }
+                        Ok(None) => {
+                            if rm.rank == 0 {
+                                if let (Ok(sp), Some(ref mut p)) = (init_res, pending_pf.as_mut()) {
+                                    p.pos = sp;
+                                }
+                            }
+                        }
+                        Err(fatal) => {
+                            if rm.rank == 0 {
+                                pending_pf = None;
+                                let _ = job.tx.send(StreamEv::Error(fatal));
+                            }
+                            break;
+                        }
+                    }
+                }
+                BatchAction::PrefillChunkStep { slot, job, pos, chunk_len, want_logits, want_mtp, save_ckpt, mut seed_rng } => {
+                    let eff_mtp = want_mtp && slot == 0 && rm.mtp.is_some() && cfg.mtp_depth > 0;
+                    let pos_after = pos + chunk_len;
+                    let chunk_res: Result<Option<i32>, String> = (|| {
+                        let chunk_toks = &job.prompt_ids[pos..pos_after];
+                        let mut vis_rows: Vec<i32> = Vec::new();
+                        let vis_slice: Option<(&[i32], &[u16])> = if !job.vis_embeds.is_empty() {
+                            for (li, &tid) in chunk_toks.iter().enumerate() {
+                                if tid == NC_IMG_TOKEN_ID { vis_rows.push(li as i32); }
+                            }
+                            if vis_rows.is_empty() {
+                                None
+                            } else {
+                                let off = job.prompt_ids[..pos].iter().filter(|&&t| t == NC_IMG_TOKEN_ID).count();
+                                let s0 = off * 3072;
+                                let s1 = (off + vis_rows.len()) * 3072;
+                                if s1 <= job.vis_embeds.len() {
+                                    Some((vis_rows.as_slice(), &job.vis_embeds[s0..s1]))
+                                } else {
+                                    return Err(format!("NC vision embed OOB: {} > {}", s1, job.vis_embeds.len()));
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let tok_opt = forward_chunk_vis(rm, cfg, bus, slot, chunk_toks, chunk_len, pos, want_logits, eff_mtp, vis_slice, &job.sampling, job.min_p, &mut seed_rng)?;
+                        if save_ckpt {
+                            if rm.rank == 0 {
+                                let est = rm.estimate_prefix_snapshot_bytes(pos_after, eff_mtp);
+                                let do_save = bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).should_save_mm(&job.prompt_ids[..pos_after], &job.vis_spans, eff_mtp, est);
+                                *bus.prefix_save_flag.lock().unwrap_or_else(|e| e.into_inner()) = do_save;
+                            }
+                            bus.sync.step_barrier()?;
+                            let do_save = *bus.prefix_save_flag.lock().unwrap_or_else(|e| e.into_inner());
+                            if do_save {
+                                let (gdp_b, dsa_b) = rm.capture_prefix_rank_state(slot, pos_after, rm.rank == 0, eff_mtp)?;
+                                bus.prefix_save_gdp.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = gdp_b;
+                                if rm.rank == 0 {
+                                    *bus.prefix_save_dsa.lock().unwrap_or_else(|e| e.into_inner()) = dsa_b;
+                                }
+                                bus.sync.step_barrier()?;
+                                if rm.rank == 0 {
+                                    let gdps = std::mem::replace(
+                                        &mut *bus.prefix_save_gdp.lock().unwrap_or_else(|e| e.into_inner()),
+                                        [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                                    );
+                                    let dsa = std::mem::take(&mut *bus.prefix_save_dsa.lock().unwrap_or_else(|e| e.into_inner()));
+                                    bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).insert_mm(
+                                        job.prompt_ids[..pos_after].to_vec(), job.vis_spans.clone(), eff_mtp, gdps, dsa,
+                                    );
+                                }
+                                bus.sync.step_barrier()?;
+                            }
+                        }
+                        Ok(tok_opt)
+                    })();
+                    if let Err(ref e) = chunk_res {
+                        bus.sync.abort_job(format!("rank {}: {}", rm.rank, e));
+                    }
+                    match bus.sync.end_job_barrier() {
+                        Ok(Some(err_msg)) => {
+                            if rm.rank == 0 {
+                                pending_pf = None;
+                                consec_pf = 0;
+                                let _ = job.tx.send(StreamEv::Error(err_msg));
+                            }
+                            if !recover_worker_after_err(rm, bus) { break; }
+                        }
+                        Ok(None) => {
+                            if rm.rank == 0 {
+                                if want_logits {
+                                    if let (Ok(tok_opt), Some(p)) = (chunk_res, pending_pf.take()) {
+                                        let first_tok = tok_opt.unwrap_or(NEMOCHONK_EOS_ID);
+                                        let total_pf = p.job.prompt_ids.len();
+                                        let max_steps = p.job.max_new.min(rm.max_seq.saturating_sub(total_pf));
+                                        let mut active = ActiveSlot {
+                                            job: p.job,
+                                            total_pf,
+                                            prefill_ms: p.t_pf.elapsed().as_millis() as u64,
+                                            t_dec: Instant::now(),
+                                            pos: total_pf,
+                                            next_tok: first_tok,
+                                            max_steps,
+                                            gen_count: 0,
+                                            spec_steps: 0,
+                                            spec_emitted_tokens: 0,
+                                            finish_reason: "length",
+                                            pending_bytes: Vec::new(),
+                                            stop_matcher: NemoStopMatcher::new(job.stop.clone()),
+                                            rng: seed_rng,
+                                            mtp_valid: false,
+                                        };
+                                        let done = if max_steps == 0 {
+                                            true
+                                        } else {
+                                            active.emit_tokens(tok, &[first_tok]) || active.pos >= rm.max_seq
+                                        };
+                                        if done {
+                                            active.finish_and_send_done();
+                                        } else {
+                                            slots[slot] = Some(active);
+                                        }
+                                        consec_pf = 0;
+                                    }
+                                } else if let Some(ref mut p) = pending_pf {
+                                    p.pos = pos_after;
+                                    p.rng = seed_rng;
+                                }
+                            }
+                        }
+                        Err(fatal) => {
+                            if rm.rank == 0 {
+                                pending_pf = None;
+                                let _ = job.tx.send(StreamEv::Error(fatal));
+                            }
+                            break;
+                        }
+                    }
+                }
                 BatchAction::SingleMtpStep { slot, cur_tok, pos, rem, sampling, min_p, mut seed_rng } => {
                     let res = run_single_mtp_step(rm, cfg, bus, cur_tok, pos, rem, &sampling, min_p, &mut seed_rng);
                     if let Err(ref e) = res {
@@ -5504,6 +5859,7 @@ mod cuda_impl {
                                     a.rng = seed_rng;
                                     a.pos += 1;
                                     a.next_tok = nt;
+                                    a.mtp_valid = false;
                                     let done = a.emit_tokens(tok, &[nt]) || a.pos >= rm.max_seq;
                                     if done {
                                         a.finish_and_send_done();
@@ -5575,6 +5931,8 @@ mod cuda_impl {
         if rm.rank == 0 {
             bus.active_slots.store(0, Ordering::Relaxed);
             bus.queued_requests.store(0, Ordering::Relaxed);
+            bus.pending_prefill_tokens.store(0, Ordering::Relaxed);
+            bus.used_kv_blocks.store(0, Ordering::Relaxed);
         }
     }
 
@@ -5732,14 +6090,21 @@ mod cuda_impl {
             let pm = self.eng.prefix_metrics();
             let (active_s, queued_r, total_r) = self.eng.batch_stats();
             let (ma, mp, ms) = self.eng.mtp_stats();
+            let (kv_free_blk, kv_tot_blk, pend_pf) = self.eng.kv_pressure_stats();
+            let l2_tot = pm.hits + pm.misses;
+            let l2_hit_rate = if l2_tot == 0 { 0.0f64 } else { pm.hits as f64 / l2_tot as f64 };
             format!(
-                r#"{{"status":"ok","engine":"lucy-nemochonk-95b-tp4","model":"{}","max_seq":{},"max_slots":{},"active_slots":{},"queued_requests":{},"total_requests":{},"vision":{},"vision_mode":"{}","mtp_enabled":{},"mtp_stats":{{"accepted":{},"proposed":{},"steps":{}}},"prefix_cache":{{"entries":{},"hits":{},"misses":{},"saved_tokens":{},"evictions":{},"used_bytes":{},"capacity_bytes":{}}}}}"#,
+                r#"{{"status":"ok","engine":"lucy-nemochonk-95b-tp4","model":"{}","max_seq":{},"max_slots":{},"active_slots":{},"queued_requests":{},"total_requests":{},"kv_free_blocks":{},"kv_total_blocks":{},"pending_prefill_tokens":{},"l2_hit_rate":{:.4},"vision":{},"vision_mode":"{}","mtp_enabled":{},"mtp_stats":{{"accepted":{},"proposed":{},"steps":{}}},"prefix_cache":{{"entries":{},"hits":{},"misses":{},"saved_tokens":{},"evictions":{},"used_bytes":{},"capacity_bytes":{}}}}}"#,
                 json_escape(&self.model_name),
                 self.eng.max_seq,
                 self.eng.max_slots,
                 active_s,
                 queued_r,
                 total_r,
+                kv_free_blk,
+                kv_tot_blk,
+                pend_pf,
+                l2_hit_rate,
                 self.eng.vision.is_some(),
                 self.eng.vision_mode_str(),
                 self.eng.has_mtp,
@@ -6485,6 +6850,64 @@ mod tests {
         for (i, &(_tid, p_true)) in exact.iter().enumerate() {
             let emp = counts[i] as f32 / n as f32;
             assert!((emp - p_true).abs() < 0.015, "idx={} emp={} true={}", i, emp, p_true);
+        }
+    }
+
+    #[test]
+    fn test_cancellable_sync_bus_immediate_abort_after_dispatch_100x() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        for iter in 0..100usize {
+            let bus = Arc::new(CancellableSyncBus::new(4));
+            let dispatch_ok = Arc::new(AtomicUsize::new(0));
+            let end_err_seen = Arc::new(AtomicUsize::new(0));
+            let next_job_ok = Arc::new(AtomicUsize::new(0));
+            let fail_rank = iter % 4;
+            let mut hs = Vec::new();
+            for r in 0..4usize {
+                let b = Arc::clone(&bus);
+                let dok = Arc::clone(&dispatch_ok);
+                let ees = Arc::clone(&end_err_seen);
+                let nok = Arc::clone(&next_job_ok);
+                hs.push(std::thread::spawn(move || {
+                    // 1. Dispatch barrier: 1 rank immediately aborts after passing, others wake late
+                    if r == fail_rank {
+                        std::thread::yield_now();
+                    }
+                    assert!(b.step_barrier().is_ok(), "iter={} rank={} dispatch barrier must succeed", iter, r);
+                    dok.fetch_add(1, Ordering::Relaxed);
+                    if r == fail_rank {
+                        b.abort_job(format!("rank {} invalid token", r));
+                    } else {
+                        // Simulate late wake / mid-job internal barrier seeing abort
+                        if r == (fail_rank + 1) % 4 {
+                            std::thread::sleep(Duration::from_micros(50));
+                        }
+                        let _ = b.step_barrier();
+                    }
+                    // All 4 ranks must rendezvous in end_job_barrier and see the exact error
+                    match b.end_job_barrier() {
+                        Ok(Some(msg)) => {
+                            assert!(msg.contains("invalid token"));
+                            ees.fetch_add(1, Ordering::Relaxed);
+                        }
+                        other => panic!("iter={} rank={} unexpected end_job_barrier: {:?}", iter, r, other),
+                    }
+                    // 2. Immediately run a subsequent healthy job with 2 internal barriers -> Ok(None)
+                    assert!(b.step_barrier().is_ok());
+                    assert!(b.step_barrier().is_ok());
+                    assert_eq!(b.end_job_barrier(), Ok(None));
+                    nok.fetch_add(1, Ordering::Relaxed);
+                }));
+            }
+            for h in hs {
+                h.join().expect("worker thread panicked");
+            }
+            assert_eq!(dispatch_ok.load(Ordering::Relaxed), 4, "iter={}", iter);
+            assert_eq!(end_err_seen.load(Ordering::Relaxed), 4, "iter={}", iter);
+            assert_eq!(next_job_ok.load(Ordering::Relaxed), 4, "iter={}", iter);
         }
     }
 }

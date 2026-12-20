@@ -133,3 +133,118 @@ __global__ void sm70_q_int4_dequant_f16_kernel(
         *reinterpret_cast<uint4*>(out_f16 + idx * 8) = out4;
     }
 }
+
+// ---- Tier-2 Unified Quant Codecs: FP8 E4M3FN & NVFP4 E2M1 (Report #109) ----
+
+// FP8 E4M3FN -> FP32 (bit-exact across all 256 byte codes; 0x7F/0xFF NaN -> 0.0f)
+__device__ __forceinline__ float q_fp8_e4m3_to_f32(uint8_t v) {
+    if ((v & 0x7Fu) == 0x7Fu) return 0.0f;
+    uint32_t w = (uint32_t)v << 8;
+    uint32_t s = w & 0x8000u;
+    uint32_t u = ptx_lop3_b32<0xF8>(s, w >> 1, 0x3F80u);
+    uint16_t h16 = (uint16_t)u;
+    return __half2float(*reinterpret_cast<const __half*>(&h16)) * 256.0f;
+}
+
+// FP8 E4M3FN x4 (uint32_t) -> 2x biased __half2 (exact value * 2^-8; branchless SWAR 0x7F/0xFF -> 0)
+__device__ __forceinline__ void q_fp8x4_e4m3_to_biased_h2x2(
+    uint32_t w4, __half2& u01_h2, __half2& u23_h2
+) {
+    const uint32_t m7 = w4 & 0x7F7F7F7Fu;
+    const uint32_t nan_b = (m7 + 0x01010101u) & 0x80808080u;
+    const uint32_t zmask = nan_b | (nan_b - (nan_b >> 7));
+    w4 &= ~zmask;
+    const uint32_t p01 = ptx_prmt_b32(w4, 0u, 0x1404u);
+    const uint32_t p23 = ptx_prmt_b32(w4, 0u, 0x3424u);
+    const uint32_t s01 = p01 & 0x80008000u;
+    const uint32_t s23 = p23 & 0x80008000u;
+    const uint32_t u01 = ptx_lop3_b32<0xF8>(s01, p01 >> 1, 0x3F803F80u);
+    const uint32_t u23 = ptx_lop3_b32<0xF8>(s23, p23 >> 1, 0x3F803F80u);
+    u01_h2 = *reinterpret_cast<const __half2*>(&u01);
+    u23_h2 = *reinterpret_cast<const __half2*>(&u23);
+}
+
+// Alignment-safe 32-bit little-endian loader for byte-offset external ABI pointers (P2-7)
+__device__ __forceinline__ uint32_t q_load_u32_safe(const uint8_t* p) {
+    if ((((uintptr_t)p) & 3u) == 0u) {
+        return __ldg(reinterpret_cast<const uint32_t*>(p));
+    }
+    return (uint32_t)__ldg(p)
+        | ((uint32_t)__ldg(p + 1) << 8)
+        | ((uint32_t)__ldg(p + 2) << 16)
+        | ((uint32_t)__ldg(p + 3) << 24);
+}
+
+// FP8 4-mode scale loader:
+//   0 = PerTensorF32 (scale_scalar)
+//   1 = PerRowF32    (float[N])
+//   2 = Block128x128F32  (float[ceil(N/blk_n), ceil(K/blk_k)])
+//   3 = Block128x128E8m0 (uint8[ceil(N/blk_n), ceil(K/blk_k)])
+__device__ __forceinline__ float q_fp8_load_scale(
+    const void* __restrict__ scale_ptr, float scale_scalar, int32_t scale_mode,
+    int32_t row, int32_t kb, int32_t blk_n, int32_t n_kblk
+) {
+    if (scale_mode == 0 || !scale_ptr) return scale_scalar;
+    if (scale_mode == 1) return __ldg(static_cast<const float*>(scale_ptr) + row);
+    const int32_t nb = (blk_n > 0) ? (row / blk_n) : 0;
+    const size_t idx = (size_t)nb * (size_t)n_kblk + (size_t)kb;
+    if (scale_mode == 2) return __ldg(static_cast<const float*>(scale_ptr) + idx);
+    const uint8_t e = __ldg(static_cast<const uint8_t*>(scale_ptr) + idx);
+    if (e == 255u) return 0.0f;
+    return (e == 0u) ? __uint_as_float(0x00400000u) : __uint_as_float((uint32_t)e << 23);
+}
+
+// NVFP4 2^-4 (x16) zero-loss FP16 scale shift: E4M3FN s8 -> s8 * 2^-4 in [2^-13, 28.0]
+// Multiplying by E2M1 in {0, 0.5..6.0} stays in FP16 normal [2^-14, 168.0] with rel_err == 0.0!
+__device__ __forceinline__ __half2 q_fp8_e4m3_to_shift4_h2(uint8_t s8) {
+    if ((s8 & 0x7Fu) == 0x7Fu) return __float2half2_rn(0.0f);
+    const uint32_t w = (uint32_t)s8 << 8;
+    const uint32_t s = w & 0x8000u;
+    const uint32_t u = ptx_lop3_b32<0xF8>(s, w >> 1, 0x3F80u) & 0xFFFFu;
+    const uint32_t h2u = (u << 16) | u;
+    const uint32_t c16_u = 0x4C004C00u; // 16.0h
+    return __hmul2(*reinterpret_cast<const __half2*>(&h2u), *reinterpret_cast<const __half2*>(&c16_u));
+}
+
+// FP32 -> FP4 E2M1 exact RNE with NaN -> 0 guard (7/7 midpoints exact)
+__device__ __forceinline__ uint8_t q_f32_to_fp4_e2m1_rne(float x) {
+    if (!(x == x)) return 0u;
+    uint8_t sign = (x < 0.0f) ? 8u : 0u;
+    float a = fabsf(x);
+    uint8_t mag;
+    if      (a <= 0.25f) mag = 0u;
+    else if (a <  0.75f) mag = 1u;
+    else if (a <= 1.25f) mag = 2u;
+    else if (a <  1.75f) mag = 3u;
+    else if (a <= 2.50f) mag = 4u;
+    else if (a <  3.50f) mag = 5u;
+    else if (a <= 5.00f) mag = 6u;
+    else                 mag = 7u;
+    return (uint8_t)(sign | mag);
+}
+
+// FP32 -> FP8 E4M3FN exact RNE (252/252 midpoints exact, +/-448 saturate, NaN -> 0x7F)
+__device__ __forceinline__ uint8_t q_f32_to_fp8_e4m3_rne(float x) {
+    if (!(x == x)) return 0x7Fu;
+    const uint32_t bits = __float_as_uint(x);
+    const uint8_t sign = (uint8_t)((bits >> 24) & 0x80u);
+    const float a = fabsf(x);
+    if (a >= 448.0f) return (uint8_t)(sign | 0x7Eu);
+    if (a < 0.0009765625f) return sign;
+    if (a < 0.015625f) {
+        int q = __float2int_rn(a * 512.0f);
+        if (q >= 8) return (uint8_t)(sign | 0x08u);
+        return (uint8_t)(sign | (uint8_t)q);
+    }
+    int exp = (int)((bits >> 23) & 0xFFu) - 127;
+    const uint32_t mant = bits & 0x007FFFFFu;
+    uint32_t q = mant >> 20;
+    const uint32_t rem = mant & 0x000FFFFFu;
+    if (rem > 0x00080000u || (rem == 0x00080000u && (q & 1u) != 0u)) {
+        q += 1u;
+        if (q == 8u) { q = 0u; exp += 1; }
+    }
+    const int e4 = exp + 7;
+    if (e4 > 15 || (e4 == 15 && q >= 7u)) return (uint8_t)(sign | 0x7Eu);
+    return (uint8_t)(sign | ((uint32_t)e4 << 3) | q);
+}

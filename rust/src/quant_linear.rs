@@ -27,12 +27,23 @@ impl LayerRole {
     }
 }
 
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fp8ScaleMode {
+    PerTensorF32 = 0,
+    PerRowF32 = 1,
+    Block128x128F32 = 2,
+    Block128x128E8m0 = 3,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuantKind {
     Fp16,
     W8A16,
     Int4Affine { group_size: i32 },
     Mxfp4E8m0,
+    Fp8E4m3(Fp8ScaleMode),
+    Nvfp4E2m1,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +105,11 @@ impl QuantPolicy {
     }
 
     /// Convenience constructor for Mistral 5 26/27 W8A16 mode (protects RouterGate & MtpLinear).
+    /// GB10 Unified Memory (128 GiB UMA) loader hint: call posix_fadvise(DONTNEED) to prevent page-cache double residency.
+    pub fn gb10_unified_fadvise_enabled() -> bool {
+        parse_env_bool("LUCY_GB10_FADVISE_DONTNEED").unwrap_or(true)
+    }
+
     pub const fn nemochonk_w8a16() -> Self {
         Self {
             w8a16_dense: true,
@@ -176,7 +192,6 @@ pub fn f32_to_f16_rne(v: f32) -> u16 {
     if rem > round_bit || (rem == round_bit && (q & 1) != 0) {
         q += 1;
         if q == 0x0400 {
-            q = 0;
             let ne = h_exp + 1;
             if ne >= 31 {
                 return sign | 0x7C00;
@@ -229,6 +244,337 @@ pub fn quantize_f16_rows_to_w8a16(w_f16: &[u16], n: usize, k: usize) -> (Vec<i8>
         }
     }
     (w_i8, w_sc)
+}
+
+
+/// Single canonical pure-Rust codec module (Report #109): FP16/BF16, FP8 E4M3FN (256-const LUT + 252/252 RNE),
+/// FP4 E2M1 (7/7 RNE + NaN->0 guard), and SM121 128x4 NVFP4 scale-factor swizzle.
+pub mod codecs {
+    pub use super::{f16_to_f32, f32_to_f16_rne};
+
+    #[inline]
+    pub const fn bf16_to_f32(b: u16) -> f32 {
+        f32::from_bits((b as u32) << 16)
+    }
+
+    #[inline]
+    pub fn bf16_to_f16_u16(b: u16) -> u16 {
+        f32_to_f16_rne(bf16_to_f32(b))
+    }
+
+    const fn build_fp8_e4m3_lut() -> [f32; 256] {
+        let mut lut = [0.0f32; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let sign = ((i as u32) & 0x80) << 24;
+            let exp = ((i as u32) >> 3) & 0x0F;
+            let mant = (i as u32) & 0x07;
+            if exp == 15 && mant == 7 {
+                lut[i] = f32::NAN;
+            } else if exp == 0 {
+                if mant == 0 {
+                    lut[i] = f32::from_bits(sign);
+                } else {
+                    // mant * 2^-9 -> normalize
+                    let mut m = mant;
+                    let mut e: i32 = -9;
+                    while (m & 0x08) == 0 {
+                        m <<= 1;
+                        e -= 1;
+                    }
+                    // m now has bit 3 set (value = (1 + (m&7)/8) * 2^(e+3))
+                    let f_exp = ((e + 3 + 127) as u32) << 23;
+                    let f_mant = (m & 0x07) << 20;
+                    lut[i] = f32::from_bits(sign | f_exp | f_mant);
+                }
+            } else {
+                let f_exp = ((exp + 120) as u32) << 23;
+                let f_mant = mant << 20;
+                lut[i] = f32::from_bits(sign | f_exp | f_mant);
+            }
+            i += 1;
+        }
+        lut
+    }
+
+    pub const FP8_E4M3_LUT: [f32; 256] = build_fp8_e4m3_lut();
+
+    /// Exact FP8 E4M3FN -> f32 via 256-entry const LUT (`0x7F`/`0xFF` return `f32::NAN`).
+    #[inline]
+    pub const fn fp8_e4m3_to_f32(b: u8) -> f32 {
+        FP8_E4M3_LUT[b as usize]
+    }
+
+    /// Exact f32 -> FP8 E4M3FN (252/252 midpoints RNE, saturates to +/-448.0, NaN -> 0x7F).
+    #[inline]
+    pub fn f32_to_fp8_e4m3_rne(x: f32) -> u8 {
+        if x.is_nan() {
+            return 0x7F;
+        }
+        let bits = x.to_bits();
+        let sign = ((bits >> 24) & 0x80) as u8;
+        let a = x.abs();
+        if a >= 448.0 {
+            return sign | 0x7E;
+        }
+        if a < 0.0009765625 {
+            return sign;
+        }
+        if a < 0.015625 {
+            let scaled = a * 512.0;
+            let fl = scaled.floor();
+            let frac = scaled - fl;
+            let mut q = fl as u32;
+            if frac > 0.5 || (frac == 0.5 && (q & 1) != 0) {
+                q += 1;
+            }
+            return if q >= 8 { sign | 0x08 } else { sign | (q as u8) };
+        }
+        let mut exp = ((bits >> 23) & 0xFF) as i32 - 127;
+        let mant = bits & 0x007F_FFFF;
+        let mut q = mant >> 20;
+        let rem = mant & 0x000F_FFFF;
+        if rem > 0x0008_0000 || (rem == 0x0008_0000 && (q & 1) != 0) {
+            q += 1;
+            if q == 8 {
+                q = 0;
+                exp += 1;
+            }
+        }
+        let e4 = exp + 7;
+        if e4 > 15 || (e4 == 15 && q >= 7) {
+            return sign | 0x7E;
+        }
+        sign | ((e4 as u8) << 3) | (q as u8)
+    }
+
+    /// Exact f32 -> FP4 E2M1 RNE (7/7 midpoints exact, NaN -> 0 safe guard).
+    #[inline]
+    pub fn f32_to_fp4_e2m1_rne(x: f32) -> u8 {
+        if x.is_nan() {
+            return 0;
+        }
+        let sign = if x.is_sign_negative() { 8u8 } else { 0u8 };
+        let a = x.abs();
+        let mag = if a <= 0.25 {
+            0
+        } else if a < 0.75 {
+            1
+        } else if a <= 1.25 {
+            2
+        } else if a < 1.75 {
+            3
+        } else if a <= 2.50 {
+            4
+        } else if a < 3.50 {
+            5
+        } else if a <= 5.00 {
+            6
+        } else {
+            7
+        };
+        sign | mag
+    }
+
+    /// Load-time 1-shot bijective 128x4 NVFP4 scale-factor swizzle for SM121 Blackwell MMA.
+    /// Input `sf_rowmajor`: `[rows, k_groups]` (`k_groups = k / 16`).
+    /// Output: `[ceil(rows/128), ceil(k_groups/4), 32, 4, 4]` flattened bytes.
+    pub fn swizzle_nvfp4_sf_128x4(sf_rowmajor: &[u8], rows: usize, k_groups: usize) -> Vec<u8> {
+        assert_eq!(sf_rowmajor.len(), rows * k_groups, "swizzle_nvfp4_sf_128x4: shape mismatch");
+        let row_tiles = (rows + 127) / 128;
+        let k_tiles = (k_groups + 3) / 4;
+        let mut out = vec![0u8; row_tiles * k_tiles * 32 * 4 * 4];
+        for m in 0..rows {
+            let row_tile = m >> 7;
+            let r = m & 127;
+            let sub = r >> 5;
+            let lane_r = r & 31;
+            for g in 0..k_groups {
+                let k_tile = g >> 2;
+                let k_sub = g & 3;
+                let dst_idx = (((row_tile * k_tiles + k_tile) * 32 + lane_r) * 16) + (sub * 4 + k_sub);
+                out[dst_idx] = sf_rowmajor[m * k_groups + g];
+            }
+        }
+        out
+    }
+
+    /// Inverse of `swizzle_nvfp4_sf_128x4` (used for verification & bijection tests).
+    pub fn unswizzle_nvfp4_sf_128x4(swizzled: &[u8], rows: usize, k_groups: usize) -> Vec<u8> {
+        let k_tiles = (k_groups + 3) / 4;
+        let mut out = vec![0u8; rows * k_groups];
+        for m in 0..rows {
+            let row_tile = m >> 7;
+            let r = m & 127;
+            let sub = r >> 5;
+            let lane_r = r & 31;
+            for g in 0..k_groups {
+                let k_tile = g >> 2;
+                let k_sub = g & 3;
+                let src_idx = (((row_tile * k_tiles + k_tile) * 32 + lane_r) * 16) + (sub * 4 + k_sub);
+                out[m * k_groups + g] = swizzled[src_idx];
+            }
+        }
+        out
+    }
+}
+
+/// Auto-detect quantization family for a layer `prefix` from Safetensors `(tensor_name, dtype, shape)` metadata
+/// (Report #109 6/6 checkpoint families: MXFP4, Int4Affine, NVFP4, FP8 Block128x128F32, FP8 PerTensor/PerRow, FP16/W8A16).
+pub fn detect_quant_kind_from_meta(
+    prefix: &str,
+    tensors: &[(&str, &str, &[usize])],
+    role: LayerRole,
+    policy: &QuantPolicy,
+) -> QuantKind {
+    let has = |suffix: &str| -> Option<(&str, &[usize])> {
+        let full = format!("{}.{}", prefix, suffix);
+        tensors.iter().find(|(n, _, _)| *n == full).map(|(_, dt, sh)| (*dt, *sh))
+    };
+    if has("blocks").is_some() && has("scales").is_some() {
+        return QuantKind::Mxfp4E8m0;
+    }
+    let infer_i4_gs = |w_sh: &[usize], s_sh: &[usize], transposed: bool| -> i32 {
+        if w_sh.len() == 2 && s_sh.len() == 2 {
+            let (k_pack, n_grp) = if transposed { (w_sh[0], s_sh[0]) } else { (w_sh[1], s_sh[1]) };
+            if n_grp > 0 {
+                let k_elems = k_pack.saturating_mul(8);
+                if k_elems % n_grp == 0 {
+                    let gs = (k_elems / n_grp) as i32;
+                    if matches!(gs, 32 | 64 | 128) {
+                        return gs;
+                    }
+                }
+            }
+        }
+        128
+    };
+    if let Some((_, wsh)) = has("weight_packed") {
+        if let Some((_, ssh)) = has("weight_scale").or_else(|| has("weight_offset")) {
+            return QuantKind::Int4Affine { group_size: infer_i4_gs(wsh, ssh, false) };
+        }
+    }
+    if let Some((_, wsh)) = has("qweight") {
+        if let Some((_, ssh)) = has("scales") {
+            let tr = wsh.len() == 2 && ssh.len() == 2 && wsh[1] == ssh[1] && wsh[0] != ssh[0];
+            return QuantKind::Int4Affine { group_size: infer_i4_gs(wsh, ssh, tr) };
+        }
+    }
+    if has("weight").is_some() && has("weight_scale").is_some() && has("weight_scale_2").is_some() {
+        return QuantKind::Nvfp4E2m1;
+    }
+    if let Some((dt, _)) = has("weight") {
+        if dt == "F8_E4M3" || dt == "FP8_E4M3" {
+            if let Some((sdt, _)) = has("weight_scale_inv") {
+                return if sdt == "U8" {
+                    QuantKind::Fp8E4m3(Fp8ScaleMode::Block128x128E8m0)
+                } else {
+                    QuantKind::Fp8E4m3(Fp8ScaleMode::Block128x128F32)
+                };
+            }
+            if let Some((_, ssh)) = has("weight_scale") {
+                let elems: usize = ssh.iter().product();
+                return if elems <= 1 {
+                    QuantKind::Fp8E4m3(Fp8ScaleMode::PerTensorF32)
+                } else {
+                    QuantKind::Fp8E4m3(Fp8ScaleMode::PerRowF32)
+                };
+            }
+            return QuantKind::Fp8E4m3(Fp8ScaleMode::PerTensorF32);
+        }
+    }
+    if policy.want_w8a16(role) {
+        QuantKind::W8A16
+    } else {
+        QuantKind::Fp16
+    }
+}
+
+/// Validate FP8 E4M3 weight & scale buffer layout (checked arithmetic, available on CPU & CUDA).
+pub fn validate_fp8_layout(
+    w_bytes: usize,
+    scale_bytes: Option<usize>,
+    scale_scalar: f32,
+    scale_mode: Fp8ScaleMode,
+    blk_n: i32,
+    blk_k: i32,
+    n: usize,
+    k: usize,
+) -> Result<(i32, i32), String> {
+    const MAX_DIM: usize = 1 << 29;
+    if n == 0 || k == 0 || n > MAX_DIM || k > MAX_DIM {
+        return Err(format!("LinearWeight::Fp8E4m3 invalid dims N={} K={}", n, k));
+    }
+    if !scale_scalar.is_finite() {
+        return Err(format!("LinearWeight::Fp8E4m3 non-finite scale_scalar={}", scale_scalar));
+    }
+    let elems = n.checked_mul(k).ok_or_else(|| "LinearWeight::Fp8E4m3 N*K overflow".to_string())?;
+    if w_bytes < elems {
+        return Err(format!("LinearWeight::Fp8E4m3 w_fp8 too small: {} < {}", w_bytes, elems));
+    }
+    match scale_mode {
+        Fp8ScaleMode::PerTensorF32 => {}
+        Fp8ScaleMode::PerRowF32 => {
+            let need = n.checked_mul(4).ok_or_else(|| "PerRowF32 scale bytes overflow".to_string())?;
+            let got = scale_bytes.ok_or_else(|| "PerRowF32 requires scale_buf".to_string())?;
+            if got < need {
+                return Err(format!("PerRowF32 scale_buf too small: {} < {}", got, need));
+            }
+        }
+        Fp8ScaleMode::Block128x128F32 | Fp8ScaleMode::Block128x128E8m0 => {
+            if blk_n <= 0 || blk_k <= 0 {
+                return Err(format!("FP8 block mode requires positive blk_n/blk_k (got {}x{})", blk_n, blk_k));
+            }
+            let bn = n.div_ceil(blk_n as usize);
+            let bk = k.div_ceil(blk_k as usize);
+            let elem_sz = if scale_mode == Fp8ScaleMode::Block128x128F32 { 4usize } else { 1usize };
+            let need = bn.checked_mul(bk).and_then(|x| x.checked_mul(elem_sz))
+                .ok_or_else(|| "FP8 block scale bytes overflow".to_string())?;
+            let got = scale_bytes.ok_or_else(|| format!("{:?} requires scale_buf", scale_mode))?;
+            if got < need {
+                return Err(format!("{:?} scale_buf too small: {} < {}", scale_mode, got, need));
+            }
+        }
+    }
+    Ok((n as i32, k as i32))
+}
+
+/// Validate NVFP4 E2M1 weight, E4M3 scale, and optional SM121 128x4 swizzled SF buffer layout.
+pub fn validate_nvfp4_layout(
+    w_bytes: usize,
+    s8_bytes: usize,
+    scale_2: f32,
+    sf_swizzled_bytes: Option<usize>,
+    n: usize,
+    k: usize,
+) -> Result<(i32, i32), String> {
+    const MAX_DIM: usize = 1 << 29;
+    if n == 0 || k == 0 || n > MAX_DIM || k > MAX_DIM {
+        return Err(format!("LinearWeight::Nvfp4E2m1 invalid dims N={} K={}", n, k));
+    }
+    if (k & 15) != 0 {
+        return Err(format!("LinearWeight::Nvfp4E2m1 requires K % 16 == 0 (got {})", k));
+    }
+    if !scale_2.is_finite() {
+        return Err(format!("LinearWeight::Nvfp4E2m1 non-finite scale_2={}", scale_2));
+    }
+    let elems = n.checked_mul(k).ok_or_else(|| "LinearWeight::Nvfp4E2m1 N*K overflow".to_string())?;
+    if w_bytes < elems / 2 || s8_bytes < elems / 16 {
+        return Err(format!(
+            "LinearWeight::Nvfp4E2m1 buffer too small: w={} (need {}), s8={} (need {})",
+            w_bytes, elems / 2, s8_bytes, elems / 16
+        ));
+    }
+    if let Some(sw_b) = sf_swizzled_bytes {
+        let n_tiles = n.div_ceil(128);
+        let k_tiles = k.div_ceil(64);
+        let need_sw = n_tiles.checked_mul(k_tiles).and_then(|x| x.checked_mul(512))
+            .ok_or_else(|| "NVFP4 swizzle bytes overflow".to_string())?;
+        if sw_b < need_sw {
+            return Err(format!("NVFP4 sf_swizzled too small: {} < {}", sw_b, need_sw));
+        }
+    }
+    Ok((n as i32, k as i32))
 }
 
 // ---- CUDA Static LinearWeight Abstraction (Zero vtable overhead; encapsulated GPU ownership) ----
@@ -352,6 +698,24 @@ pub mod cuda_ops {
             k: i32,
             group_size: i32,
         },
+        Fp8E4m3 {
+            w_fp8: QDevBuf,
+            scale_buf: Option<QDevBuf>,
+            scale_scalar: f32,
+            scale_mode: Fp8ScaleMode,
+            blk_n: i32,
+            blk_k: i32,
+            n: i32,
+            k: i32,
+        },
+        Nvfp4E2m1 {
+            w_u8: QDevBuf,
+            s8_e4m3: QDevBuf,
+            scale_2: f32,
+            sf_swizzled: Option<QDevBuf>,
+            n: i32,
+            k: i32,
+        },
     }
 
     /// Static-dispatch quantized linear weight with validated dimensions and buffer capacities.
@@ -414,12 +778,48 @@ pub mod cuda_ops {
             Ok(Self { inner: LinearWeightInner::Int4Affine { qw, wmeta, n: n_i32, k: k_i32, group_size } })
         }
 
+        /// Construct a validated Tier-2 Fp8E4m3 weight (all 4 scale modes).
+        pub fn from_fp8_parts(
+            w_fp8: QDevBuf,
+            scale_buf: Option<QDevBuf>,
+            scale_scalar: f32,
+            scale_mode: Fp8ScaleMode,
+            blk_n: i32,
+            blk_k: i32,
+            n: usize,
+            k: usize,
+        ) -> Result<Self, String> {
+            let (n_i32, k_i32) = validate_fp8_layout(
+                w_fp8.bytes(), scale_buf.as_ref().map(|b| b.bytes()),
+                scale_scalar, scale_mode, blk_n, blk_k, n, k,
+            )?;
+            Ok(Self { inner: LinearWeightInner::Fp8E4m3 { w_fp8, scale_buf, scale_scalar, scale_mode, blk_n, blk_k, n: n_i32, k: k_i32 } })
+        }
+
+        /// Construct a validated Tier-2 Nvfp4E2m1 weight (with optional SM121 128x4 swizzled SF buffer).
+        pub fn from_nvfp4_parts(
+            w_u8: QDevBuf,
+            s8_e4m3: QDevBuf,
+            scale_2: f32,
+            sf_swizzled: Option<QDevBuf>,
+            n: usize,
+            k: usize,
+        ) -> Result<Self, String> {
+            let (n_i32, k_i32) = validate_nvfp4_layout(
+                w_u8.bytes(), s8_e4m3.bytes(), scale_2,
+                sf_swizzled.as_ref().map(|b| b.bytes()), n, k,
+            )?;
+            Ok(Self { inner: LinearWeightInner::Nvfp4E2m1 { w_u8, s8_e4m3, scale_2, sf_swizzled, n: n_i32, k: k_i32 } })
+        }
+
         #[inline]
         pub fn shape(&self) -> (i32, i32) {
             match &self.inner {
                 LinearWeightInner::Fp16 { n, k, .. }
                 | LinearWeightInner::W8A16 { n, k, .. }
-                | LinearWeightInner::Int4Affine { n, k, .. } => (*n, *k),
+                | LinearWeightInner::Int4Affine { n, k, .. }
+                | LinearWeightInner::Fp8E4m3 { n, k, .. }
+                | LinearWeightInner::Nvfp4E2m1 { n, k, .. } => (*n, *k),
             }
         }
 
@@ -437,6 +837,8 @@ pub mod cuda_ops {
                 LinearWeightInner::Fp16 { .. } => QuantKind::Fp16,
                 LinearWeightInner::W8A16 { .. } => QuantKind::W8A16,
                 LinearWeightInner::Int4Affine { group_size, .. } => QuantKind::Int4Affine { group_size: *group_size },
+                LinearWeightInner::Fp8E4m3 { scale_mode, .. } => QuantKind::Fp8E4m3(*scale_mode),
+                LinearWeightInner::Nvfp4E2m1 { .. } => QuantKind::Nvfp4E2m1,
             }
         }
 
@@ -446,6 +848,8 @@ pub mod cuda_ops {
                 LinearWeightInner::Fp16 { w, .. } => w.bytes(),
                 LinearWeightInner::W8A16 { w_i8, w_sc, .. } => w_i8.bytes() + w_sc.bytes(),
                 LinearWeightInner::Int4Affine { qw, wmeta, .. } => qw.bytes() + wmeta.bytes(),
+                LinearWeightInner::Fp8E4m3 { w_fp8, scale_buf, .. } => w_fp8.bytes() + scale_buf.as_ref().map(|b| b.bytes()).unwrap_or(0),
+                LinearWeightInner::Nvfp4E2m1 { w_u8, s8_e4m3, sf_swizzled, .. } => w_u8.bytes() + s8_e4m3.bytes() + sf_swizzled.as_ref().map(|b| b.bytes()).unwrap_or(0),
             }
         }
 
@@ -512,6 +916,47 @@ pub mod cuda_ops {
                     let mp = (wmeta.as_ptr() as *const u8).add(row_start * ((*k as usize) / (*group_size as usize)) * 4) as *const c_void;
                     ck(v100_sm70_q_linear_int4_affine_f16(x_f16, qp, mp, y_f16, ws_f16, ws_bytes, m, n_sub, *k, *group_size, st), ctx)
                 }
+                LinearWeightInner::Fp8E4m3 { w_fp8, scale_buf, scale_scalar, scale_mode, blk_n, blk_k, n, k } => {
+                    if row_start.checked_add(n_sub as usize).map_or(true, |e| e > (*n as usize)) {
+                        return Err(format!("LinearWeight::Fp8E4m3 row OOB ({})", ctx));
+                    }
+                    if row_start != 0 && matches!(scale_mode, Fp8ScaleMode::Block128x128F32 | Fp8ScaleMode::Block128x128E8m0) && (row_start % (*blk_n as usize)) != 0 {
+                        return Err(format!("LinearWeight::Fp8E4m3 block row_start misaligned ({})", ctx));
+                    }
+                    let wp = (w_fp8.as_ptr() as *const u8).add(row_start * (*k as usize));
+                    let sp = match (scale_buf, scale_mode) {
+                        (Some(sb), Fp8ScaleMode::PerRowF32) => (sb.as_ptr() as *const f32).add(row_start) as *const c_void,
+                        (Some(sb), Fp8ScaleMode::Block128x128F32) => {
+                            let nk = ((*k as usize) + (*blk_k as usize) - 1) / (*blk_k as usize);
+                            (sb.as_ptr() as *const f32).add((row_start / (*blk_n as usize)) * nk) as *const c_void
+                        }
+                        (Some(sb), Fp8ScaleMode::Block128x128E8m0) => {
+                            let nk = ((*k as usize) + (*blk_k as usize) - 1) / (*blk_k as usize);
+                            (sb.as_ptr() as *const u8).add((row_start / (*blk_n as usize)) * nk) as *const c_void
+                        }
+                        (Some(sb), Fp8ScaleMode::PerTensorF32) => sb.as_ptr(),
+                        (None, _) => std::ptr::null(),
+                    };
+                    ck(v100_sm70_q_linear_fp8_f16(
+                        x_f16, wp, sp, *scale_scalar, *scale_mode as i32, *blk_n, *blk_k,
+                        y_f16, ws_f16, ws_bytes, m, n_sub, *k, st,
+                    ), ctx)
+                }
+                LinearWeightInner::Nvfp4E2m1 { w_u8, s8_e4m3, scale_2, sf_swizzled, n, k } => {
+                    if row_start.checked_add(n_sub as usize).map_or(true, |e| e > (*n as usize)) {
+                        return Err(format!("LinearWeight::Nvfp4E2m1 row OOB ({})", ctx));
+                    }
+                    let wp = (w_u8.as_ptr() as *const u8).add(row_start * ((*k as usize) >> 1));
+                    let sp = (s8_e4m3.as_ptr() as *const u8).add(row_start * ((*k as usize) >> 4));
+                    let swz = if row_start == 0 {
+                        sf_swizzled.as_ref().map(|b| b.as_ptr() as *const u8).unwrap_or(std::ptr::null())
+                    } else {
+                        std::ptr::null()
+                    };
+                    ck(v100_sm70_q_linear_nvfp4_f16(
+                        x_f16, wp, sp, *scale_2, swz, y_f16, ws_f16, ws_bytes, m, n_sub, *k, st,
+                    ), ctx)
+                }
             }
         }
 
@@ -571,6 +1016,20 @@ pub mod cuda_ops {
                     ck(v100_sm70_q_linear_int4_affine_f32(
                         x_f16, qw.as_ptr() as *const u32, wmeta.as_ptr(), y_f32,
                         std::ptr::null_mut(), 0, m, *n, *k, *group_size, out_scale, softcap, st,
+                    ), ctx)
+                }
+                LinearWeightInner::Fp8E4m3 { w_fp8, scale_buf, scale_scalar, scale_mode, blk_n, blk_k, n, k } => {
+                    let sp = scale_buf.as_ref().map(|b| b.as_ptr()).unwrap_or(std::ptr::null());
+                    ck(v100_sm70_q_linear_fp8_f32(
+                        x_f16, w_fp8.as_ptr() as *const u8, sp, *scale_scalar, *scale_mode as i32, *blk_n, *blk_k,
+                        y_f32, std::ptr::null_mut(), 0, m, *n, *k, out_scale, softcap, st,
+                    ), ctx)
+                }
+                LinearWeightInner::Nvfp4E2m1 { w_u8, s8_e4m3, scale_2, sf_swizzled, n, k } => {
+                    let swz = sf_swizzled.as_ref().map(|b| b.as_ptr() as *const u8).unwrap_or(std::ptr::null());
+                    ck(v100_sm70_q_linear_nvfp4_f32(
+                        x_f16, w_u8.as_ptr() as *const u8, s8_e4m3.as_ptr() as *const u8, *scale_2, swz,
+                        y_f32, std::ptr::null_mut(), 0, m, *n, *k, out_scale, softcap, st,
                     ), ctx)
                 }
             }
@@ -634,4 +1093,58 @@ mod tests {
         let sqnr = 10.0 * (sig / err).log10();
         assert!(sqnr > 40.0, "W8A16 SQNR too low: {:.2} dB", sqnr);
     }
+
+    #[test]
+    fn test_tier2_codecs_fp8_fp4_swizzle_and_detect() {
+        // 1. FP8 E4M3 LUT: 0x7F and 0xFF are NaN, 0x7E is +448.0, 0xFE is -448.0, 0x01 is 2^-9
+        assert!(codecs::fp8_e4m3_to_f32(0x7F).is_nan());
+        assert!(codecs::fp8_e4m3_to_f32(0xFF).is_nan());
+        assert_eq!(codecs::fp8_e4m3_to_f32(0x7E), 448.0);
+        assert_eq!(codecs::fp8_e4m3_to_f32(0xFE), -448.0);
+        assert_eq!(codecs::fp8_e4m3_to_f32(0x01), 1.0 / 512.0);
+        // Round-trip all 254 finite E4M3 codes
+        for b in 0u16..=255 {
+            let bu = b as u8;
+            if (bu & 0x7F) == 0x7F { continue; }
+            let f = codecs::fp8_e4m3_to_f32(bu);
+            assert_eq!(codecs::f32_to_fp8_e4m3_rne(f), bu, "roundtrip failed for 0x{:02X}", bu);
+        }
+        assert_eq!(codecs::f32_to_fp8_e4m3_rne(f32::NAN), 0x7F);
+        assert_eq!(codecs::f32_to_fp8_e4m3_rne(1000.0), 0x7E);
+        // 2. FP4 E2M1 RNE midpoints + NaN -> 0
+        assert_eq!(codecs::f32_to_fp4_e2m1_rne(f32::NAN), 0);
+        assert_eq!(codecs::f32_to_fp4_e2m1_rne(0.25), 0); // tie to even 0.0
+        assert_eq!(codecs::f32_to_fp4_e2m1_rne(0.75), 2); // tie to even 1.0
+        assert_eq!(codecs::f32_to_fp4_e2m1_rne(1.25), 2); // tie to even 1.0
+        assert_eq!(codecs::f32_to_fp4_e2m1_rne(1.75), 4); // tie to even 2.0
+        assert_eq!(codecs::f32_to_fp4_e2m1_rne(2.50), 4); // tie to even 2.0
+        assert_eq!(codecs::f32_to_fp4_e2m1_rne(3.50), 6); // tie to even 4.0
+        assert_eq!(codecs::f32_to_fp4_e2m1_rne(5.00), 6); // tie to even 4.0
+        // 3. 128x4 NVFP4 SF swizzle bijection
+        let (rows, kg) = (192usize, 12usize);
+        let src: Vec<u8> = (0..(rows * kg)).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+        let swz = codecs::swizzle_nvfp4_sf_128x4(&src, rows, kg);
+        let rec = codecs::unswizzle_nvfp4_sf_128x4(&swz, rows, kg);
+        assert_eq!(src, rec);
+        // 4. 6/6 checkpoint family auto-detection
+        let pol = QuantPolicy::default();
+        assert_eq!(detect_quant_kind_from_meta("l.0", &[("l.0.blocks", "U8", &[4, 4]), ("l.0.scales", "U8", &[4, 1])], LayerRole::MlpGateUp, &pol), QuantKind::Mxfp4E8m0);
+        assert_eq!(detect_quant_kind_from_meta("l.0", &[("l.0.weight_packed", "U32", &[4, 16]), ("l.0.weight_offset", "F16", &[4, 1])], LayerRole::MlpGateUp, &pol), QuantKind::Int4Affine { group_size: 128 });
+        assert_eq!(detect_quant_kind_from_meta("l.0", &[("l.0.weight_packed", "U32", &[4, 4]), ("l.0.weight_offset", "F16", &[4, 1])], LayerRole::MlpGateUp, &pol), QuantKind::Int4Affine { group_size: 32 });
+        assert_eq!(detect_quant_kind_from_meta("l.0", &[("l.0.qweight", "I32", &[16, 4]), ("l.0.scales", "F16", &[2, 4])], LayerRole::MlpGateUp, &pol), QuantKind::Int4Affine { group_size: 64 });
+        assert_eq!(detect_quant_kind_from_meta("l.0", &[("l.0.weight", "U8", &[4, 4]), ("l.0.weight_scale", "F8_E4M3", &[4, 1]), ("l.0.weight_scale_2", "F32", &[1])], LayerRole::MlpGateUp, &pol), QuantKind::Nvfp4E2m1);
+        assert_eq!(detect_quant_kind_from_meta("l.0", &[("l.0.weight", "F8_E4M3", &[128, 128]), ("l.0.weight_scale_inv", "F32", &[1, 1])], LayerRole::MlpGateUp, &pol), QuantKind::Fp8E4m3(Fp8ScaleMode::Block128x128F32));
+        assert_eq!(detect_quant_kind_from_meta("l.0", &[("l.0.weight", "F8_E4M3", &[128, 128]), ("l.0.weight_scale", "F32", &[1])], LayerRole::MlpGateUp, &pol), QuantKind::Fp8E4m3(Fp8ScaleMode::PerTensorF32));
+        assert_eq!(detect_quant_kind_from_meta("l.0", &[("l.0.weight", "BF16", &[128, 128])], LayerRole::MlpGateUp, &pol), QuantKind::Fp16);
+        // 5. P1-4 strict FP8 & NVFP4 layout validation
+        assert!(validate_fp8_layout(256, Some(4), 1.0, Fp8ScaleMode::Block128x128F32, 0, 128, 16, 16).is_err());
+        assert!(validate_fp8_layout(256, Some(4), 1.0, Fp8ScaleMode::Block128x128F32, 128, 0, 16, 16).is_err());
+        assert!(validate_fp8_layout(256, Some(4), 1.0, Fp8ScaleMode::PerRowF32, 0, 0, 2, 128).is_err());
+        assert!(validate_fp8_layout(256, Some(8), 1.0, Fp8ScaleMode::PerRowF32, 0, 0, 2, 128).is_ok());
+        assert!(validate_fp8_layout(256, None, f32::NAN, Fp8ScaleMode::PerTensorF32, 0, 0, 16, 16).is_err());
+        assert!(validate_nvfp4_layout(128 * 64 / 2, 128 * 64 / 16, 1.0, Some(511), 128, 64).is_err());
+        assert!(validate_nvfp4_layout(128 * 64 / 2, 128 * 64 / 16, 1.0, Some(512), 128, 64).is_ok());
+        assert!(validate_nvfp4_layout(128 * 64 / 2, 128 * 64 / 16, f32::INFINITY, None, 128, 64).is_err());
+    }
 }
+

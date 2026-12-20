@@ -2483,6 +2483,8 @@ mod cuda_rt {
         total_draft_steps: AtomicU64,
         active_slots: AtomicUsize,
         queued_requests: AtomicUsize,
+        used_kv_blocks: AtomicUsize,
+        pending_prefill_tokens: AtomicUsize,
         total_requests: AtomicU64,
     }
 
@@ -2526,6 +2528,8 @@ mod cuda_rt {
                 total_draft_steps: AtomicU64::new(0),
                 active_slots: AtomicUsize::new(0),
                 queued_requests: AtomicUsize::new(0),
+                used_kv_blocks: AtomicUsize::new(0),
+                pending_prefill_tokens: AtomicUsize::new(0),
                 total_requests: AtomicU64::new(0),
             }
         }
@@ -4109,6 +4113,8 @@ mod cuda_rt {
                     if st.active_count() == 0 && st.pending.is_empty() {
                         bus.active_slots.store(0, Ordering::Relaxed);
                         bus.queued_requests.store(0, Ordering::Relaxed);
+                        bus.used_kv_blocks.store(0, Ordering::Relaxed);
+                        bus.pending_prefill_tokens.store(0, Ordering::Relaxed);
                         let first = jrx.lock().unwrap_or_else(|e| e.into_inner()).recv().ok();
                         match first {
                             Some(j) => st.pending.push_back(j),
@@ -4198,8 +4204,21 @@ mod cuda_rt {
                     }
 
                     let active_n = st.active_count();
+                    let kv_blk = crate::runtime::paged_kv::KV_PAGE_SIZE;
+                    let used_blks: usize = st.slots.iter().flatten().map(|s| match s.phase {
+                        SlotPhase::CheckPrefix => 0,
+                        SlotPhase::Prefilling { next_pos } => next_pos.div_ceil(kv_blk),
+                        SlotPhase::Decoding { cur_pos, .. } => cur_pos.div_ceil(kv_blk),
+                    }).sum();
+                    let pend_pf: usize = st.slots.iter().flatten().map(|s| match s.phase {
+                        SlotPhase::CheckPrefix => s.job.prompt_ids.len(),
+                        SlotPhase::Prefilling { next_pos } => s.job.prompt_ids.len().saturating_sub(next_pos),
+                        SlotPhase::Decoding { .. } => 0,
+                    }).sum::<usize>() + st.pending.iter().map(|j| j.prompt_ids.len()).sum::<usize>();
                     bus.active_slots.store(active_n, Ordering::Relaxed);
                     bus.queued_requests.store(st.pending.len(), Ordering::Relaxed);
+                    bus.used_kv_blocks.store(used_blks, Ordering::Relaxed);
+                    bus.pending_prefill_tokens.store(pend_pf, Ordering::Relaxed);
                     if active_n == 0 {
                         continue;
                     }
@@ -4293,7 +4312,8 @@ mod cuda_rt {
                                 0
                             }
                         };
-                        if !has_decoding || st.consec_prefill < 8 || rem_pf <= rm.prefill_chunk {
+                        let pf_iv = std::env::var("LUCY_SW_PF_INTERVAL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 64);
+                        if !has_decoding || st.consec_prefill < pf_iv || rem_pf <= rm.prefill_chunk {
                             let sl = st.slots[idx].as_ref().unwrap();
                             let next_pos = match sl.phase { SlotPhase::Prefilling { next_pos } => next_pos, _ => 0 };
                             let prompt_len = sl.job.prompt_ids.len();
@@ -4764,6 +4784,14 @@ mod cuda_rt {
                 self.bus.total_requests.load(Ordering::Relaxed),
             )
         }
+        pub fn kv_pressure_stats(&self) -> (usize, usize, usize) {
+            let blk = crate::runtime::paged_kv::KV_PAGE_SIZE;
+            let tot_blk = (self.max_slots * self.max_seq) / blk;
+            let used_blk = self.bus.used_kv_blocks.load(Ordering::Relaxed);
+            let free_blk = tot_blk.saturating_sub(used_blk);
+            let pend_pf = self.bus.pending_prefill_tokens.load(Ordering::Relaxed);
+            (free_blk, tot_blk, pend_pf)
+        }
 
         pub fn start(model_dir: &Path, gpu_ids: Vec<i32>, max_seq: usize) -> Result<Self, String> {
             let tp = gpu_ids.len();
@@ -5138,14 +5166,21 @@ mod cuda_rt {
             let pm = self.eng.prefix_metrics();
             let (da, dp, ds) = self.eng.dflash_stats();
             let (active_s, queued_r, total_r) = self.eng.batch_stats();
+            let (kv_free_blk, kv_tot_blk, pend_pf) = self.eng.kv_pressure_stats();
+            let l2_tot = pm.hits + pm.misses;
+            let l2_hit_rate = if l2_tot == 0 { 0.0f64 } else { pm.hits as f64 / l2_tot as f64 };
             format!(
-                r#"{{"status":"ok","engine":"lucy-muse-glimmer-1.5-30b-tp4","model":"{}","max_seq":{},"max_slots":{},"active_slots":{},"queued_requests":{},"total_requests":{},"vision":{},"vision_mode":"{}","host_embed":{},"dflash2":{},"graph_m1":{},"graph_m16":{},"dflash_stats":{{"accepted":{},"proposed":{},"steps":{}}},"prefix_cache":{{"entries":{},"hits":{},"misses":{},"saved_tokens":{},"evictions":{},"used_bytes":{},"capacity_bytes":{}}}}}"#,
+                r#"{{"status":"ok","engine":"lucy-muse-glimmer-1.5-30b-tp4","model":"{}","max_seq":{},"max_slots":{},"active_slots":{},"queued_requests":{},"total_requests":{},"kv_free_blocks":{},"kv_total_blocks":{},"pending_prefill_tokens":{},"l2_hit_rate":{:.4},"vision":{},"vision_mode":"{}","host_embed":{},"dflash2":{},"graph_m1":{},"graph_m16":{},"dflash_stats":{{"accepted":{},"proposed":{},"steps":{}}},"prefix_cache":{{"entries":{},"hits":{},"misses":{},"saved_tokens":{},"evictions":{},"used_bytes":{},"capacity_bytes":{}}}}}"#,
                 json_escape(&self.model_name),
                 self.eng.max_seq,
                 self.eng.max_slots,
                 active_s,
                 queued_r,
                 total_r,
+                kv_free_blk,
+                kv_tot_blk,
+                pend_pf,
+                l2_hit_rate,
                 self.eng.vision.is_some(),
                 self.eng.vision_mode_str(),
                 self.eng.host_embed,

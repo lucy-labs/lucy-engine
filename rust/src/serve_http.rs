@@ -31,7 +31,8 @@ impl JsonVal {
     pub fn as_f32(&self) -> Option<f32> {
         if let JsonVal::Num(n) = self { Some(*n as f32) } else { None }
     }
-    pub fn as_u64(&self) -> Option<u64> {
+        pub fn as_f64(&self) -> Option<f64> { match self { JsonVal::Num(n) => Some(*n), _ => None } }
+pub fn as_u64(&self) -> Option<u64> {
         if let JsonVal::Num(n) = self { if *n >= 0.0 { Some(*n as u64) } else { None } } else { None }
     }
     pub fn as_arr(&self) -> Option<&[JsonVal]> { if let JsonVal::Arr(a) = self { Some(a.as_slice()) } else { None } }
@@ -74,6 +75,15 @@ impl JsonVal {
 
 pub struct JsonParser<'a> { pub s: &'a [u8], pub i: usize }
 impl<'a> JsonParser<'a> {
+    pub fn parse(s: &str) -> Result<JsonVal, String> {
+        let mut p = JsonParser { s: s.as_bytes(), i: 0 };
+        let v = p.parse_val()?;
+        p.skip_ws();
+        if p.i != p.s.len() {
+            return Err("trailing characters after JSON value".to_string());
+        }
+        Ok(v)
+    }
     fn skip_ws(&mut self) {
         while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\r' | b'\n') { self.i += 1; }
     }

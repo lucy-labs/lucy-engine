@@ -24,28 +24,17 @@ pub fn run_q27_live_bench(_model_dir: &str) -> Result<(), String> {
 
 #[cfg(feature = "cuda")]
 fn f32_to_f16_u16(f: f32) -> u16 {
-    let bits = f.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    let mant = (bits & 0x007fffff) >> 13;
-    if exp <= 0 { return sign; }
-    if exp >= 31 { return sign | 0x7c00; }
-    sign | ((exp as u16) << 10) | (mant as u16)
+    crate::quant_linear::codecs::f32_to_f16_rne(f)
 }
 
 #[cfg(feature = "cuda")]
 fn bf16_to_f16_u16(b: u16) -> u16 {
-    f32_to_f16_u16(f32::from_bits((b as u32) << 16))
+    crate::quant_linear::codecs::bf16_to_f16_u16(b)
 }
 
 #[cfg(feature = "cuda")]
 fn f16_u16_to_f32(h: u16) -> f32 {
-    let sign = ((h & 0x8000) as u32) << 16;
-    let exp = ((h >> 10) & 0x1f) as i32;
-    let mant = (h & 0x03ff) as u32;
-    if exp == 0 { return f32::from_bits(sign); }
-    if exp == 31 { return f32::from_bits(sign | 0x7f800000 | (mant << 13)); }
-    f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+    crate::quant_linear::codecs::f16_to_f32(h)
 }
 
 #[cfg(feature = "cuda")]

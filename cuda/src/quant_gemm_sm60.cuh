@@ -375,3 +375,211 @@ sm60_q_moe_mxfp4_grp16_stage_kernel(
         __syncthreads();
     }
 }
+
+// ---- Tier-2 SM60 FP8 E4M3 4-mode Tiled GEMV/GEMM (BM=8, 0-scratch, fixes P100 M=2..127 P0!) ----
+template <int BM, bool F32_OUT>
+__global__ void __launch_bounds__(128, 4)
+sm60_q_fp8_tiled_kernel(
+    const __half* __restrict__ x_f16,
+    const uint8_t* __restrict__ w_fp8,
+    const void* __restrict__ scale_ptr,
+    float scale_scalar, int32_t scale_mode, int32_t blk_n, int32_t blk_k,
+    void* __restrict__ y_out, int32_t M, int32_t N, int32_t K,
+    float out_scale, float softcap
+) {
+    const int lane = (int)threadIdx.x;
+    const int wid = (int)threadIdx.y;
+    const int32_t row = (int32_t)blockIdx.x * 4 + wid;
+    const int32_t m0 = (int32_t)blockIdx.y * BM;
+    if (row >= N || m0 >= M) return;
+    const int32_t m_cnt = (M - m0 < BM) ? (M - m0) : BM;
+    const int32_t k_step = (scale_mode >= 2 && blk_k > 0) ? blk_k : K;
+    const int32_t n_kblk = (scale_mode >= 2 && blk_k > 0) ? ((K + blk_k - 1) / blk_k) : 1;
+    const uint8_t* w_row = w_fp8 + (size_t)row * (size_t)K;
+    const bool vec4 = ((((uintptr_t)w_row) & 3u) == 0u) && ((K & 3) == 0);
+
+    float tot[BM];
+    #pragma unroll
+    for (int i = 0; i < BM; ++i) tot[i] = 0.0f;
+
+    for (int32_t kb = 0; kb < n_kblk; ++kb) {
+        const int32_t k0 = kb * k_step;
+        const int32_t k1 = (k0 + k_step < K) ? (k0 + k_step) : K;
+        float blk[BM];
+        #pragma unroll
+        for (int i = 0; i < BM; ++i) blk[i] = 0.0f;
+        if (vec4 && ((k0 & 3) == 0) && ((k1 & 3) == 0)) {
+            for (int32_t k = k0 + lane * 4; k < k1; k += 128) {
+                uint32_t w4 = __ldg(reinterpret_cast<const uint32_t*>(w_row + k));
+                __half2 h01, h23;
+                q_fp8x4_e4m3_to_biased_h2x2(w4, h01, h23);
+                float2 wf0 = __half22float2(h01), wf1 = __half22float2(h23);
+                #pragma unroll
+                for (int i = 0; i < BM; ++i) {
+                    if (i < m_cnt) {
+                        const __half* xp = x_f16 + (size_t)(m0 + i) * (size_t)K + (size_t)k;
+                        blk[i] = fmaf(wf0.x, __half2float(__ldg(xp)),
+                                 fmaf(wf0.y, __half2float(__ldg(xp + 1)),
+                                 fmaf(wf1.x, __half2float(__ldg(xp + 2)),
+                                 fmaf(wf1.y, __half2float(__ldg(xp + 3)), blk[i]))));
+                    }
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < BM; ++i) blk[i] *= 256.0f;
+        } else {
+            for (int32_t k = k0 + lane; k < k1; k += 32) {
+                const float wv = q_fp8_e4m3_to_f32(__ldg(w_row + k));
+                #pragma unroll
+                for (int i = 0; i < BM; ++i) {
+                    if (i < m_cnt) blk[i] = fmaf(wv, __half2float(__ldg(x_f16 + (size_t)(m0 + i) * (size_t)K + (size_t)k)), blk[i]);
+                }
+            }
+        }
+        const float sc = q_fp8_load_scale(scale_ptr, scale_scalar, scale_mode, row, kb, blk_n, n_kblk);
+        #pragma unroll
+        for (int i = 0; i < BM; ++i) {
+            if (i < m_cnt) {
+                float v = blk[i];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+                if (lane == 0) tot[i] = fmaf(v, sc, tot[i]);
+            }
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int i = 0; i < BM; ++i) {
+            if (i < m_cnt) {
+                q_epilogue_store<F32_OUT>(y_out, (size_t)(m0 + i) * (size_t)N + (size_t)row, tot[i], out_scale, softcap);
+            }
+        }
+    }
+}
+
+// ---- Tier-2 SM60 NVFP4 E2M1 Tiled GEMV/GEMM (BM=8, 2^-4 x16 exact shift, fixes P100 M=2..127 P0!) ----
+template <int BM, bool F32_OUT>
+__global__ void __launch_bounds__(128, 4)
+sm60_q_nvfp4_tiled_kernel(
+    const __half* __restrict__ x_f16,
+    const uint8_t* __restrict__ w_u8,
+    const uint8_t* __restrict__ s8_e4m3,
+    float scale_2,
+    void* __restrict__ y_out,
+    int32_t M, int32_t N, int32_t K,
+    float out_scale, float softcap
+) {
+    const int lane = (int)threadIdx.x;
+    const int wid = (int)threadIdx.y;
+    const int32_t row = (int32_t)blockIdx.x * 4 + wid;
+    const int32_t m0 = (int32_t)blockIdx.y * BM;
+    if (row >= N || m0 >= M) return;
+    const int32_t m_cnt = (M - m0 < BM) ? (M - m0) : BM;
+    const int32_t k16 = K >> 4;
+    const uint8_t* w_row = w_u8 + (size_t)row * (size_t)(K >> 1);
+    const uint8_t* s_row = s8_e4m3 + (size_t)row * (size_t)k16;
+
+    float acc[BM];
+    #pragma unroll
+    for (int i = 0; i < BM; ++i) acc[i] = 0.0f;
+
+    for (int32_t g = lane; g < k16; g += 32) {
+        const __half2 sc2 = q_fp8_e4m3_to_shift4_h2(__ldg(s_row + g));
+        const uint8_t* wp = w_row + (size_t)g * 8u;
+        uint32_t w0 = q_load_u32_safe(wp);
+        uint32_t w1 = q_load_u32_safe(wp + 4);
+        __half2 h0, h1, h2, h3, h4, h5, h6, h7;
+        q_mxfp4x4_e2m1_to_h2x2(w0 & 0xFFFFu, h0, h1);
+        q_mxfp4x4_e2m1_to_h2x2(w0 >> 16,     h2, h3);
+        q_mxfp4x4_e2m1_to_h2x2(w1 & 0xFFFFu, h4, h5);
+        q_mxfp4x4_e2m1_to_h2x2(w1 >> 16,     h6, h7);
+        const __half2 hs[8] = {
+            __hmul2(h0, sc2), __hmul2(h1, sc2), __hmul2(h2, sc2), __hmul2(h3, sc2),
+            __hmul2(h4, sc2), __hmul2(h5, sc2), __hmul2(h6, sc2), __hmul2(h7, sc2)
+        };
+        #pragma unroll
+        for (int i = 0; i < BM; ++i) {
+            if (i < m_cnt) {
+                const __half* xp = x_f16 + (size_t)(m0 + i) * (size_t)K + (size_t)g * 16u;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float2 wf = __half22float2(hs[j]);
+                    acc[i] = fmaf(wf.x, __half2float(__ldg(xp + 2 * j)),
+                             fmaf(wf.y, __half2float(__ldg(xp + 2 * j + 1)), acc[i]));
+                }
+            }
+        }
+    }
+    const float epi_sc = scale_2 * 16.0f;
+    #pragma unroll
+    for (int i = 0; i < BM; ++i) {
+        if (i < m_cnt) {
+            float v = acc[i];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+            if (lane == 0) {
+                q_epilogue_store<F32_OUT>(y_out, (size_t)(m0 + i) * (size_t)N + (size_t)row, v * epi_sc, out_scale, softcap);
+            }
+        }
+    }
+}
+
+// ---- Tier-2 SM60 Grouped FP8 Block MoE Fallback ----
+__global__ void __launch_bounds__(128, 4)
+sm60_q_moe_fp8_block_kernel(
+    const __half* __restrict__ x_f16,
+    const uint8_t* __restrict__ w_fp8,
+    const void* __restrict__ scale_ptr,
+    int32_t scale_mode,
+    const lucy_q_moe_grp16_t* __restrict__ groups,
+    const int32_t* __restrict__ d_num_groups,
+    __half* __restrict__ y_f16,
+    int32_t N, int32_t K, int32_t blk_n, int32_t blk_k, int32_t max_groups
+) {
+    int32_t num_groups = *d_num_groups;
+    if (num_groups <= 0) return;
+    if (num_groups > max_groups) num_groups = max_groups;
+    const int lane = (int)threadIdx.x;
+    const int wid = (int)threadIdx.y;
+    const int32_t row = (int32_t)blockIdx.x * 4 + wid;
+    const int32_t k_step = (scale_mode >= 2 && blk_k > 0) ? blk_k : K;
+    const int32_t n_kblk = (scale_mode >= 2 && blk_k > 0) ? ((K + blk_k - 1) / blk_k) : 1;
+    const int32_t n_nblk = (scale_mode >= 2 && blk_n > 0) ? ((N + blk_n - 1) / blk_n) : N;
+    __shared__ lucy_q_moe_grp16_t sh_grp;
+
+    for (int32_t gidx = (int32_t)blockIdx.y; gidx < num_groups; gidx += (int32_t)gridDim.y) {
+        if (wid == 0 && lane == 0) sh_grp = groups[gidx];
+        __syncthreads();
+        const int32_t cnt = (sh_grp.count < 0) ? 0 : ((sh_grp.count > 16) ? 16 : sh_grp.count);
+        if (cnt > 0 && sh_grp.le >= 0 && row < N) {
+            const uint8_t* w_row = w_fp8 + ((size_t)sh_grp.le * (size_t)N + (size_t)row) * (size_t)K;
+            const void* e_sc_ptr = scale_ptr;
+            if (scale_ptr) {
+                if (scale_mode == 1) e_sc_ptr = static_cast<const float*>(scale_ptr) + (size_t)sh_grp.le * (size_t)N;
+                else if (scale_mode == 2) e_sc_ptr = static_cast<const float*>(scale_ptr) + (size_t)sh_grp.le * (size_t)n_nblk * (size_t)n_kblk;
+                else if (scale_mode == 3) e_sc_ptr = static_cast<const uint8_t*>(scale_ptr) + (size_t)sh_grp.le * (size_t)n_nblk * (size_t)n_kblk;
+            }
+            for (int32_t i = 0; i < cnt; ++i) {
+                const __half* xr = x_f16 + (size_t)sh_grp.tok[i] * (size_t)K;
+                float total = 0.0f;
+                for (int32_t kb = 0; kb < n_kblk; ++kb) {
+                    const int32_t k0 = kb * k_step;
+                    const int32_t k1 = (k0 + k_step < K) ? (k0 + k_step) : K;
+                    float blk = 0.0f;
+                    for (int32_t k = k0 + lane; k < k1; k += 32) {
+                        blk = fmaf(q_fp8_e4m3_to_f32(__ldg(w_row + k)), __half2float(__ldg(xr + k)), blk);
+                    }
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) blk += __shfl_xor_sync(0xffffffffu, blk, off);
+                    if (lane == 0) {
+                        total = fmaf(blk, q_fp8_load_scale(e_sc_ptr, 1.0f, scale_mode, row, kb, blk_n, n_kblk), total);
+                    }
+                }
+                if (lane == 0) {
+                    y_f16[(size_t)sh_grp.slot[i] * (size_t)N + (size_t)row] = __float2half(total);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}

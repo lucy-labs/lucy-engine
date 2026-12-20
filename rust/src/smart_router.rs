@@ -124,6 +124,12 @@ pub struct BackendState {
     pub spillovers: AtomicU64,
     pub failovers: AtomicU64,
     pub errors: AtomicU64,
+    // v1.6.0 KV-Pressure telemetry populated from backend `/health` (Report #111)
+    pub kv_free_blocks: AtomicUsize,
+    pub kv_total_blocks: AtomicUsize,
+    pub pending_prefill_tokens: AtomicUsize,
+    pub l2_hit_rate_bps: AtomicU32,
+    pub max_slots: AtomicUsize,
 }
 
 impl BackendState {
@@ -139,7 +145,30 @@ impl BackendState {
             spillovers: AtomicU64::new(0),
             failovers: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            kv_free_blocks: AtomicUsize::new(0),
+            kv_total_blocks: AtomicUsize::new(0),
+            pending_prefill_tokens: AtomicUsize::new(0),
+            l2_hit_rate_bps: AtomicU32::new(0),
+            max_slots: AtomicUsize::new(16),
         }
+    }
+
+    /// Compute Report #111 KV-pressure + prefix-aware routing cost for this backend.
+    pub fn kv_route_cost(&self, need_kv_ratio: f64, is_prefix_preferred: bool) -> f64 {
+        let kv_tot = self.kv_total_blocks.load(Ordering::Relaxed);
+        let used_ratio = if kv_tot > 0 {
+            let free = self.kv_free_blocks.load(Ordering::Relaxed).min(kv_tot);
+            (kv_tot - free) as f64 / (kv_tot as f64)
+        } else {
+            0.0
+        };
+        let proj_kv = used_ratio + need_kv_ratio.max(0.0);
+        let oom_pen = if proj_kv > 0.95 { 100.0 } else { 0.0 };
+        let pending_pf = self.pending_prefill_tokens.load(Ordering::Relaxed) as f64;
+        let inf = self.inflight.load(Ordering::Relaxed) as f64;
+        let ms = self.max_slots.load(Ordering::Relaxed).max(1) as f64;
+        let prefix_bonus = if is_prefix_preferred { 0.25 } else { 0.0 };
+        oom_pen + 1.5 * proj_kv + 0.4 * (pending_pf / 4096.0) + 0.3 * (inf / ms) - prefix_bonus
     }
 }
 
@@ -200,6 +229,18 @@ impl SmartRouter {
         has_session: bool,
         allow_cross_model_fallback: bool,
     ) -> Vec<(usize, RouteReason)> {
+        self.plan_candidates_with_size(requested_model, prefix_hash, prefix_bytes, prefix_bytes, has_session, allow_cross_model_fallback)
+    }
+
+    pub fn plan_candidates_with_size(
+        &self,
+        requested_model: Option<&str>,
+        prefix_hash: Option<u64>,
+        prefix_bytes: usize,
+        est_input_bytes: usize,
+        has_session: bool,
+        allow_cross_model_fallback: bool,
+    ) -> Vec<(usize, RouteReason)> {
         let (target_model, is_auto) = self.resolve_model(requested_model);
         let mut primary_idxs: Vec<usize> = self.backends.iter().enumerate()
             .filter(|(_, b)| b.model == target_model)
@@ -230,6 +271,9 @@ impl SmartRouter {
         if healthy_idxs.len() == 1 {
             plan.push((healthy_idxs[0], RouteReason::Single));
         } else if healthy_idxs.len() > 1 {
+            let all_kv_telemetry = healthy_idxs.iter().all(|&i| self.backends[i].kv_total_blocks.load(Ordering::Relaxed) > 0);
+            let est_toks = (est_input_bytes / 4).max(64);
+            let est_blocks = est_toks.div_ceil(64) as f64;
             if let Some(ph) = prefix_hash {
                 healthy_idxs.sort_by(|&a, &b| {
                     let sa = hrw_score(ph, &self.backends[a].addr);
@@ -237,32 +281,59 @@ impl SmartRouter {
                     sb.cmp(&sa)
                 });
                 let best = healthy_idxs[0];
-                let best_inf = self.backends[best].inflight.load(Ordering::Relaxed);
-                let min_pos = healthy_idxs.iter().enumerate()
-                    .min_by_key(|(_, &idx)| self.backends[idx].inflight.load(Ordering::Relaxed))
-                    .map(|(p, _)| p)
-                    .unwrap_or(0);
-                let min_idx = healthy_idxs[min_pos];
-                let min_inf = self.backends[min_idx].inflight.load(Ordering::Relaxed);
-
                 let cache_worthy = has_session || prefix_bytes >= self.min_affinity_bytes;
-                let eff_slack = if min_inf >= 1 || !cache_worthy {
-                    1usize
+                if all_kv_telemetry {
+                    let mut scored: Vec<(usize, f64)> = healthy_idxs.iter().map(|&idx| {
+                        let kv_tot = self.backends[idx].kv_total_blocks.load(Ordering::Relaxed);
+                        let need_ratio = if kv_tot > 0 { est_blocks / (kv_tot as f64) } else { 0.0 };
+                        let cost = self.backends[idx].kv_route_cost(need_ratio, cache_worthy && idx == best);
+                        (idx, cost)
+                    }).collect();
+                    scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+                    let winner = scored[0].0;
+                    let reason = if winner == best { RouteReason::Affinity } else { RouteReason::Spillover };
+                    plan.push((winner, reason));
+                    for &(idx, _) in &scored[1..] {
+                        plan.push((idx, RouteReason::Failover));
+                    }
                 } else {
-                    self.cfg.overload_diff.max(1)
-                };
-                if best_inf >= min_inf + eff_slack && min_idx != best {
-                    plan.push((min_idx, RouteReason::Spillover));
-                    for &idx in &healthy_idxs {
-                        if idx != min_idx {
+                    let best_inf = self.backends[best].inflight.load(Ordering::Relaxed);
+                    let min_pos = healthy_idxs.iter().enumerate()
+                        .min_by_key(|(_, &idx)| self.backends[idx].inflight.load(Ordering::Relaxed))
+                        .map(|(p, _)| p)
+                        .unwrap_or(0);
+                    let min_idx = healthy_idxs[min_pos];
+                    let min_inf = self.backends[min_idx].inflight.load(Ordering::Relaxed);
+
+                    let eff_slack = if min_inf >= 1 || !cache_worthy {
+                        1usize
+                    } else {
+                        self.cfg.overload_diff.max(1)
+                    };
+                    if best_inf >= min_inf.saturating_add(eff_slack) && min_idx != best {
+                        plan.push((min_idx, RouteReason::Spillover));
+                        for &idx in &healthy_idxs {
+                            if idx != min_idx {
+                                plan.push((idx, RouteReason::Failover));
+                            }
+                        }
+                    } else {
+                        plan.push((best, RouteReason::Affinity));
+                        for &idx in &healthy_idxs[1..] {
                             plan.push((idx, RouteReason::Failover));
                         }
                     }
-                } else {
-                    plan.push((best, RouteReason::Affinity));
-                    for &idx in &healthy_idxs[1..] {
-                        plan.push((idx, RouteReason::Failover));
-                    }
+                }
+            } else if all_kv_telemetry {
+                let mut scored: Vec<(usize, f64)> = healthy_idxs.iter().map(|&idx| {
+                    let kv_tot = self.backends[idx].kv_total_blocks.load(Ordering::Relaxed);
+                    let need_ratio = if kv_tot > 0 { est_blocks / (kv_tot as f64) } else { 0.0 };
+                    (idx, self.backends[idx].kv_route_cost(need_ratio, false))
+                }).collect();
+                scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+                plan.push((scored[0].0, RouteReason::LeastLoaded));
+                for &(idx, _) in &scored[1..] {
+                    plan.push((idx, RouteReason::Failover));
                 }
             } else {
                 healthy_idxs.sort_by_key(|&i| self.backends[i].inflight.load(Ordering::Relaxed));
@@ -298,8 +369,20 @@ impl SmartRouter {
         has_session: bool,
         allow_cross_model_fallback: bool,
     ) -> (Vec<(usize, RouteReason)>, Option<usize>) {
+        self.reserve_candidates_with_size(requested_model, prefix_hash, prefix_bytes, prefix_bytes, has_session, allow_cross_model_fallback)
+    }
+
+    pub fn reserve_candidates_with_size(
+        &self,
+        requested_model: Option<&str>,
+        prefix_hash: Option<u64>,
+        prefix_bytes: usize,
+        est_input_bytes: usize,
+        has_session: bool,
+        allow_cross_model_fallback: bool,
+    ) -> (Vec<(usize, RouteReason)>, Option<usize>) {
         let _lk = self.route_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let plan = self.plan_candidates_ex(requested_model, prefix_hash, prefix_bytes, has_session, allow_cross_model_fallback);
+        let plan = self.plan_candidates_with_size(requested_model, prefix_hash, prefix_bytes, est_input_bytes, has_session, allow_cross_model_fallback);
         let reserved = if let Some(&(first_idx, _)) = plan.first() {
             self.backends[first_idx].inflight.fetch_add(1, Ordering::AcqRel);
             Some(first_idx)
@@ -327,7 +410,19 @@ impl SmartRouter {
     pub fn probe_all_health(&self) {
         let timeout = Duration::from_millis(self.cfg.connect_timeout_ms);
         for (idx, b) in self.backends.iter().enumerate() {
-            if probe_backend_health(&b.addr, timeout) {
+            if let Some(tel) = probe_backend_health(&b.addr, timeout) {
+                if tel.kv_total_blocks > 0 {
+                    b.kv_free_blocks.store(tel.kv_free_blocks.min(tel.kv_total_blocks), Ordering::Relaxed);
+                    b.kv_total_blocks.store(tel.kv_total_blocks, Ordering::Relaxed);
+                } else {
+                    b.kv_free_blocks.store(0, Ordering::Relaxed);
+                    b.kv_total_blocks.store(0, Ordering::Relaxed);
+                }
+                b.pending_prefill_tokens.store(tel.pending_prefill_tokens, Ordering::Relaxed);
+                b.l2_hit_rate_bps.store((tel.l2_hit_rate.clamp(0.0, 1.0) * 10000.0) as u32, Ordering::Relaxed);
+                if tel.max_slots > 0 {
+                    b.max_slots.store(tel.max_slots, Ordering::Relaxed);
+                }
                 self.mark_success(idx);
             } else {
                 let fails = b.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
@@ -555,29 +650,79 @@ fn resolve_addr(addr: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("no socket addr for {}", addr))
 }
 
-fn probe_backend_health(addr: &str, timeout: Duration) -> bool {
-    let sock = match resolve_addr(addr) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let mut stream = match TcpStream::connect_timeout(&sock, timeout) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+#[derive(Default)]
+struct HealthTelemetry {
+    kv_free_blocks: usize,
+    kv_total_blocks: usize,
+    pending_prefill_tokens: usize,
+    l2_hit_rate: f64,
+    max_slots: usize,
+}
+
+fn probe_backend_health(addr: &str, timeout: Duration) -> Option<HealthTelemetry> {
+    let deadline = Instant::now() + timeout;
+    let sock = resolve_addr(addr).ok()?;
+    let mut stream = TcpStream::connect_timeout(&sock, timeout).ok()?;
+    let rem_w = deadline.saturating_duration_since(Instant::now());
+    if rem_w.is_zero() { return None; }
+    let _ = stream.set_write_timeout(Some(rem_w));
     let req = format!("GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", addr);
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 256];
-    match stream.read(&mut buf) {
-        Ok(n) if n > 12 => {
-            let line = String::from_utf8_lossy(&buf[..n]);
-            line.starts_with("HTTP/1.1 200") || line.starts_with("HTTP/1.0 200")
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 1024];
+    while raw.len() < 16384 {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() { return None; }
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&tmp[..n]),
+            Err(_) => return None,
         }
-        _ => false,
     }
+    let body_off = find_header_end(&raw)?;
+    let hdr_str = std::str::from_utf8(&raw[..body_off]).ok()?;
+    let status_line = hdr_str.lines().next()?;
+    let status_ok = status_line.starts_with("HTTP/1.1 200 ")
+        || status_line == "HTTP/1.1 200"
+        || status_line.starts_with("HTTP/1.0 200 ")
+        || status_line == "HTTP/1.0 200";
+    if !status_ok {
+        return None;
+    }
+    let mut expected_cl: Option<usize> = None;
+    for line in hdr_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                expected_cl = v.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    let body_bytes = &raw[body_off..];
+    if let Some(cl) = expected_cl {
+        if body_bytes.len() < cl {
+            return None;
+        }
+    }
+    let body_slice = match expected_cl {
+        Some(cl) => &body_bytes[..cl],
+        None => body_bytes,
+    };
+    let body_str = std::str::from_utf8(body_slice).ok()?.trim();
+    let mut tel = HealthTelemetry::default();
+    if !body_str.is_empty() {
+        if body_str.starts_with('{') {
+            let js = JsonParser::parse(body_str).ok()?;
+            if let Some(v) = js.get("kv_free_blocks").and_then(|x| x.as_f64()) { tel.kv_free_blocks = v.max(0.0) as usize; }
+            if let Some(v) = js.get("kv_total_blocks").and_then(|x| x.as_f64()) { tel.kv_total_blocks = v.max(0.0) as usize; }
+            if let Some(v) = js.get("pending_prefill_tokens").and_then(|x| x.as_f64()) { tel.pending_prefill_tokens = v.max(0.0) as usize; }
+            if let Some(v) = js.get("l2_hit_rate").and_then(|x| x.as_f64()) { tel.l2_hit_rate = v; }
+            if let Some(v) = js.get("max_slots").and_then(|x| x.as_f64()) { tel.max_slots = v.max(0.0) as usize; }
+        } else if !body_str.eq_ignore_ascii_case("ok") {
+            return None;
+        }
+    }
+    Some(tel)
 }
 
 struct ParsedHttpReq {
@@ -869,7 +1014,7 @@ fn handle_client(router: Arc<SmartRouter>, mut client: TcpStream) {
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let (candidates, first_reserved) = router.reserve_candidates(req_model, prefix_hash, prefix_bytes, has_session, allow_cross);
+    let (candidates, first_reserved) = router.reserve_candidates_with_size(req_model, prefix_hash, prefix_bytes, req.body.len(), has_session, allow_cross);
     let mut pre_guard = first_reserved.map(|i| InflightGuard(&router.backends[i].inflight));
     let connect_timeout = Duration::from_millis(router.cfg.connect_timeout_ms);
     let read_timeout = Duration::from_secs(router.cfg.read_timeout_secs);
@@ -1168,5 +1313,58 @@ mod tests {
         assert_eq!(first_two[0], first_two[1]);
         assert_eq!(counts2, [16, 16]);
         drop(guards2);
+    }
+
+    #[test]
+    fn test_kv_pressure_avoids_oom_and_preserves_affinity() {
+        let cfg = RouterConfig {
+            bind: "127.0.0.1:0".into(),
+            backends: vec![
+                BackendSpec { model: "m5".into(), addr: "127.0.0.1:18089".into() },
+                BackendSpec { model: "m5".into(), addr: "127.0.0.1:18092".into() },
+            ],
+            aliases: vec![],
+            default_model: Some("m5".into()),
+            health_interval_ms: 3000,
+            connect_timeout_ms: 1000,
+            read_timeout_secs: 60,
+            fail_threshold: 2,
+            overload_diff: 2,
+        };
+        let r = SmartRouter::new(cfg);
+        // Island 0: 75% KV used (250/1000 free), 2 inflight; Island 1: 5% KV used (950/1000 free), 4 inflight
+        r.backends[0].kv_total_blocks.store(1000, Ordering::Relaxed);
+        r.backends[0].kv_free_blocks.store(250, Ordering::Relaxed);
+        r.backends[0].inflight.store(2, Ordering::Relaxed);
+        r.backends[1].kv_total_blocks.store(1000, Ordering::Relaxed);
+        r.backends[1].kv_free_blocks.store(950, Ordering::Relaxed);
+        r.backends[1].inflight.store(4, Ordering::Relaxed);
+        // Large 48K-token (~192KB text -> 750 blocks -> proj_kv=1.50 on island 0!) must spill over to island 1!
+        let plan = r.plan_candidates_ex(Some("m5"), Some(0x1234), 192 * 1024, true, false);
+        assert_eq!(plan[0].0, 1, "must avoid KV OOM on island 0");
+        // When both islands have plenty of KV headroom (10% vs 10%), HRW prefix affinity is preserved
+        r.backends[0].kv_free_blocks.store(900, Ordering::Relaxed);
+        r.backends[1].kv_free_blocks.store(900, Ordering::Relaxed);
+        r.backends[0].inflight.store(1, Ordering::Relaxed);
+        r.backends[1].inflight.store(1, Ordering::Relaxed);
+        let plan2 = r.plan_candidates_ex(Some("m5"), Some(0xABCD), 4096, true, false);
+        assert_eq!(plan2[0].1, RouteReason::Affinity);
+        // P2-1: short session id (8B) with huge 192KB request body must still avoid OOM on island 0
+        r.backends[0].kv_free_blocks.store(250, Ordering::Relaxed);
+        r.backends[1].kv_free_blocks.store(950, Ordering::Relaxed);
+        let plan3 = r.plan_candidates_with_size(Some("m5"), Some(0x1234), 8, 192 * 1024, true, false);
+        assert_eq!(plan3[0].0, 1, "short session id with huge body must spill over");
+        // P2-2: truncated HTTP/1.1 200 or truncated JSON must fail probe
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap().to_string();
+        let t = thread::spawn(move || {
+            if let Ok((mut s, _)) = ln.accept() {
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{\"status\":\"ok\"");
+            }
+        });
+        assert!(probe_backend_health(&addr, Duration::from_millis(500)).is_none());
+        let _ = t.join();
     }
 }

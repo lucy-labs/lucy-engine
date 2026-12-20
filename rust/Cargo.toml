@@ -1,6 +1,6 @@
 [package]
 name = "lucy-engine"
-version = "1.5.5"
+version = "1.6.0"
 edition = "2021"
 description = "Pure-Rust and custom CUDA (sm_60..sm_121) LLM inference engine for Pascal, Volta, Ada, and Blackwell GPUs"
 license = "MIT"

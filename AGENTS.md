@@ -31,7 +31,7 @@ Lucy Engine is a **pure-Rust + custom CUDA (`sm_70` Tesla V100 / `sm_60` Tesla P
 2. **Single CUDA FFI file (`rust/src/cuda_ffi.rs`).**
    - Never add `extern "C"` CUDA declarations inside model or vision files.
    - Declare every new `libv100_sm70.so` symbol once in `rust/src/cuda_ffi.rs` and import via `use crate::cuda_ffi::*;`.
-   - POSIX libc symbols (`mmap`, `munmap`) are the only permitted local `extern "C"` blocks.
+   - POSIX / Linux libc symbols (`mmap`, `munmap`, `syscall` for Linux NUMA `SYS_mbind`) are the only permitted local `extern "C"` blocks.
 3. **Single HTTP/API server (`rust/src/serve_http.rs`).**
    - Never copy-paste `TcpListener` / HTTP header parsing / SSE / Anthropic / Ollama loops into a model file.
    - Implement `serve_http::UnifiedHttpBackend` and `serve_http::UnifiedTokenStream`, then call `serve_http::serve_unified_http`.

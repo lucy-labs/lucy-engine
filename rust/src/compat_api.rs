@@ -65,7 +65,7 @@ pub const PLAYGROUND_HTML: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Lucy Engine v1.5.5 Playground</title>
+<title>Lucy Engine v1.6.0 Playground</title>
 <style>
 :root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--green:#3fb950;--amber:#d29922;--user:#1f3a5f;--bot:#1b222c;}
 *{box-sizing:border-box;margin:0;padding:0;}
@@ -108,7 +108,7 @@ textarea:focus{border-color:var(--accent);}
 <body>
 <header>
   <div class="brand">
-    <span>Lucy Engine v1.5.5</span>
+    <span>Lucy Engine v1.6.0</span>
     <span id="b-model" class="badge">연결 중...</span>
     <span id="b-vis" class="badge" style="display:none">Vision</span>
     <span id="b-spec" class="badge" style="display:none"></span>
@@ -519,7 +519,7 @@ fn normalize_ollama_image(s: &str) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn ollama_version_json() -> &'static str {
-    "{\"version\":\"0.6.8-lucy-v1.5.5\"}"
+    "{\"version\":\"0.6.8-lucy-v1.6.0\"}"
 }
 
 pub fn ollama_tags_multi_json(models: &[(&str, bool)]) -> String {

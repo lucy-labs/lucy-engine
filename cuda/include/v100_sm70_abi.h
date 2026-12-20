@@ -703,6 +703,86 @@ v100_status_t v100_sm70_q_moe_mxfp4_wmma_f16(
 v100_status_t v100_sm70_vis_add_f32(
     float* dst_f32, const float* src_f32, int64_t n, void* st);
 
+/* ---- Tier-2 Unified Quant Layer: Fp8E4m3 & Nvfp4E2m1 (Report #109, 6 ABIs) ---- */
+/* scale_mode: 0=PerTensorF32, 1=PerRowF32, 2=Block128x128F32, 3=Block128x128E8m0 */
+v100_status_t v100_sm70_q_linear_fp8_f16(
+    const void* x_f16, const uint8_t* w_fp8, const void* scale_ptr, float scale_scalar,
+    int32_t scale_mode, int32_t blk_n, int32_t blk_k,
+    void* y_f16, void* ws_f16, size_t ws_bytes,
+    int32_t m, int32_t n, int32_t k, void* st);
+v100_status_t v100_sm70_q_linear_fp8_f32(
+    const void* x_f16, const uint8_t* w_fp8, const void* scale_ptr, float scale_scalar,
+    int32_t scale_mode, int32_t blk_n, int32_t blk_k,
+    float* y_f32, void* ws_f16, size_t ws_bytes,
+    int32_t m, int32_t n, int32_t k, float out_scale, float softcap, void* st);
+v100_status_t v100_sm70_q_linear_nvfp4_f16(
+    const void* x_f16, const uint8_t* w_u8, const uint8_t* s8_e4m3, float scale_2,
+    const uint8_t* sf_swizzled_opt, void* y_f16, void* ws_f16, size_t ws_bytes,
+    int32_t m, int32_t n, int32_t k, void* st);
+v100_status_t v100_sm70_q_linear_nvfp4_f32(
+    const void* x_f16, const uint8_t* w_u8, const uint8_t* s8_e4m3, float scale_2,
+    const uint8_t* sf_swizzled_opt, float* y_f32, void* ws_f16, size_t ws_bytes,
+    int32_t m, int32_t n, int32_t k, float out_scale, float softcap, void* st);
+/* Caller allocates x_sf_swizzled >= ceil(m/128)*128 * ceil((k/16)/4)*4 bytes when non-null */
+v100_status_t v100_sm70_q_act_quant_nvfp4_f16(
+    const void* x_f16, uint8_t* x_q_u8, uint8_t* x_sf_swizzled, float* d_global_scale,
+    int32_t m, int32_t k, void* st);
+v100_status_t v100_sm70_q_moe_fp8_block_f16(
+    const void* x_f16, const uint8_t* w_fp8, const void* scale_ptr, int32_t scale_mode,
+    const void* groups, const int32_t* d_num_groups, void* y_f16,
+    int32_t n, int32_t k, int32_t blk_n, int32_t blk_k, int32_t max_groups, void* st);
+
+/* ---- v1.6.0 Multiscale Runtime: Paged KV, Mixed Ragged & Async Swap (Reports #110+#111, 10 ABIs) ---- */
+v100_status_t v100_sm70_paged_kv_write_batch_f16(
+    const void* k_f16, const void* v_f16, void* k_pool_f16, void* v_pool_f16,
+    const int32_t* block_tables, const int32_t* slot_ids, const int32_t* positions,
+    int32_t batch_size, int32_t max_blocks_per_slot, int32_t block_size,
+    int32_t n_kv_heads, int32_t head_dim, void* st);
+v100_status_t v100_sm70_paged_kv_copy_block_f16(
+    void* k_pool_f16, void* v_pool_f16, int32_t src_blk, int32_t dst_blk,
+    int32_t block_size, int32_t n_kv_heads, int32_t head_dim, void* st);
+v100_status_t v100_sm70_paged_gqa_decode_splitk_f16(
+    const void* q_f16, const void* k_pool_f16, const void* v_pool_f16,
+    const int32_t* block_tables, const int32_t* slot_ids, const int32_t* seq_lens,
+    void* split_ws_f32, void* out_f16,
+    int32_t batch_size, int32_t max_blocks_per_slot, int32_t block_size,
+    int32_t n_q_heads, int32_t n_kv_heads, int32_t head_dim, int32_t n_splits,
+    float sm_scale, void* st);
+v100_status_t v100_sm70_ml5_paged_dsa_indexer_pack_batch_f16(
+    const void* idx_k_f16, uint8_t* ik_fp4_pool, uint8_t* ik_sc_pool,
+    const int32_t* block_tables, const int32_t* slot_ids, const int32_t* positions,
+    int32_t batch_size, int32_t max_blocks_per_slot, int32_t block_size,
+    int32_t idx_dim, void* st);
+v100_status_t v100_sm70_ml5_paged_mqa_nope_sparse_batch_f16(
+    const void* q_f16, const void* k_pool_f16, const void* v_pool_f16,
+    const int32_t* block_tables, const int32_t* sel_idx_i32,
+    const int32_t* slot_ids, const int32_t* positions,
+    void* split_ws_f32, void* out_f16,
+    int32_t batch_size, int32_t max_blocks_per_slot, int32_t block_size,
+    int32_t topk, int32_t n_q_heads, int32_t head_dim, int32_t n_splits,
+    float sm_scale, int32_t skip_le_kv, void* st);
+v100_status_t v100_sm70_mixed_prefill_decode_gqa_f16(
+    const void* q_f16, const void* k_pool_f16, const void* v_pool_f16,
+    const int32_t* block_tables, const int32_t* token_slot_ids, const int32_t* token_positions,
+    void* out_f16, int32_t total_tokens, int32_t max_blocks_per_slot, int32_t block_size,
+    int32_t n_q_heads, int32_t n_kv_heads, int32_t head_dim, float sm_scale, void* st);
+v100_status_t v100_sm70_ml5_gdp_conv3_silu_mixed_f16(
+    const void* x_f16, const void* w_conv_f16, void* conv_st_pool_f16, void* y_f16,
+    const int32_t* cu_seqlens, const int32_t* seg_slot_ids,
+    int32_t n_segs, int32_t dim, void* st);
+v100_status_t v100_sm70_ml5_gdp_rank3_mixed_f16(
+    const void* q_f16, const void* k_f16, const void* v_f16,
+    const void* b_f16, const void* d_f16, const void* a_log_f32, const void* dt_bias_f32,
+    void* gdp_state_pool_f32, void* out_f16,
+    const int32_t* cu_seqlens, const int32_t* seg_slot_ids,
+    int32_t n_segs, int32_t n_heads, float q_scale, float eps, void* st);
+v100_status_t v100_sm70_paged_kv_swap_blocks_async_f16(
+    void* gpu_pool_f16, void* host_pinned_f16,
+    const int32_t* gpu_blk_ids, const int32_t* host_blk_ids,
+    int32_t n_blocks, size_t block_bytes, int32_t direction, void* st);
+v100_status_t v100_sm70_hybrid_state_ckpt_copy_async_f16(
+    void* dst_ptr, const void* src_ptr, size_t state_bytes, int32_t kind, void* st);
+
 #ifdef __cplusplus
 }
 #endif

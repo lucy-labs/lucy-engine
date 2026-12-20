@@ -603,4 +603,568 @@ sm70_q_moe_mxfp4_wmma_stage_kernel(
     }
 }
 
+
+// ---- Tier-2 SM70 FP8 E4M3 (4-mode, biased_h2 x2^-8, 128-K FP32 promotion, 0-scratch) ----
+template <bool F32_OUT>
+__global__ void __launch_bounds__(128, 4)
+sm70_q_fp8_gemv_kernel(
+    const __half* __restrict__ x_f16,
+    const uint8_t* __restrict__ w_fp8,
+    const void* __restrict__ scale_ptr,
+    float scale_scalar, int32_t scale_mode, int32_t blk_n, int32_t blk_k,
+    void* __restrict__ y_out, int32_t M, int32_t N, int32_t K,
+    float out_scale, float softcap
+) {
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int32_t row = (int32_t)blockIdx.x * 4 + wid;
+    const int32_t m = (int32_t)blockIdx.y;
+    if (row >= N || m >= M) return;
+
+    const uint64_t l2_pol = lucy_l2_evict_first_policy();
+    const int32_t k_step = (scale_mode >= 2 && blk_k > 0) ? blk_k : K;
+    const int32_t n_kblk = (scale_mode >= 2 && blk_k > 0) ? ((K + blk_k - 1) / blk_k) : 1;
+    const uint8_t* w_row = w_fp8 + (size_t)row * (size_t)K;
+    const __half* x_row = x_f16 + (size_t)m * (size_t)K;
+    const bool vec16 = ((((uintptr_t)w_row | (uintptr_t)x_row) & 15u) == 0u) && ((K & 15) == 0);
+
+    float total = 0.0f;
+    for (int32_t kb = 0; kb < n_kblk; ++kb) {
+        const int32_t k0 = kb * k_step;
+        const int32_t k1 = (k0 + k_step < K) ? (k0 + k_step) : K;
+        float blk_acc = 0.0f;
+        if (vec16 && ((k0 & 15) == 0) && ((k1 & 15) == 0)) {
+            for (int32_t k = k0 + lane * 16; k < k1; k += 512) {
+                uint4 wv = lucy_ld_stream_v4_u32(reinterpret_cast<const uint4*>(w_row + k), l2_pol);
+                uint4 xv0 = __ldg(reinterpret_cast<const uint4*>(x_row + k));
+                uint4 xv1 = __ldg(reinterpret_cast<const uint4*>(x_row + k + 8));
+                const uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
+                const __half2* xp0 = reinterpret_cast<const __half2*>(&xv0);
+                const __half2* xp1 = reinterpret_cast<const __half2*>(&xv1);
+                #pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    __half2 h01, h23;
+                    q_fp8x4_e4m3_to_biased_h2x2(ws[g], h01, h23);
+                    float2 wf0 = __half22float2(h01), wf1 = __half22float2(h23);
+                    float2 xf0 = __half22float2(xp0[g * 2]), xf1 = __half22float2(xp0[g * 2 + 1]);
+                    blk_acc = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y, blk_acc))));
+                }
+                #pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    __half2 h01, h23;
+                    q_fp8x4_e4m3_to_biased_h2x2(ws[2 + g], h01, h23);
+                    float2 wf0 = __half22float2(h01), wf1 = __half22float2(h23);
+                    float2 xf0 = __half22float2(xp1[g * 2]), xf1 = __half22float2(xp1[g * 2 + 1]);
+                    blk_acc = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y, blk_acc))));
+                }
+            }
+            blk_acc *= 256.0f;
+        } else {
+            for (int32_t k = k0 + lane; k < k1; k += 32) {
+                blk_acc = fmaf(q_fp8_e4m3_to_f32(__ldg(w_row + k)), __half2float(__ldg(x_row + k)), blk_acc);
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) blk_acc += __shfl_xor_sync(0xffffffffu, blk_acc, off);
+        if (lane == 0) {
+            const float sc = q_fp8_load_scale(scale_ptr, scale_scalar, scale_mode, row, kb, blk_n, n_kblk);
+            total = fmaf(blk_acc, sc, total);
+        }
+    }
+    if (lane == 0) {
+        q_epilogue_store<F32_OUT>(y_out, (size_t)m * (size_t)N + (size_t)row, total, out_scale, softcap);
+    }
+}
+
+// SM70 FP8 E4M3 0-scratch WMMA16 (BM in {16, 32, 64}, BN=32, BK=64, 128-K FP32 block promotion)
+template <int BM, bool F32_OUT>
+__global__ void __launch_bounds__(128, 2)
+sm70_q_fp8_wmma_kernel(
+    const __half* __restrict__ x_f16,
+    const uint8_t* __restrict__ w_fp8,
+    const void* __restrict__ scale_ptr,
+    float scale_scalar, int32_t scale_mode, int32_t blk_n, int32_t blk_k,
+    void* __restrict__ y_out, int32_t M, int32_t N, int32_t K,
+    float out_scale, float softcap
+) {
+    using namespace nvcuda;
+    const int32_t n0 = (int32_t)blockIdx.x * 32;
+    const int32_t m0 = (int32_t)blockIdx.y * BM;
+    if (m0 >= M || n0 >= N) return;
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int wn = wid & 1;
+    const int wk = wid >> 1;
+    constexpr int MT = BM / 16;
+    const int32_t n_kblk = (scale_mode >= 2 && blk_k > 0) ? ((K + blk_k - 1) / blk_k) : 1;
+    const int32_t k_step = (scale_mode >= 2 && blk_k > 0) ? blk_k : K;
+    const uint64_t l2_pol = lucy_l2_evict_first_policy();
+
+    __shared__ __align__(32) union {
+        struct {
+            __half A[BM][72];
+            __half B[32][72];
+        } ab;
+        float C[2][BM][32];
+    } sm;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> f_tot[MT];
+    #pragma unroll
+    for (int t = 0; t < MT; ++t) wmma::fill_fragment(f_tot[t], 0.0f);
+
+    const bool per_k_promo = (scale_mode >= 2 && blk_k > 0);
+    // When per_k_promo, accumulate per K-block and promote in FP32 via sm.C; else accumulate across full K
+    for (int32_t kb = 0; kb < (per_k_promo ? n_kblk : 1); ++kb) {
+        const int32_t kb_start = per_k_promo ? (kb * k_step) : 0;
+        const int32_t kb_end = per_k_promo ? ((kb_start + k_step < K) ? (kb_start + k_step) : K) : K;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> f_blk[MT];
+        if (per_k_promo) {
+            #pragma unroll
+            for (int t = 0; t < MT; ++t) wmma::fill_fragment(f_blk[t], 0.0f);
+        }
+        for (int32_t k0 = kb_start; k0 < kb_end; k0 += 64) {
+            const int32_t k_lim = (k0 + 64 < kb_end) ? (k0 + 64) : kb_end;
+            // Load A[BM][64]
+            for (int idx = tid; idx < BM * 8; idx += 128) {
+                const int r = idx >> 3;
+                const int c8 = (idx & 7) << 3;
+                uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+                if (m0 + r < M && k0 + c8 < k_lim) {
+                    if (k0 + c8 + 8 <= k_lim && ((((uintptr_t)(x_f16 + (size_t)(m0 + r) * K + k0 + c8)) & 15u) == 0u)) {
+                        xv = __ldg(reinterpret_cast<const uint4*>(x_f16 + (size_t)(m0 + r) * (size_t)K + (size_t)(k0 + c8)));
+                    } else {
+                        __half tmp[8] = {0,0,0,0,0,0,0,0};
+                        for (int j = 0; j < 8; ++j) if (k0 + c8 + j < k_lim) tmp[j] = __ldg(x_f16 + (size_t)(m0 + r) * (size_t)K + (size_t)(k0 + c8 + j));
+                        xv = *reinterpret_cast<const uint4*>(tmp);
+                    }
+                }
+                *reinterpret_cast<uint4*>(&sm.ab.A[r][c8]) = xv;
+            }
+            // Load B[32][64] biased FP8 -> FP16 (0 multiplies!)
+            for (int idx = tid; idx < 32 * 8; idx += 128) {
+                const int r = idx >> 3;
+                const int c8 = (idx & 7) << 3;
+                uint4 bv = make_uint4(0u, 0u, 0u, 0u);
+                if (n0 + r < N && k0 + c8 < k_lim) {
+                    uint32_t w0 = 0u, w1 = 0u;
+                    const uint8_t* wp = w_fp8 + (size_t)(n0 + r) * (size_t)K + (size_t)(k0 + c8);
+                    if (k0 + c8 + 8 <= k_lim && ((((uintptr_t)wp) & 7u) == 0u)) {
+                        uint2 u2 = lucy_ld_stream_v2_u32(reinterpret_cast<const uint2*>(wp), l2_pol);
+                        w0 = u2.x; w1 = u2.y;
+                    } else {
+                        uint8_t tb[8] = {0,0,0,0,0,0,0,0};
+                        for (int j = 0; j < 8; ++j) if (k0 + c8 + j < k_lim) tb[j] = __ldg(wp + j);
+                        w0 = *reinterpret_cast<const uint32_t*>(tb);
+                        w1 = *reinterpret_cast<const uint32_t*>(tb + 4);
+                    }
+                    __half2 h01, h23, h45, h67;
+                    q_fp8x4_e4m3_to_biased_h2x2(w0, h01, h23);
+                    q_fp8x4_e4m3_to_biased_h2x2(w1, h45, h67);
+                    bv = make_uint4(
+                        *reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23),
+                        *reinterpret_cast<const uint32_t*>(&h45), *reinterpret_cast<const uint32_t*>(&h67));
+                }
+                *reinterpret_cast<uint4*>(&sm.ab.B[r][c8]) = bv;
+            }
+            __syncthreads();
+            const int ks0 = wk << 5;
+            #pragma unroll
+            for (int ks = 0; ks < 32; ks += 16) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                wmma::load_matrix_sync(fb, &sm.ab.B[wn * 16][ks0 + ks], 72);
+                #pragma unroll
+                for (int t = 0; t < MT; ++t) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+                    wmma::load_matrix_sync(fa, &sm.ab.A[t * 16][ks0 + ks], 72);
+                    if (per_k_promo) wmma::mma_sync(f_blk[t], fa, fb, f_blk[t]);
+                    else             wmma::mma_sync(f_tot[t], fa, fb, f_tot[t]);
+                }
+            }
+            __syncthreads();
+        }
+        if (per_k_promo) {
+            // Promote f_blk into f_tot with per-(n_blk, k_blk) scale * 256.0f
+            // Note: all 16 rows of wn*16..wn*16+15 lie in at most 2 blk_n blocks; store to sm.C, scale, reload!
+            #pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                wmma::store_matrix_sync(&sm.C[wk][t * 16][wn * 16], f_blk[t], 32, wmma::mem_row_major);
+            }
+            __syncthreads();
+            for (int idx = tid; idx < BM * 32; idx += 128) {
+                const int r = idx >> 5;
+                const int c = idx & 31;
+                const float sc = (n0 + c < N) ? (q_fp8_load_scale(scale_ptr, scale_scalar, scale_mode, n0 + c, kb, blk_n, n_kblk) * 256.0f) : 0.0f;
+                sm.C[0][r][c] = (sm.C[0][r][c] + sm.C[1][r][c]) * sc;
+            }
+            __syncthreads();
+            if (wk == 0) {
+                #pragma unroll
+                for (int t = 0; t < MT; ++t) {
+                    wmma::fragment<wmma::accumulator, 16, 16, 16, float> f_add;
+                    wmma::load_matrix_sync(f_add, &sm.C[0][t * 16][wn * 16], 32, wmma::mem_row_major);
+                    #pragma unroll
+                    for (int e = 0; e < f_tot[t].num_elements; ++e) f_tot[t].x[e] += f_add.x[e];
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (per_k_promo) {
+        if (wk == 0) {
+            #pragma unroll
+            for (int t = 0; t < MT; ++t) wmma::store_matrix_sync(&sm.C[0][t * 16][wn * 16], f_tot[t], 32, wmma::mem_row_major);
+        }
+        __syncthreads();
+        for (int idx = tid; idx < BM * 32; idx += 128) {
+            const int r = idx >> 5;
+            const int c = idx & 31;
+            if (m0 + r < M && n0 + c < N) {
+                q_epilogue_store<F32_OUT>(y_out, (size_t)(m0 + r) * (size_t)N + (size_t)(n0 + c), sm.C[0][r][c], out_scale, softcap);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int t = 0; t < MT; ++t) wmma::store_matrix_sync(&sm.C[wk][t * 16][wn * 16], f_tot[t], 32, wmma::mem_row_major);
+        __syncthreads();
+        for (int idx = tid; idx < BM * 32; idx += 128) {
+            const int r = idx >> 5;
+            const int c = idx & 31;
+            if (m0 + r < M && n0 + c < N) {
+                const float sc = q_fp8_load_scale(scale_ptr, scale_scalar, scale_mode, n0 + c, 0, blk_n, 1) * 256.0f;
+                const float v = (sm.C[0][r][c] + sm.C[1][r][c]) * sc;
+                q_epilogue_store<F32_OUT>(y_out, (size_t)(m0 + r) * (size_t)N + (size_t)(n0 + c), v, out_scale, softcap);
+            }
+        }
+    }
+}
+
+// ---- Tier-2 SM70 NVFP4 E2M1 (2^-4 x16 zero-loss FP16 shift, 0-scratch) ----
+template <bool F32_OUT>
+__global__ void __launch_bounds__(128, 4)
+sm70_q_nvfp4_gemv_kernel(
+    const __half* __restrict__ x_f16,
+    const uint8_t* __restrict__ w_u8,
+    const uint8_t* __restrict__ s8_e4m3,
+    float scale_2,
+    void* __restrict__ y_out,
+    int32_t M, int32_t N, int32_t K,
+    float out_scale, float softcap
+) {
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int32_t row = (int32_t)blockIdx.x * 4 + wid;
+    const int32_t m = (int32_t)blockIdx.y;
+    if (row >= N || m >= M) return;
+
+    const uint64_t l2_pol = lucy_l2_evict_first_policy();
+    const int32_t k16 = K >> 4;
+    const uint8_t* w_row = w_u8 + (size_t)row * (size_t)(K >> 1);
+    const uint8_t* s_row = s8_e4m3 + (size_t)row * (size_t)k16;
+    const __half* x_row = x_f16 + (size_t)m * (size_t)K;
+
+    float acc = 0.0f;
+    for (int32_t g = lane; g < k16; g += 32) {
+        const uint8_t s8 = __ldg(s_row + g);
+        const __half2 sc2 = q_fp8_e4m3_to_shift4_h2(s8);
+        const uint8_t* wp = w_row + (size_t)g * 8u;
+        uint32_t w0, w1;
+        if ((((uintptr_t)wp) & 7u) == 0u) {
+            uint2 u2 = lucy_ld_stream_v2_u32(reinterpret_cast<const uint2*>(wp), l2_pol);
+            w0 = u2.x; w1 = u2.y;
+        } else {
+            w0 = q_load_u32_safe(wp);
+            w1 = q_load_u32_safe(wp + 4);
+        }
+        __half2 h0, h1, h2, h3, h4, h5, h6, h7;
+        q_mxfp4x4_e2m1_to_h2x2(w0 & 0xFFFFu, h0, h1);
+        q_mxfp4x4_e2m1_to_h2x2(w0 >> 16,     h2, h3);
+        q_mxfp4x4_e2m1_to_h2x2(w1 & 0xFFFFu, h4, h5);
+        q_mxfp4x4_e2m1_to_h2x2(w1 >> 16,     h6, h7);
+        const __half* xp_h = x_row + (size_t)g * 16u;
+        const bool x_al4 = (((uintptr_t)xp_h) & 3u) == 0u;
+        const __half2 w0s = __hmul2(h0, sc2), w1s = __hmul2(h1, sc2);
+        const __half2 w2s = __hmul2(h2, sc2), w3s = __hmul2(h3, sc2);
+        const __half2 w4s = __hmul2(h4, sc2), w5s = __hmul2(h5, sc2);
+        const __half2 w6s = __hmul2(h6, sc2), w7s = __hmul2(h7, sc2);
+        const __half2 hs[8] = {w0s, w1s, w2s, w3s, w4s, w5s, w6s, w7s};
+        if (x_al4) {
+            const __half2* xp = reinterpret_cast<const __half2*>(xp_h);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float2 wf = __half22float2(hs[j]);
+                float2 xf = __half22float2(__ldg(xp + j));
+                acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float2 wf = __half22float2(hs[j]);
+                acc = fmaf(wf.x, __half2float(__ldg(xp_h + 2 * j)),
+                      fmaf(wf.y, __half2float(__ldg(xp_h + 2 * j + 1)), acc));
+            }
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    if (lane == 0) {
+        q_epilogue_store<F32_OUT>(y_out, (size_t)m * (size_t)N + (size_t)row, acc * (scale_2 * 16.0f), out_scale, softcap);
+    }
+}
+
+template <int BM, bool F32_OUT>
+__global__ void __launch_bounds__(128, 2)
+sm70_q_nvfp4_wmma_kernel(
+    const __half* __restrict__ x_f16,
+    const uint8_t* __restrict__ w_u8,
+    const uint8_t* __restrict__ s8_e4m3,
+    float scale_2,
+    void* __restrict__ y_out,
+    int32_t M, int32_t N, int32_t K,
+    float out_scale, float softcap
+) {
+    using namespace nvcuda;
+    const int32_t n0 = (int32_t)blockIdx.x * 32;
+    const int32_t m0 = (int32_t)blockIdx.y * BM;
+    if (m0 >= M || n0 >= N) return;
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int wn = wid & 1;
+    const int wk = wid >> 1;
+    constexpr int MT = BM / 16;
+    const int32_t k16 = K >> 4;
+    const int32_t k_half = K >> 1;
+    const uint64_t l2_pol = lucy_l2_evict_first_policy();
+
+    __shared__ __align__(32) union {
+        struct {
+            __half A[BM][72];
+            __half B[32][72];
+        } ab;
+        float C[2][BM][32];
+    } sm;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> fc[MT];
+    #pragma unroll
+    for (int t = 0; t < MT; ++t) wmma::fill_fragment(fc[t], 0.0f);
+
+    for (int32_t k0 = 0; k0 < K; k0 += 64) {
+        for (int idx = tid; idx < BM * 8; idx += 128) {
+            const int r = idx >> 3;
+            const int c8 = (idx & 7) << 3;
+            uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+            if (m0 + r < M && k0 + c8 < K) {
+                xv = __ldg(reinterpret_cast<const uint4*>(x_f16 + (size_t)(m0 + r) * (size_t)K + (size_t)(k0 + c8)));
+            }
+            *reinterpret_cast<uint4*>(&sm.ab.A[r][c8]) = xv;
+        }
+        for (int idx = tid; idx < 32 * 8; idx += 128) {
+            const int r = idx >> 3;
+            const int c8 = (idx & 7) << 3;
+            uint4 bv = make_uint4(0u, 0u, 0u, 0u);
+            if (n0 + r < N && k0 + c8 < K) {
+                const uint8_t s8 = __ldg(s8_e4m3 + (size_t)(n0 + r) * (size_t)k16 + (size_t)((k0 + c8) >> 4));
+                const __half2 sc2 = q_fp8_e4m3_to_shift4_h2(s8);
+                const uint32_t word = lucy_ld_stream_u32(reinterpret_cast<const uint32_t*>(w_u8 + (size_t)(n0 + r) * (size_t)k_half + (size_t)((k0 + c8) >> 1)), l2_pol);
+                __half2 h01, h23, h45, h67;
+                q_mxfp4x4_e2m1_to_h2x2(word & 0xFFFFu, h01, h23);
+                q_mxfp4x4_e2m1_to_h2x2(word >> 16,     h45, h67);
+                h01 = __hmul2(h01, sc2); h23 = __hmul2(h23, sc2);
+                h45 = __hmul2(h45, sc2); h67 = __hmul2(h67, sc2);
+                bv = make_uint4(
+                    *reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23),
+                    *reinterpret_cast<const uint32_t*>(&h45), *reinterpret_cast<const uint32_t*>(&h67));
+            }
+            *reinterpret_cast<uint4*>(&sm.ab.B[r][c8]) = bv;
+        }
+        __syncthreads();
+        const int ks0 = wk << 5;
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fb, &sm.ab.B[wn * 16][ks0 + ks], 72);
+            #pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+                wmma::load_matrix_sync(fa, &sm.ab.A[t * 16][ks0 + ks], 72);
+                wmma::mma_sync(fc[t], fa, fb, fc[t]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int t = 0; t < MT; ++t) wmma::store_matrix_sync(&sm.C[wk][t * 16][wn * 16], fc[t], 32, wmma::mem_row_major);
+    __syncthreads();
+    const float epi_sc = scale_2 * 16.0f;
+    for (int idx = tid; idx < BM * 32; idx += 128) {
+        const int r = idx >> 5;
+        const int c = idx & 31;
+        if (m0 + r < M && n0 + c < N) {
+            const float v = (sm.C[0][r][c] + sm.C[1][r][c]) * epi_sc;
+            q_epilogue_store<F32_OUT>(y_out, (size_t)(m0 + r) * (size_t)N + (size_t)(n0 + c), v, out_scale, softcap);
+        }
+    }
+}
+
+// ---- Tier-2 SM70 Grouped FP8 Block MoE WMMA16 (M_tile=16, lucy_q_moe_grp16_t) ----
+__global__ void __launch_bounds__(128, 2)
+sm70_q_moe_fp8_block_wmma_kernel(
+    const __half* __restrict__ x_f16,
+    const uint8_t* __restrict__ w_fp8,
+    const void* __restrict__ scale_ptr,
+    int32_t scale_mode,
+    const lucy_q_moe_grp16_t* __restrict__ groups,
+    const int32_t* __restrict__ d_num_groups,
+    __half* __restrict__ y_f16,
+    int32_t N, int32_t K, int32_t blk_n, int32_t blk_k, int32_t max_groups
+) {
+    using namespace nvcuda;
+    int32_t num_groups = *d_num_groups;
+    if (num_groups <= 0) return;
+    if (num_groups > max_groups) num_groups = max_groups;
+    const int32_t n0 = (int32_t)blockIdx.x * 32;
+    if (n0 >= N) return;
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int wn = wid & 1;
+    const int wk = wid >> 1;
+    const int32_t n_kblk = (scale_mode >= 2 && blk_k > 0) ? ((K + blk_k - 1) / blk_k) : 1;
+    const int32_t n_nblk = (scale_mode >= 2 && blk_n > 0) ? ((N + blk_n - 1) / blk_n) : N;
+    const int32_t k_step = (scale_mode >= 2 && blk_k > 0) ? blk_k : K;
+    const bool per_k_promo = (scale_mode >= 2 && blk_k > 0);
+    const uint64_t l2_pol = lucy_l2_evict_first_policy();
+
+    __shared__ lucy_q_moe_grp16_t sh_grp;
+    __shared__ __align__(32) union {
+        struct {
+            __half A[16][72];
+            __half B[32][72];
+        } ab;
+        float C[2][16][32];
+    } sm;
+
+    for (int32_t gidx = (int32_t)blockIdx.y; gidx < num_groups; gidx += (int32_t)gridDim.y) {
+        if (tid == 0) sh_grp = groups[gidx];
+        __syncthreads();
+        const int32_t cnt = (sh_grp.count < 0) ? 0 : ((sh_grp.count > 16) ? 16 : sh_grp.count);
+        if (cnt == 0 || sh_grp.le < 0) { __syncthreads(); continue; }
+        const size_t e_w_base = (size_t)sh_grp.le * (size_t)N * (size_t)K;
+        const void* e_sc_ptr = scale_ptr;
+        if (scale_ptr) {
+            if (scale_mode == 1) e_sc_ptr = static_cast<const float*>(scale_ptr) + (size_t)sh_grp.le * (size_t)N;
+            else if (scale_mode == 2) e_sc_ptr = static_cast<const float*>(scale_ptr) + (size_t)sh_grp.le * (size_t)n_nblk * (size_t)n_kblk;
+            else if (scale_mode == 3) e_sc_ptr = static_cast<const uint8_t*>(scale_ptr) + (size_t)sh_grp.le * (size_t)n_nblk * (size_t)n_kblk;
+        }
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> f_tot;
+        wmma::fill_fragment(f_tot, 0.0f);
+
+        for (int32_t kb = 0; kb < (per_k_promo ? n_kblk : 1); ++kb) {
+            const int32_t kb_start = per_k_promo ? (kb * k_step) : 0;
+            const int32_t kb_end = per_k_promo ? ((kb_start + k_step < K) ? (kb_start + k_step) : K) : K;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> f_blk;
+            if (per_k_promo) wmma::fill_fragment(f_blk, 0.0f);
+            for (int32_t k0 = kb_start; k0 < kb_end; k0 += 64) {
+                const int32_t k_lim = (k0 + 64 < kb_end) ? (k0 + 64) : kb_end;
+                {
+                    const int r = tid >> 3;
+                    const int c8 = (tid & 7) << 3;
+                    uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+                    if (r < cnt && k0 + c8 < k_lim) {
+                        const __half* xp = x_f16 + (size_t)sh_grp.tok[r] * (size_t)K + (size_t)(k0 + c8);
+                        if (k0 + c8 + 8 <= k_lim && ((((uintptr_t)xp) & 15u) == 0u)) {
+                            xv = __ldg(reinterpret_cast<const uint4*>(xp));
+                        } else {
+                            __half tmp[8] = {0,0,0,0,0,0,0,0};
+                            for (int j = 0; j < 8; ++j) if (k0 + c8 + j < k_lim) tmp[j] = __ldg(xp + j);
+                            xv = *reinterpret_cast<const uint4*>(tmp);
+                        }
+                    }
+                    *reinterpret_cast<uint4*>(&sm.ab.A[r][c8]) = xv;
+                }
+                for (int it = 0; it < 2; ++it) {
+                    const int idx = tid + it * 128;
+                    const int r = idx >> 3;
+                    const int c8 = (idx & 7) << 3;
+                    uint4 bv = make_uint4(0u, 0u, 0u, 0u);
+                    if (n0 + r < N && k0 + c8 < k_lim) {
+                        const uint8_t* wp = w_fp8 + e_w_base + (size_t)(n0 + r) * (size_t)K + (size_t)(k0 + c8);
+                        uint32_t w0 = 0u, w1 = 0u;
+                        if (k0 + c8 + 8 <= k_lim && ((((uintptr_t)wp) & 7u) == 0u)) {
+                            uint2 u2 = lucy_ld_stream_v2_u32(reinterpret_cast<const uint2*>(wp), l2_pol);
+                            w0 = u2.x; w1 = u2.y;
+                        } else {
+                            uint8_t tb[8] = {0,0,0,0,0,0,0,0};
+                            for (int j = 0; j < 8; ++j) if (k0 + c8 + j < k_lim) tb[j] = __ldg(wp + j);
+                            w0 = *reinterpret_cast<const uint32_t*>(tb);
+                            w1 = *reinterpret_cast<const uint32_t*>(tb + 4);
+                        }
+                        __half2 h01, h23, h45, h67;
+                        q_fp8x4_e4m3_to_biased_h2x2(w0, h01, h23);
+                        q_fp8x4_e4m3_to_biased_h2x2(w1, h45, h67);
+                        bv = make_uint4(
+                            *reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23),
+                            *reinterpret_cast<const uint32_t*>(&h45), *reinterpret_cast<const uint32_t*>(&h67));
+                    }
+                    *reinterpret_cast<uint4*>(&sm.ab.B[r][c8]) = bv;
+                }
+                __syncthreads();
+                const int ks0 = wk << 5;
+                #pragma unroll
+                for (int ks = 0; ks < 32; ks += 16) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                    wmma::load_matrix_sync(fa, &sm.ab.A[0][ks0 + ks], 72);
+                    wmma::load_matrix_sync(fb, &sm.ab.B[wn * 16][ks0 + ks], 72);
+                    if (per_k_promo) wmma::mma_sync(f_blk, fa, fb, f_blk);
+                    else             wmma::mma_sync(f_tot, fa, fb, f_tot);
+                }
+                __syncthreads();
+            }
+            if (per_k_promo) {
+                wmma::store_matrix_sync(&sm.C[wk][0][wn * 16], f_blk, 32, wmma::mem_row_major);
+                __syncthreads();
+                for (int idx = tid; idx < 16 * 32; idx += 128) {
+                    const int r = idx >> 5;
+                    const int c = idx & 31;
+                    const float sc = (n0 + c < N) ? (q_fp8_load_scale(e_sc_ptr, 1.0f, scale_mode, n0 + c, kb, blk_n, n_kblk) * 256.0f) : 0.0f;
+                    sm.C[0][r][c] = (sm.C[0][r][c] + sm.C[1][r][c]) * sc;
+                }
+                __syncthreads();
+                if (wk == 0) {
+                    wmma::fragment<wmma::accumulator, 16, 16, 16, float> f_add;
+                    wmma::load_matrix_sync(f_add, &sm.C[0][0][wn * 16], 32, wmma::mem_row_major);
+                    #pragma unroll
+                    for (int e = 0; e < f_tot.num_elements; ++e) f_tot.x[e] += f_add.x[e];
+                }
+                __syncthreads();
+            }
+        }
+        if (per_k_promo) {
+            if (wk == 0) wmma::store_matrix_sync(&sm.C[0][0][wn * 16], f_tot, 32, wmma::mem_row_major);
+            __syncthreads();
+            for (int idx = tid; idx < 16 * 32; idx += 128) {
+                const int r = idx >> 5;
+                const int c = idx & 31;
+                if (r < cnt && n0 + c < N) {
+                    y_f16[(size_t)sh_grp.slot[r] * (size_t)N + (size_t)(n0 + c)] = __float2half(sm.C[0][r][c]);
+                }
+            }
+        } else {
+            wmma::store_matrix_sync(&sm.C[wk][0][wn * 16], f_tot, 32, wmma::mem_row_major);
+            __syncthreads();
+            for (int idx = tid; idx < 16 * 32; idx += 128) {
+                const int r = idx >> 5;
+                const int c = idx & 31;
+                if (r < cnt && n0 + c < N) {
+                    const float sc = q_fp8_load_scale(e_sc_ptr, 1.0f, scale_mode, n0 + c, 0, blk_n, 1) * 256.0f;
+                    y_f16[(size_t)sh_grp.slot[r] * (size_t)N + (size_t)(n0 + c)] = __float2half((sm.C[0][r][c] + sm.C[1][r][c]) * sc);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 #endif // !LUCY_NO_WMMA

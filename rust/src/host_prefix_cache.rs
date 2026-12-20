@@ -18,7 +18,7 @@ pub const GDN_NUM_LAYERS: usize = 36;
 pub const GDN_CONV_BYTES_PER_LAYER: usize = 3 * 2560 * 2; // 15,360 B
 pub const GDN_REC_BYTES_PER_LAYER: usize = 12 * 128 * 128 * 4; // 786,432 B
 pub const GQA_NUM_LAYERS: usize = 12;
-pub const KV_PAGE_SIZE: usize = 64;
+pub use crate::runtime::paged_kv::{KvPagePool, KvPoolMetrics, KV_PAGE_SIZE};
 pub const GQA_KV_BYTES_PER_TOKEN_PER_LAYER: usize = 1 * 256; // 256 B (INT8)
 pub const GQA_SCALE_BYTES_PER_TOKEN_PER_LAYER: usize = 1 * 2; // 2 B (FP16 scale)
 pub const TP_RANKS: usize = 4;
@@ -795,94 +795,7 @@ impl HostPrefixIndex {
 }
 
 
-/// Paged INT8 KV 캐시 메트릭 (`/health` 노출용).
-#[derive(Debug)]
-pub struct KvPoolMetrics {
-    pub pages_total: usize,
-    pub pages_used: AtomicUsize,
-    pub tokens_capacity: usize,
-}
-
-impl KvPoolMetrics {
-    pub fn new(pages_total: usize) -> Arc<Self> {
-        Arc::new(Self {
-            pages_total,
-            pages_used: AtomicUsize::new(0),
-            tokens_capacity: pages_total * KV_PAGE_SIZE,
-        })
-    }
-}
-
-/// Rank 0 전용 동적 Paged KV 물리 페이지 할당기 (12개 GQA 층 공용).
-pub struct KvPagePool {
-    max_pages_per_slot: usize,
-    total_pages: usize,
-    free_list: Vec<i32>,
-    slot_pages: Vec<Vec<i32>>,
-}
-
-impl KvPagePool {
-    pub fn new(max_slots: usize, max_pages_per_slot: usize, total_pages: usize) -> Self {
-        let mut free_list = Vec::with_capacity(total_pages);
-        for p in (0..total_pages).rev() {
-            free_list.push(p as i32);
-        }
-        Self {
-            max_pages_per_slot,
-            total_pages,
-            free_list,
-            slot_pages: (0..max_slots).map(|_| Vec::new()).collect(),
-        }
-    }
-
-    pub fn total_pages(&self) -> usize { self.total_pages }
-    pub fn free_pages(&self) -> usize { self.free_list.len() }
-    pub fn used_pages(&self) -> usize { self.total_pages - self.free_list.len() }
-
-    pub fn can_admit(&self, needed_tokens: usize) -> bool {
-        let need = (needed_tokens + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
-        need <= self.max_pages_per_slot && self.free_list.len() >= need
-    }
-
-    /// 슬롯에 `needed_tokens`를 수용할 수 있도록 부족한 페이지만 동적 할당한다.
-    /// 새 페이지가 할당되었으면 Ok(true), 이미 충분했으면 Ok(false), 풀 부족이면 Err(()).
-    pub fn ensure_pages(&mut self, slot: usize, needed_tokens: usize, flat_pt: &mut [i32]) -> Result<bool, ()> {
-        let need = (needed_tokens + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
-        if need > self.max_pages_per_slot {
-            return Err(());
-        }
-        let cur = self.slot_pages[slot].len();
-        if need <= cur {
-            return Ok(false);
-        }
-        let add = need - cur;
-        if self.free_list.len() < add {
-            return Err(());
-        }
-        let base_off = slot * self.max_pages_per_slot;
-        for i in 0..add {
-            let phys = self.free_list.pop().unwrap();
-            self.slot_pages[slot].push(phys);
-            flat_pt[base_off + cur + i] = phys;
-        }
-        Ok(true)
-    }
-
-    pub fn free_slot(&mut self, slot: usize, flat_pt: &mut [i32]) -> bool {
-        if self.slot_pages[slot].is_empty() {
-            return false;
-        }
-        let base_off = slot * self.max_pages_per_slot;
-        let n = self.slot_pages[slot].len();
-        for i in 0..n {
-            flat_pt[base_off + i] = -1;
-        }
-        while let Some(phys) = self.slot_pages[slot].pop() {
-            self.free_list.push(phys);
-        }
-        true
-    }
-}
+// KvPoolMetrics and KvPagePool promoted to crate::runtime::paged_kv (Report #113) and re-exported above.
 
 #[cfg(test)]
 mod tests {

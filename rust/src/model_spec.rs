@@ -154,6 +154,61 @@ impl ModelSpec {
         }
     }
 
+    /// 5) Mistral 5 95B TP4 (MXFP4 LatentMoE + 32L GDP + 8L DSA + 30L Pixtral Vision + MTP-3)
+    pub fn mistral5_95b_tp4() -> Self {
+        Self {
+            id: "mistral5-95b".into(),
+            display_name: "Mistral 5 95B TP4 (MXFP4 + 32L GDP + 8L DSA + Pixtral Vision + MTP-3)".into(),
+            weight_path: "./models/mistral-5-95b".into(),
+            tp_size: 4,
+            islands_required: 1,
+            quant: V100Quant::Nvfp4,
+            kv_fp8: false,
+            attention: AttentionKind::HybridGdnLinear,
+            is_moe: true,
+            num_layers: 40,
+            hidden_size: 3072,
+            num_heads: 32,
+            num_kv_heads: 1,
+            head_dim: 256,
+            max_model_len: 262144,
+            max_num_seqs_per_island: 64,
+            speculative: SpeculativeMode::Mtp {
+                k_spec: 3,
+                relax: RelaxConfig::strict(),
+            },
+            lut_path_template: None,
+        }
+    }
+
+    /// 6) Muse-Glimmer-1.5-30B (Int4Affine FQ4 + 39L SWA-2048 + 13L Global MQA + 50L ViT + DFlash-2)
+    pub fn muse_glimmer_30b() -> Self {
+        Self {
+            id: "muse-glimmer-30b".into(),
+            display_name: "Muse-Glimmer-1.5-30B (Int4Affine FQ4 + 39L SWA + 13L Global + 50L ViT + DFlash-2)".into(),
+            weight_path: "./models/muse-glimmer-1.5-30b".into(),
+            tp_size: 4,
+            islands_required: 1,
+            quant: V100Quant::AwqInt4G32,
+            kv_fp8: false,
+            attention: AttentionKind::StandardGqa,
+            is_moe: false,
+            num_layers: 52,
+            hidden_size: 6656,
+            num_heads: 32,
+            num_kv_heads: 2,
+            head_dim: 128,
+            max_model_len: 131072,
+            max_num_seqs_per_island: 64,
+            speculative: SpeculativeMode::DFlash2 {
+                k_spec: 15,
+                ngram_assist: false,
+                relax: RelaxConfig::strict(),
+            },
+            lut_path_template: None,
+        }
+    }
+
     /// 모델이 공용 CUDA 커널 6종 중 어떤 블록을 쓰는지 자동 매핑.
     pub fn required_kernel_blocks(&self) -> Vec<&'static str> {
         let mut blocks = vec![
@@ -183,6 +238,8 @@ impl ModelRegistry {
         reg.register(ModelSpec::qwen38_27b_batch64());
         reg.register(ModelSpec::qwen_next_flash_relaxed());
         reg.register(ModelSpec::deepseek_v41_flash());
+        reg.register(ModelSpec::mistral5_95b_tp4());
+        reg.register(ModelSpec::muse_glimmer_30b());
         reg
     }
 

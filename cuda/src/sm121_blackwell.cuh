@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <atomic>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -16,30 +17,32 @@ static inline bool lucy_is_sm100_plus() {
 #elif defined(LUCY_TARGET_SM121) || defined(LUCY_TARGET_SM120) || defined(LUCY_TARGET_SM100)
     return true;
 #else
-    static int s_cc_major[16] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    static std::atomic<int> s_cc_major_p1[16];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    int m = s_cc_major[dev];
-    if (m < 0) {
+    int enc = s_cc_major_p1[dev].load(std::memory_order_relaxed);
+    if (enc == 0) {
         int maj = 0;
-        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
-            m = maj;
-            s_cc_major[dev] = m;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 0) {
+            enc = maj + 1;
         } else {
-            m = 0;
+            enc = 1;
         }
+        s_cc_major_p1[dev].store(enc, std::memory_order_relaxed);
     }
-    return m >= 10;
+    return (enc - 1) >= 10;
 #endif
 }
 
 static inline bool lucy_sm121_m8_use_gemv() {
-    static int s_mode = -1;
-    if (s_mode < 0) {
+    static std::atomic<int> s_mode_p1;
+    int enc = s_mode_p1.load(std::memory_order_relaxed);
+    if (enc == 0) {
         const char* env = getenv("LUCY_SM121_M8_GEMV");
-        s_mode = (env && env[0] == '1') ? 1 : 0;
+        enc = (env && env[0] == '1') ? 2 : 1;
+        s_mode_p1.store(enc, std::memory_order_relaxed);
     }
-    return s_mode != 0;
+    return enc == 2;
 }
 
 /* ---- Blackwell PTX streaming loads (L1 bypass + L2 evict_first) ---- */
@@ -66,12 +69,14 @@ __device__ __forceinline__ uint32_t lucy_ld_w_u32(const uint32_t* p) {
     return v;
 }
 
-__device__ __forceinline__ uint4 lucy_ld_w_u4(const uint4* p) {
-    uint64_t pol = lucy_sm121_evict_first_policy();
+__device__ __forceinline__ uint4 lucy_ld_w_u4_pol(const uint4* p, uint64_t pol) {
     uint4 v;
     asm("ld.global.L1::no_allocate.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(pol));
     return v;
+}
+__device__ __forceinline__ uint4 lucy_ld_w_u4(const uint4* p) {
+    return lucy_ld_w_u4_pol(p, lucy_sm121_evict_first_policy());
 }
 
 /* 256-bit (32-byte) global streaming load: 1 instruction = 1,024 B/warp.
@@ -83,25 +88,37 @@ __device__ __forceinline__ void lucy_ld_w_u8(const void* p, uint4& lo, uint4& hi
         : "l"(p));
 }
 
-/* Blackwell native FP4 (E2M1x2) -> FP16x2 hardware conversion.
- * Low nibble [3:0] -> low fp16, high nibble [7:4] -> high fp16. */
-__device__ __forceinline__ __half2 lucy_sm121_e2m1x2_to_h2(uint32_t packed_byte) {
-    uint16_t b = (uint16_t)(packed_byte & 0xFFu);
-    uint32_t h2_u32;
-    asm("{ .reg .b8 _lo, _hi; mov.b16 {_lo, _hi}, %1; cvt.rn.f16x2.e2m1x2 %0, _lo; }"
-        : "=r"(h2_u32) : "h"(b));
-    return *reinterpret_cast<const __half2*>(&h2_u32);
-}
 #else
 __device__ __forceinline__ uint16_t lucy_ld_w_u16(const uint16_t* p) { return __ldg(p); }
 __device__ __forceinline__ uint32_t lucy_ld_w_u32(const uint32_t* p) { return __ldg(p); }
+__device__ __forceinline__ uint4 lucy_ld_w_u4_pol(const uint4* p, uint64_t) { return __ldg(p); }
 __device__ __forceinline__ uint4 lucy_ld_w_u4(const uint4* p) { return __ldg(p); }
+__device__ __forceinline__ uint64_t lucy_sm121_evict_first_policy() { return 0ull; }
 __device__ __forceinline__ void lucy_ld_w_u8(const void* p, uint4& lo, uint4& hi) {
     const uint4* q = reinterpret_cast<const uint4*>(p);
     lo = __ldg(&q[0]);
     hi = __ldg(&q[1]);
 }
 #endif
+
+/* Blackwell native FP4 (E2M1x2) -> FP16x2 hardware conversion (sm_100a/120a/121a/f),
+ * with bit-exact FP16 LUT fallback for portable compute_121 PTX and older SM targets. */
+__device__ __forceinline__ __half2 lucy_sm121_e2m1x2_to_h2(uint32_t packed_byte) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000)
+    uint16_t b = (uint16_t)(packed_byte & 0xFFu);
+    uint32_t h2_u32;
+    asm("{ .reg .b8 _lo, _hi; mov.b16 {_lo, _hi}, %1; cvt.rn.f16x2.e2m1x2 %0, _lo; }"
+        : "=r"(h2_u32) : "h"(b));
+    return *reinterpret_cast<const __half2*>(&h2_u32);
+#else
+    static constexpr uint16_t kE2M1F16[16] = {
+        0x0000u, 0x3800u, 0x3C00u, 0x3E00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u,
+        0x8000u, 0xB800u, 0xBC00u, 0xBE00u, 0xC000u, 0xC200u, 0xC400u, 0xC600u
+    };
+    uint32_t h2_u32 = (uint32_t)kE2M1F16[packed_byte & 0xFu] | ((uint32_t)kE2M1F16[(packed_byte >> 4) & 0xFu] << 16);
+    return *reinterpret_cast<const __half2*>(&h2_u32);
+#endif
+}
 
 /* Self-contained fast INT8x4 -> FP16x2 pair unpack (bit-exact for -128..127). */
 __device__ __forceinline__ void lucy_sm121_i8x4_to_h2x2(uint32_t u4, __half2& h01, __half2& h23) {
@@ -526,14 +543,15 @@ sm121_v15_w8a16_sh_down_gate_add_128b_m1_r4_kernel(
     const uint4* r2 = v2 ? reinterpret_cast<const uint4*>(w_i8 + (size_t)(n0 + 2) * K) : r0;
     const uint4* r3 = v3 ? reinterpret_cast<const uint4*>(w_i8 + (size_t)(n0 + 3) * K) : r0;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    const uint64_t _l2p = lucy_sm121_evict_first_policy();
     for (int32_t i = lane; i < k16; i += 32) {
-        uint4 w0 = lucy_ld_w_u4(&r0[i]);
-        uint4 w1 = v1 ? lucy_ld_w_u4(&r1[i]) : make_uint4(0,0,0,0);
+        uint4 w0 = lucy_ld_w_u4_pol(&r0[i], _l2p);
+        uint4 w1 = v1 ? lucy_ld_w_u4_pol(&r1[i], _l2p) : make_uint4(0,0,0,0);
         const uint4* xp = reinterpret_cast<const uint4*>(sh_g) + (i << 1);
         uint4 xv0 = __ldg(&xp[0]), xv1 = __ldg(&xp[1]);
-        uint4 w2 = v2 ? lucy_ld_w_u4(&r2[i]) : make_uint4(0,0,0,0);
+        uint4 w2 = v2 ? lucy_ld_w_u4_pol(&r2[i], _l2p) : make_uint4(0,0,0,0);
         a0 = lucy_sm121_dot16(w0, xv0, xv1, a0);
-        uint4 w3 = v3 ? lucy_ld_w_u4(&r3[i]) : make_uint4(0,0,0,0);
+        uint4 w3 = v3 ? lucy_ld_w_u4_pol(&r3[i], _l2p) : make_uint4(0,0,0,0);
         if (v1) a1 = lucy_sm121_dot16(w1, xv0, xv1, a1);
         if (v2) a2 = lucy_sm121_dot16(w2, xv0, xv1, a2);
         if (v3) a3 = lucy_sm121_dot16(w3, xv0, xv1, a3);
@@ -633,8 +651,9 @@ sm121_w8a16_shared_gu_swiglu_gs_256b_kernel(
         float acc[TM];
         #pragma unroll
         for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+        const uint64_t _l2p2 = lucy_sm121_evict_first_policy();
         for (int32_t i = tid; i < k8; i += 128) {
-            uint4 wv = lucy_ld_w_u4(&gw[i]);
+            uint4 wv = lucy_ld_w_u4_pol(&gw[i], _l2p2);
             const __half2* wh = reinterpret_cast<const __half2*>(&wv);
             float2 fw[4];
             #pragma unroll

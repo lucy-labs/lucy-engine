@@ -58,6 +58,7 @@ __device__ __forceinline__ void ds41_fp4x4_e2m1_to_h2x2_ptx(
 }
 
 __device__ __forceinline__ uint8_t ds41_fp4_e2m1_quant(float x) {
+    if (!(x == x)) return 0u;
     uint8_t sign = (x < 0.0f) ? 8u : 0u;
     float a = fabsf(x);
     uint8_t mag;

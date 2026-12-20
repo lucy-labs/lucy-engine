@@ -36,15 +36,26 @@ const DATASET_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
 pub type NemoVisionMode = crate::vision_runtime::VisionTierMode;
 
 pub fn nemo_vision_mode_from_env() -> NemoVisionMode {
-    crate::vision_runtime::parse_vision_tier_env("LUCY_NEMO_VISION_MODE")
+    for key in ["LUCY_NEMOCHONK_VISION_MODE", "LUCY_NEMOCHONK_VISION", "LUCY_NEMO_VISION_MODE"] {
+        if std::env::var_os(key).is_some() {
+            let parsed = crate::vision_runtime::parse_vision_tier_env(key);
+            if parsed != NemoVisionMode::Auto {
+                return parsed;
+            }
+        }
+    }
+    NemoVisionMode::Auto
 }
 
 pub fn nemo_vision_max_size_from_env() -> usize {
-    std::env::var("LUCY_NEMO_VISION_MAX_SIZE")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|v| v.clamp(224, 1540))
-        .unwrap_or(1540)
+    for key in ["LUCY_NEMOCHONK_VISION_MAX_SIZE", "LUCY_NEMO_VISION_MAX_SIZE"] {
+        if let Ok(v) = std::env::var(key) {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                return n.clamp(224, 1540);
+            }
+        }
+    }
+    1540
 }
 
 /// Exact port of `mistral_common.tokens.tokenizers.image.ImageEncoder._image_to_num_tokens`.

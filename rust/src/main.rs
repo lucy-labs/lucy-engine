@@ -34,6 +34,8 @@ fn main() {
         println!("      --kv-gb <auto|f64>  --prefix-ram-gb <auto|u64>  --prefix-disk <dir>");
         println!("      --fitq-dir <dir>    --lvq <file.lvq>  --drafter <auto|off|dir>  --mtp-k <N>");
         println!("      --simulate-gpu <spec>         Offline planning (e.g. 1x16:6.0:pcie, 2x32:7.0:nvlink)");
+        println!("  lucy-engine bench [--url <http://...>] [--model <m>] [-c 1,4] [--selftest]");
+        println!("      Reproducible benchmark harness (tok/s, TTFT, ITL P50/P95/P99, VRAM, Watts, J/tok, KL/dPPL).");
         println!("  lucy-engine --check-env           Audit LUCY_* env vars and flag typos");
         println!();
         println!("Direct Serving Modes (100% backward compatible):");
@@ -73,6 +75,16 @@ fn main() {
             .and_then(|rest| rest.iter().position(|a| a == "--simulate-gpu").and_then(|i| rest.get(i + 1)))
             .map(|s| s.as_str());
         match lucy_engine::config::run_doctor_report(sim) {
+            Ok(report) => print!("{}", report),
+            Err(e) => {
+                eprintln!("ERR: {}", e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(pos) = cli_args.iter().position(|a| a == "bench" || a == "--bench") {
+        match lucy_engine::bench_harness::run_bench_cli(&cli_args[pos + 1..]) {
             Ok(report) => print!("{}", report),
             Err(e) => {
                 eprintln!("ERR: {}", e);

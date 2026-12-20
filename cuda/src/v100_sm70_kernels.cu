@@ -1435,6 +1435,7 @@ __device__ __forceinline__ float reg_fp4_e2m1(uint32_t nib) {
 }
 
 __device__ __forceinline__ float reg_fp8_e4m3(uint32_t b) {
+    if ((b & 0x7Fu) == 0x7Fu) return 0.0f;
     uint32_t sign = (b & 0x80u) << 24;
     uint32_t exp  = (b >> 3) & 0x0Fu;
     uint32_t mant = b & 0x07u;
@@ -2043,25 +2044,23 @@ v100_status_t v100_sm70_fp8_batch_linear_f16(
         sm70_dequant_fp8_to_f16_kernel<<<(total_u4 + 255) / 256, 256, 0, st>>>(w_fp8, w_scale, (__half2*)w_f16_scratch, total_pairs);
         return (run_cublas_f16_tc(x_f16, w_f16_scratch, y_f16, M, N, K, cuda_stream) == CUBLAS_STATUS_SUCCESS) ? V100_OK : V100_ERR_CUDA;
     }
+#ifndef LUCY_NO_WMMA
     if (M <= 16) {
         dim3 grid((N + 31) / 32, (M + 15) / 16);
-#ifndef LUCY_NO_WMMA
         sm70_fp8_e4m3_wmma_tc_kernel<16><<<grid, 64, 0, st>>>(
             (const __half*)x_f16, w_fp8, w_scale, (__half*)y_f16, M, N, K);
-#endif
     } else if (M <= 32) {
         dim3 grid((N + 31) / 32, (M + 31) / 32);
-#ifndef LUCY_NO_WMMA
         sm70_fp8_e4m3_wmma_tc_kernel<32><<<grid, 128, 0, st>>>(
             (const __half*)x_f16, w_fp8, w_scale, (__half*)y_f16, M, N, K);
-#endif
     } else {
         dim3 grid((N + 31) / 32, (M + 63) / 64);
-#ifndef LUCY_NO_WMMA
         sm70_fp8_e4m3_wmma_tc_kernel<64><<<grid, 256, 0, st>>>(
             (const __half*)x_f16, w_fp8, w_scale, (__half*)y_f16, M, N, K);
-#endif
     }
+#else
+    return v100_sm70_q_linear_fp8_f16(x_f16, w_fp8, nullptr, w_scale, 0, 0, 0, y_f16, nullptr, 0, M, N, K, cuda_stream);
+#endif
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
 
@@ -2079,25 +2078,23 @@ v100_status_t v100_sm70_nvfp4_f8scale_batch_linear_f16(
         sm70_dequant_nvfp4_f8scale_to_f16_kernel<<<dq_grid, 128, 0, st>>>((const uint32_t*)w_u8, w_scale_f8, w_scale_2, (__half2*)w_f16_scratch, N, K);
         return (run_cublas_f16_tc(x_f16, w_f16_scratch, y_f16, M, N, K, cuda_stream) == CUBLAS_STATUS_SUCCESS) ? V100_OK : V100_ERR_CUDA;
     }
+#ifndef LUCY_NO_WMMA
     if (M <= 16) {
         dim3 grid((N + 31) / 32, (M + 15) / 16);
-#ifndef LUCY_NO_WMMA
         sm70_nvfp4_f8scale_wmma_tc_kernel<16><<<grid, 64, 0, st>>>(
             (const __half*)x_f16, (const uint32_t*)w_u8, w_scale_f8, w_scale_2, (__half*)y_f16, M, N, K);
-#endif
     } else if (M <= 32) {
         dim3 grid((N + 31) / 32, (M + 31) / 32);
-#ifndef LUCY_NO_WMMA
         sm70_nvfp4_f8scale_wmma_tc_kernel<32><<<grid, 128, 0, st>>>(
             (const __half*)x_f16, (const uint32_t*)w_u8, w_scale_f8, w_scale_2, (__half*)y_f16, M, N, K);
-#endif
     } else {
         dim3 grid((N + 31) / 32, (M + 63) / 64);
-#ifndef LUCY_NO_WMMA
         sm70_nvfp4_f8scale_wmma_tc_kernel<64><<<grid, 256, 0, st>>>(
             (const __half*)x_f16, (const uint32_t*)w_u8, w_scale_f8, w_scale_2, (__half*)y_f16, M, N, K);
-#endif
     }
+#else
+    return v100_sm70_q_linear_nvfp4_f16(x_f16, w_u8, w_scale_f8, w_scale_2, nullptr, y_f16, nullptr, 0, M, N, K, cuda_stream);
+#endif
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
 
@@ -4526,4 +4523,7 @@ v100_status_t v100_sm70_awq_g32_expert_gemv_f16(
 #include "quant_traits.cuh"
 #include "quant_gemm_sm70.cuh"
 #include "quant_gemm_sm60.cuh"
+#include "quant_gemm_sm89.cuh"
+#include "quant_gemm_sm121.cuh"
 #include "quant_dispatch.cuh"
+#include "paged_kv_v160.cuh"
