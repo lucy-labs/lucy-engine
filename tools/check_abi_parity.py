@@ -658,8 +658,8 @@ def check_repo(root: Path, strict_single_ffi: bool = False, dump_path: Path | No
 
     cuda_files = (
         sorted((root / "cuda" / "include").glob("*.h"))
-        + sorted((root / "cuda" / "src").glob("*.cu"))
-        + sorted((root / "cuda" / "src").glob("*.cuh"))
+        + sorted((root / "cuda" / "src").rglob("*.cu"))
+        + sorted((root / "cuda" / "src").rglob("*.cuh"))
     )
     for cf in cuda_files:
         parse_cuda_file(cf, root, cuda_syms)

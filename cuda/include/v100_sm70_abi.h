@@ -666,6 +666,21 @@ v100_status_t v100_sm70_vis_gather_rows_f32(
     const float* src_f32, const int32_t* indices, float* dst_f32,
     int32_t n_rows, int32_t D, void* st);
 
+/* v1.5.6 Unified Quantization Layer Tier-1 (W8A16 + Int4Affine SM60/SM70 0-Scratch) */
+v100_status_t v100_sm70_q_linear_w8a16_f16(
+    const void* x_f16, const int8_t* w_i8, const void* w_sc_f16, void* y_f16,
+    int32_t M, int32_t N, int32_t K, void* st);
+v100_status_t v100_sm70_q_linear_w8a16_f32(
+    const void* x_f16, const int8_t* w_i8, const void* w_sc_f16, float* y_f32,
+    int32_t M, int32_t N, int32_t K, float out_scale, float softcap, void* st);
+v100_status_t v100_sm70_q_linear_int4_affine_f16(
+    const void* x_f16, const uint32_t* qw_u32, const void* wmeta_h2, void* y_f16,
+    void* ws_f16, size_t ws_bytes, int32_t M, int32_t N, int32_t K, int32_t group_size, void* st);
+v100_status_t v100_sm70_q_linear_int4_affine_f32(
+    const void* x_f16, const uint32_t* qw_u32, const void* wmeta_h2, float* y_f32,
+    void* ws_f16, size_t ws_bytes, int32_t M, int32_t N, int32_t K, int32_t group_size,
+    float out_scale, float softcap, void* st);
+
 #ifdef __cplusplus
 }
 #endif

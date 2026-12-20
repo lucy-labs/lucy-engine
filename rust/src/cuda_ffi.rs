@@ -314,4 +314,10 @@ extern "C" {
     pub fn v100_sm70_fp8_batch_linear_f16(x: *const c_void, w_fp8: *const u8, w_scale: f32, w_f16_scratch: *mut c_void, y: *mut c_void, m: i32, n: i32, k: i32, stream: *mut c_void) -> i32;
     pub fn v100_sm70_fp8_linear_f16(x: *const c_void, w_fp8: *const u8, w_scale: f32, y: *mut c_void, m: i32, n: i32, k: i32, stream: *mut c_void) -> i32;
 
+    // ---- Unified Quantization Layer Tier-1 (4) ----
+    pub fn v100_sm70_q_linear_w8a16_f16(x_f16: *const c_void, w_i8: *const i8, w_sc_f16: *const c_void, y_f16: *mut c_void, m: i32, n: i32, k: i32, st: *mut c_void) -> i32;
+    pub fn v100_sm70_q_linear_w8a16_f32(x_f16: *const c_void, w_i8: *const i8, w_sc_f16: *const c_void, y_f32: *mut f32, m: i32, n: i32, k: i32, out_scale: f32, softcap: f32, st: *mut c_void) -> i32;
+    pub fn v100_sm70_q_linear_int4_affine_f16(x_f16: *const c_void, qw_u32: *const u32, wmeta_h2: *const c_void, y_f16: *mut c_void, ws_f16: *mut c_void, ws_bytes: usize, m: i32, n: i32, k: i32, group_size: i32, st: *mut c_void) -> i32;
+    pub fn v100_sm70_q_linear_int4_affine_f32(x_f16: *const c_void, qw_u32: *const u32, wmeta_h2: *const c_void, y_f32: *mut f32, ws_f16: *mut c_void, ws_bytes: usize, m: i32, n: i32, k: i32, group_size: i32, out_scale: f32, softcap: f32, st: *mut c_void) -> i32;
+
 }

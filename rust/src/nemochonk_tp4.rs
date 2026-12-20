@@ -860,6 +860,8 @@ mod cuda_impl {
 
     #[allow(unused_imports)]
     use crate::cuda_ffi::*;
+    use crate::quant_linear::{LayerRole, QuantPolicy};
+    use crate::quant_linear::cuda_ops::LinearWeight;
 
     struct PinnedBuf {
         ptr: *mut c_void,
@@ -1048,11 +1050,11 @@ mod cuda_impl {
     }
 
     struct WideConnDev { read_logit: DevBuf, write_logit: DevBuf, ret_logit: DevBuf }
-    struct DenseLayerDev { ffn_norm: DevBuf, ffn_conn: WideConnDev, w1: DevBuf, w2: DevBuf }
+    struct DenseLayerDev { ffn_norm: DevBuf, ffn_conn: WideConnDev, w1: LinearWeight, w2: LinearWeight }
     struct GdpAttnDev {
         att_norm: DevBuf, att_conn: WideConnDev,
         // Phase 2: 6개 투영(wq+wk+wv+w_beta+w_decay+wo_gate) 통합 행렬 [4632, 3072]
-        w_all: DevBuf, wo: DevBuf,
+        w_all: LinearWeight, wo: LinearWeight,
         q_conv_w: DevBuf, k_conv_w: DevBuf, v_conv_w: DevBuf,
         o_norm: DevBuf, a_log: DevBuf, dt_bias: DevBuf,
         q_conv_st: DevBuf, k_conv_st: DevBuf, v_conv_st: DevBuf, gdp_state: DevBuf,
@@ -1064,11 +1066,11 @@ mod cuda_impl {
     }
     struct DsaCoreDev {
         /// Phase 3: wq(1024)+wk(256)+wv(256)+idx_wk(128) = [1664, 3072] 연속 패킹
-        w_qkv_idx: DevBuf, wo: DevBuf,
+        w_qkv_idx: LinearWeight, wo: LinearWeight,
         k_cache: DevBuf, v_cache: DevBuf,
         // Phase 1B: DSA Indexer 가중치 (4랭크 복제) + MXFP4 ik 캐시 (68 B/tok)
         idx_q_in_w: DevBuf, idx_q_in_b: DevBuf,
-        idx_wq_b: DevBuf,
+        idx_wq_b: LinearWeight,
         idx_k_ln_w: DevBuf, idx_k_ln_b: DevBuf,
         idx_weights_proj: DevBuf,
         ik_fp4: DevBuf, ik_sc: DevBuf,
@@ -1079,8 +1081,8 @@ mod cuda_impl {
     }
     struct LatentMoeCoreDev {
         /// Phase 3: gate_w(512)+down_proj(768) = [1280, 3072] 연속 패킹
-        w_gate_down: DevBuf, router_bias: DevBuf, routed_norm: DevBuf, up_proj: DevBuf,
-        shared_w1: DevBuf, shared_w2: DevBuf,
+        w_gate_down: DevBuf, router_bias: DevBuf, routed_norm: DevBuf, up_proj: LinearWeight,
+        shared_w1: LinearWeight, shared_w2: LinearWeight,
         exp_w1: DevBuf, exp_sc1: DevBuf, exp_w2: DevBuf, exp_sc2: DevBuf,
     }
     struct LatentMoeDev {
@@ -1293,7 +1295,7 @@ mod cuda_impl {
         emb_h2d_tmp: std::cell::RefCell<Vec<u16>>,
         readout_logit: DevBuf,
         final_norm: DevBuf,
-        output_w: DevBuf,
+        output_w: LinearWeight,
         mtp: Option<MtpDev>,
         mtp_pre_norm: bool,
         gdp_restore_ptrs: Option<DevBuf>,
@@ -1317,7 +1319,7 @@ mod cuda_impl {
         })
     }
 
-    fn load_gdp_attn(idx: &NemoChonkWeightsIndex, lid: usize, rank: usize, dev_id: i32, alloc_hist: bool, st: *mut c_void) -> Result<GdpAttnDev, String> {
+    fn load_gdp_attn(idx: &NemoChonkWeightsIndex, lid: usize, rank: usize, dev_id: i32, alloc_hist: bool, policy: &QuantPolicy, st: *mut c_void) -> Result<GdpAttnDev, String> {
         let p = format!("layers.{}", lid);
         let att_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention_norm.weight", p), 3072)?, st)?;
         let att_conn = load_wide_conn(idx, &format!("{}.attention_connection", p), dev_id, st)?;
@@ -1329,9 +1331,10 @@ mod cuda_impl {
         w_all_host.extend_from_slice(&idx.read_bf16_as_f16_rows(&format!("{}.attention.w_beta.weight", p), rank * 18, 18, 3072)?);
         w_all_host.extend_from_slice(&idx.read_bf16_as_f16_rows(&format!("{}.attention.w_decay.weight", p), rank * 6, 6, 3072)?);
         w_all_host.extend_from_slice(&idx.read_bf16_as_f16_rows(&format!("{}.attention.wo_gate.weight", p), rank * 384, 384, 3072)?);
-        let w_all = DevBuf::from_u16(dev_id, &w_all_host, st)?;
+        let w_all = LinearWeight::from_f16_host(dev_id, &w_all_host, 4632, 3072, LayerRole::AttentionQkv, policy, st)?;
         drop(w_all_host);
-        let wo = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16_cols(&format!("{}.attention.wo.weight", p), 3072, 1536, rank * 384, 384)?, st)?;
+        let wo_host = idx.read_bf16_as_f16_cols(&format!("{}.attention.wo.weight", p), 3072, 1536, rank * 384, 384)?;
+        let wo = LinearWeight::from_f16_host(dev_id, &wo_host, 3072, 384, LayerRole::AttentionOut, policy, st)?;
         let q_conv_w = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16_rows(&format!("{}.attention.q_conv1d.weight", p), rank * 768, 768, 4)?, st)?;
         let k_conv_w = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16_rows(&format!("{}.attention.k_conv1d.weight", p), rank * 2304, 2304, 4)?, st)?;
         let v_conv_w = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16_rows(&format!("{}.attention.v_conv1d.weight", p), rank * 1152, 1152, 4)?, st)?;
@@ -1361,20 +1364,22 @@ mod cuda_impl {
         })
     }
 
-    fn load_dsa_core(idx: &NemoChonkWeightsIndex, p: &str, rank: usize, dev_id: i32, max_seq: usize, alloc_slots: usize, st: *mut c_void) -> Result<DsaCoreDev, String> {
+    fn load_dsa_core(idx: &NemoChonkWeightsIndex, p: &str, rank: usize, dev_id: i32, max_seq: usize, alloc_slots: usize, policy: &QuantPolicy, st: *mut c_void) -> Result<DsaCoreDev, String> {
         let mut w_qkv_host = Vec::with_capacity(1664 * 3072);
         w_qkv_host.extend_from_slice(&idx.read_bf16_as_f16_rows(&format!("{}.attention.wq.weight", p), rank * 1024, 1024, 3072)?);
         w_qkv_host.extend_from_slice(&idx.read_bf16_as_f16(&format!("{}.attention.wk.weight", p), 256 * 3072)?);
         w_qkv_host.extend_from_slice(&idx.read_bf16_as_f16(&format!("{}.attention.wv.weight", p), 256 * 3072)?);
         w_qkv_host.extend_from_slice(&idx.read_bf16_as_f16(&format!("{}.attention.indexer.wk.weight", p), 128 * 3072)?);
-        let w_qkv_idx = DevBuf::from_u16(dev_id, &w_qkv_host, st)?;
+        let w_qkv_idx = LinearWeight::from_f16_host(dev_id, &w_qkv_host, 1664, 3072, LayerRole::AttentionQkv, policy, st)?;
         drop(w_qkv_host);
-        let wo = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16_cols(&format!("{}.attention.wo.weight", p), 3072, 4096, rank * 1024, 1024)?, st)?;
+        let wo_host = idx.read_bf16_as_f16_cols(&format!("{}.attention.wo.weight", p), 3072, 4096, rank * 1024, 1024)?;
+        let wo = LinearWeight::from_f16_host(dev_id, &wo_host, 3072, 1024, LayerRole::AttentionOut, policy, st)?;
         let k_cache = DevBuf::alloc(dev_id, if alloc_slots > 0 { alloc_slots * max_seq * 256 * 2 } else { 16 })?;
         let v_cache = DevBuf::alloc(dev_id, if alloc_slots > 0 { alloc_slots * max_seq * 256 * 2 } else { 16 })?;
         let idx_q_in_w = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention.indexer.q_input_norm.weight", p), 3072)?, st)?;
         let idx_q_in_b = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention.indexer.q_input_norm.bias", p), 3072)?, st)?;
-        let idx_wq_b = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention.indexer.wq_b.weight", p), 512 * 3072)?, st)?;
+        let idx_wq_b_host = idx.read_bf16_as_f16(&format!("{}.attention.indexer.wq_b.weight", p), 512 * 3072)?;
+        let idx_wq_b = LinearWeight::from_f16_host(dev_id, &idx_wq_b_host, 512, 3072, LayerRole::AttentionQkv, policy, st)?;
         let idx_k_ln_w = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention.indexer.k_norm.weight", p), 128)?, st)?;
         let idx_k_ln_b = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention.indexer.k_norm.bias", p), 128)?, st)?;
         let idx_weights_proj = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention.indexer.weights_proj.weight", p), 4 * 3072)?, st)?;
@@ -1387,15 +1392,15 @@ mod cuda_impl {
         })
     }
 
-    fn load_dsa_attn(idx: &NemoChonkWeightsIndex, lid: usize, rank: usize, dev_id: i32, max_seq: usize, st: *mut c_void) -> Result<DsaAttnDev, String> {
+    fn load_dsa_attn(idx: &NemoChonkWeightsIndex, lid: usize, rank: usize, dev_id: i32, max_seq: usize, policy: &QuantPolicy, st: *mut c_void) -> Result<DsaAttnDev, String> {
         let p = format!("layers.{}", lid);
         let att_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.attention_norm.weight", p), 3072)?, st)?;
         let att_conn = load_wide_conn(idx, &format!("{}.attention_connection", p), dev_id, st)?;
-        let core = load_dsa_core(idx, &p, rank, dev_id, max_seq, 0, st)?;
+        let core = load_dsa_core(idx, &p, rank, dev_id, max_seq, 0, policy, st)?;
         Ok(DsaAttnDev { att_norm, att_conn, core })
     }
 
-    fn load_latent_moe_core(idx: &NemoChonkWeightsIndex, p: &str, rank: usize, dev_id: i32, st: *mut c_void) -> Result<LatentMoeCoreDev, String> {
+    fn load_latent_moe_core(idx: &NemoChonkWeightsIndex, p: &str, rank: usize, dev_id: i32, policy: &QuantPolicy, st: *mut c_void) -> Result<LatentMoeCoreDev, String> {
         let mut w_gd_host = Vec::with_capacity(1280 * 3072);
         w_gd_host.extend_from_slice(&idx.read_bf16_as_f16(&format!("{}.gate.weight", p), 512 * 3072)?);
         w_gd_host.extend_from_slice(&idx.read_bf16_as_f16(&format!("{}.routed_expert_down_proj.weight", p), 768 * 3072)?);
@@ -1403,9 +1408,12 @@ mod cuda_impl {
         drop(w_gd_host);
         let router_bias = DevBuf::from_f32(dev_id, &idx.read_f32(&format!("{}.router_biases", p), 512)?, st)?;
         let routed_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.routed_expert_norm.weight", p), 768)?, st)?;
-        let up_proj = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.routed_expert_up_proj.weight", p), 3072 * 768)?, st)?;
-        let shared_w1 = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16_rows(&format!("{}.shared_experts.w1.weight", p), rank * 1024, 1024, 3072)?, st)?;
-        let shared_w2 = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16_cols(&format!("{}.shared_experts.w2.weight", p), 3072, 4096, rank * 1024, 1024)?, st)?;
+        let up_host = idx.read_bf16_as_f16(&format!("{}.routed_expert_up_proj.weight", p), 3072 * 768)?;
+        let up_proj = LinearWeight::from_f16_host(dev_id, &up_host, 3072, 768, LayerRole::MlpDown, policy, st)?;
+        let sw1_host = idx.read_bf16_as_f16_rows(&format!("{}.shared_experts.w1.weight", p), rank * 1024, 1024, 3072)?;
+        let shared_w1 = LinearWeight::from_f16_host(dev_id, &sw1_host, 1024, 3072, LayerRole::SharedExpert, policy, st)?;
+        let sw2_host = idx.read_bf16_as_f16_cols(&format!("{}.shared_experts.w2.weight", p), 3072, 4096, rank * 1024, 1024)?;
+        let shared_w2 = LinearWeight::from_f16_host(dev_id, &sw2_host, 3072, 1024, LayerRole::SharedExpert, policy, st)?;
         let (w1_u8, sc1_u8, w2_u8, sc2_u8) = idx.read_mxfp4_experts_ep_prefix(p, rank * 128, 128, 768, 4096, 4)?;
         let exp_w1 = DevBuf::from_u8(dev_id, &w1_u8, st)?;
         let exp_sc1 = DevBuf::from_u8(dev_id, &sc1_u8, st)?;
@@ -1417,26 +1425,26 @@ mod cuda_impl {
         })
     }
 
-    fn load_latent_moe(idx: &NemoChonkWeightsIndex, lid: usize, rank: usize, dev_id: i32, st: *mut c_void) -> Result<LatentMoeDev, String> {
+    fn load_latent_moe(idx: &NemoChonkWeightsIndex, lid: usize, rank: usize, dev_id: i32, policy: &QuantPolicy, st: *mut c_void) -> Result<LatentMoeDev, String> {
         let p = format!("layers.{}", lid);
         let ffn_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.ffn_norm.weight", p), 3072)?, st)?;
         let ffn_conn = load_wide_conn(idx, &format!("{}.ffn_connection", p), dev_id, st)?;
         let sc_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.shortcut_moe_pre_norm.weight", p), 3072)?, st)?;
         let sc_read_logit = DevBuf::from_f32(dev_id, &idx.read_bf16_as_f32(&format!("{}.shortcut_moe_reader.read_logit", p), 3)?, st)?;
-        let core = load_latent_moe_core(idx, &p, rank, dev_id, st)?;
+        let core = load_latent_moe_core(idx, &p, rank, dev_id, policy, st)?;
         Ok(LatentMoeDev { ffn_norm, ffn_conn, sc_norm, sc_read_logit, core })
     }
 
-    fn load_mtp_dev(idx: &NemoChonkWeightsIndex, rank: usize, dev_id: i32, max_seq: usize, st: *mut c_void) -> Result<MtpDev, String> {
+    fn load_mtp_dev(idx: &NemoChonkWeightsIndex, rank: usize, dev_id: i32, max_seq: usize, policy: &QuantPolicy, st: *mut c_void) -> Result<MtpDev, String> {
         let norm_e = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16("mtp_norm_e.weight", 3072)?, st)?;
         let norm_h = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16("mtp_norm_h.weight", 3072)?, st)?;
         let linear_w = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16("mtp_linear.weight", 3072 * 6144)?, st)?;
         let out_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16("mtp_norm.weight", 3072)?, st)?;
         let att_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16("mtp_layers.0.attention_norm.weight", 3072)?, st)?;
-        let attn = load_dsa_core(idx, "mtp_layers.0", rank, dev_id, max_seq, 1, st)?;
+        let attn = load_dsa_core(idx, "mtp_layers.0", rank, dev_id, max_seq, 1, policy, st)?;
         let sc_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16("mtp_layers.0.shortcut_moe_pre_norm.weight", 3072)?, st)?;
         let ffn_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16("mtp_layers.0.ffn_norm.weight", 3072)?, st)?;
-        let moe = load_latent_moe_core(idx, "mtp_layers.0", rank, dev_id, st)?;
+        let moe = load_latent_moe_core(idx, "mtp_layers.0", rank, dev_id, policy, st)?;
         Ok(MtpDev { norm_e, norm_h, linear_w, out_norm, att_norm, attn, sc_norm, ffn_norm, moe })
     }
 
@@ -1452,6 +1460,7 @@ mod cuda_impl {
             let vocab_local = cfg.vocab_size / 4;
             let vocab_start = rank * vocab_local;
             let want_mtp = nemochonk_mtp_enabled_from_env() && cfg.supports_phase2_mtp()?;
+            let quant_policy = QuantPolicy::from_env();
 
             let mut layers = Vec::with_capacity(cfg.layers.len());
             for spec in &cfg.layers {
@@ -1461,13 +1470,15 @@ mod cuda_impl {
                         let p = format!("layers.{}", lid);
                         let ffn_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16(&format!("{}.ffn_norm.weight", p), 3072)?, st)?;
                         let ffn_conn = load_wide_conn(idx, &format!("{}.ffn_connection", p), dev_id, st)?;
-                        let w1 = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16_rows(&format!("{}.ffn.ffn.w1.weight", p), rank * 3072, 3072, 3072)?, st)?;
-                        let w2 = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16_cols(&format!("{}.ffn.ffn.w2.weight", p), 3072, 12288, rank * 3072, 3072)?, st)?;
+                        let w1_host = idx.read_bf16_as_f16_rows(&format!("{}.ffn.ffn.w1.weight", p), rank * 3072, 3072, 3072)?;
+                        let w1 = LinearWeight::from_f16_host(dev_id, &w1_host, 3072, 3072, LayerRole::MlpGateUp, &quant_policy, st)?;
+                        let w2_host = idx.read_bf16_as_f16_cols(&format!("{}.ffn.ffn.w2.weight", p), 3072, 12288, rank * 3072, 3072)?;
+                        let w2 = LinearWeight::from_f16_host(dev_id, &w2_host, 3072, 3072, LayerRole::MlpDown, &quant_policy, st)?;
                         LayerDev::Dense(DenseLayerDev { ffn_norm, ffn_conn, w1, w2 })
                     }
-                    NemoLayerKind::GdpOnly => LayerDev::GdpOnly(load_gdp_attn(idx, lid, rank, dev_id, want_mtp, st)?),
-                    NemoLayerKind::GdpMoe => LayerDev::GdpMoe(load_gdp_attn(idx, lid, rank, dev_id, want_mtp, st)?, load_latent_moe(idx, lid, rank, dev_id, st)?),
-                    NemoLayerKind::DsaMoe => LayerDev::DsaMoe(load_dsa_attn(idx, lid, rank, dev_id, max_seq, st)?, load_latent_moe(idx, lid, rank, dev_id, st)?),
+                    NemoLayerKind::GdpOnly => LayerDev::GdpOnly(load_gdp_attn(idx, lid, rank, dev_id, want_mtp, &quant_policy, st)?),
+                    NemoLayerKind::GdpMoe => LayerDev::GdpMoe(load_gdp_attn(idx, lid, rank, dev_id, want_mtp, &quant_policy, st)?, load_latent_moe(idx, lid, rank, dev_id, &quant_policy, st)?),
+                    NemoLayerKind::DsaMoe => LayerDev::DsaMoe(load_dsa_attn(idx, lid, rank, dev_id, max_seq, &quant_policy, st)?, load_latent_moe(idx, lid, rank, dev_id, &quant_policy, st)?),
                     NemoLayerKind::DsaOnly => return Err("DsaOnly 레이어는 현재 체크포인트에 존재하지 않습니다".to_string()),
                 };
                 layers.push(ld);
@@ -1476,12 +1487,54 @@ mod cuda_impl {
             // tok_emb(1.50 GiB/GPU)는 MTP·스크래치 적재 후 할당해 16GB급 GPU에서 호스트 RAM 공유 폴백 가능
             let readout_logit = DevBuf::from_f32(dev_id, &idx.read_bf16_as_f32("wide_residual_readout.read_logit", 3)?, st)?;
             let final_norm = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16("norm.weight", 3072)?, st)?;
-            let output_w = DevBuf::from_u16(dev_id, &idx.read_bf16_as_f16_rows("output.weight", vocab_start, vocab_local, 3072)?, st)?;
+            let output_w_host = idx.read_bf16_as_f16_rows("output.weight", vocab_start, vocab_local, 3072)?;
+            let output_w = LinearWeight::from_f16_host(dev_id, &output_w_host, vocab_local, 3072, LayerRole::LmHead, &quant_policy, st)?;
             let mtp = if want_mtp {
-                Some(load_mtp_dev(idx, rank, dev_id, max_seq, st)?)
+                Some(load_mtp_dev(idx, rank, dev_id, max_seq, &quant_policy, st)?)
             } else {
                 None
             };
+            if rank == 0 && (quant_policy.w8a16_dense || quant_policy.w8a16_lmhead) {
+                let mut act_b = output_w.vram_bytes();
+                let mut eq_b = output_w.fp16_equiv_bytes();
+                for l in &layers {
+                    match l {
+                        LayerDev::Dense(d) => {
+                            act_b += d.w1.vram_bytes() + d.w2.vram_bytes();
+                            eq_b += d.w1.fp16_equiv_bytes() + d.w2.fp16_equiv_bytes();
+                        }
+                        LayerDev::GdpOnly(g) => {
+                            act_b += g.w_all.vram_bytes() + g.wo.vram_bytes();
+                            eq_b += g.w_all.fp16_equiv_bytes() + g.wo.fp16_equiv_bytes();
+                        }
+                        LayerDev::GdpMoe(g, m) => {
+                            act_b += g.w_all.vram_bytes() + g.wo.vram_bytes()
+                                + m.core.up_proj.vram_bytes() + m.core.shared_w1.vram_bytes() + m.core.shared_w2.vram_bytes();
+                            eq_b += g.w_all.fp16_equiv_bytes() + g.wo.fp16_equiv_bytes()
+                                + m.core.up_proj.fp16_equiv_bytes() + m.core.shared_w1.fp16_equiv_bytes() + m.core.shared_w2.fp16_equiv_bytes();
+                        }
+                        LayerDev::DsaMoe(d, m) => {
+                            act_b += d.core.w_qkv_idx.vram_bytes() + d.core.wo.vram_bytes() + d.core.idx_wq_b.vram_bytes()
+                                + m.core.up_proj.vram_bytes() + m.core.shared_w1.vram_bytes() + m.core.shared_w2.vram_bytes();
+                            eq_b += d.core.w_qkv_idx.fp16_equiv_bytes() + d.core.wo.fp16_equiv_bytes() + d.core.idx_wq_b.fp16_equiv_bytes()
+                                + m.core.up_proj.fp16_equiv_bytes() + m.core.shared_w1.fp16_equiv_bytes() + m.core.shared_w2.fp16_equiv_bytes();
+                        }
+                    }
+                }
+                if let Some(ref mt) = mtp {
+                    act_b += mt.attn.w_qkv_idx.vram_bytes() + mt.attn.wo.vram_bytes() + mt.attn.idx_wq_b.vram_bytes()
+                        + mt.moe.up_proj.vram_bytes() + mt.moe.shared_w1.vram_bytes() + mt.moe.shared_w2.vram_bytes();
+                    eq_b += mt.attn.w_qkv_idx.fp16_equiv_bytes() + mt.attn.wo.fp16_equiv_bytes() + mt.attn.idx_wq_b.fp16_equiv_bytes()
+                        + mt.moe.up_proj.fp16_equiv_bytes() + mt.moe.shared_w1.fp16_equiv_bytes() + mt.moe.shared_w2.fp16_equiv_bytes();
+                }
+                eprintln!(
+                    "[NemoChonk TP4] Unified Quant Layer W8A16(dense={}, lmhead={}, force_fp16=0x{:x}): linear_vram={:.2} GiB / GPU (FP16 {:.2} GiB, saved {:.2} GiB/GPU)",
+                    quant_policy.w8a16_dense, quant_policy.w8a16_lmhead, quant_policy.force_fp16_roles,
+                    act_b as f64 / (1024.0 * 1024.0 * 1024.0),
+                    eq_b as f64 / (1024.0 * 1024.0 * 1024.0),
+                    eq_b.saturating_sub(act_b) as f64 / (1024.0 * 1024.0 * 1024.0)
+                );
+            }
             let (gdp_restore_ptrs, gdp_restore_n_layers) = (None, 0usize);
             let sc = RankScratch::alloc(dev_id, vocab_local, max_seq)?;
             sc.d_ll8b_inbox.zero(st)?;
@@ -2653,7 +2706,7 @@ mod cuda_impl {
         let q_scale = 1.0f32 / (128.0f32).sqrt();
         unsafe {
             // Phase 3: 6개 투영 [m, 4632] + 단일 융합 Conv3(+Split) + 48-블록 1-워프 GDP Rank-3
-            ml5_linear_f16(sc.x_att.ptr, g.w_all.ptr, sc.gdp_proj.ptr, m, 4632, 3072, st, "gdp_wall")?;
+            g.w_all.forward_f16(sc.x_att.ptr, sc.gdp_proj.ptr, m, st, "gdp_wall")?;
             let (b_out, d_out, g_out, b_ptr, d_ptr, gate_ptr): (*mut c_void, *mut c_void, *mut c_void, *const c_void, *const c_void, *const c_void) = if m == 1 {
                 let base = sc.gdp_proj.ptr as *const u8;
                 (
@@ -2702,7 +2755,7 @@ mod cuda_impl {
             }
             let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
             ck(v100_sm70_ml5_gdp_rmsnorm_gated64_f16(sc.gdp_o.ptr, gate_ptr, g.o_norm.ptr, sc.gdp_og.ptr, m, 6, eps, st), "gdp_onorm")?;
-            ml5_linear_f16(sc.gdp_og.ptr, g.wo.ptr, wo_dst, m, 3072, 384, st, "gdp_wo")?;
+            g.wo.forward_f16(sc.gdp_og.ptr, wo_dst, m, st, "gdp_wo")?;
         }
         let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
         do_allreduce_f16(bus, sc, rank, 0, wo_dst, (m as usize) * 3072, st, ar)
@@ -2735,7 +2788,7 @@ mod cuda_impl {
             let v_cache_slot = (d.v_cache.ptr as *mut u8).add(slot * max_u * 256 * 2) as *mut c_void;
             let ik_fp4_slot = d.ik_fp4.as_u8_mut().add(slot * max_u * (DSA_IDX_DIM / 2));
             let ik_sc_slot = d.ik_sc.as_u8_mut().add(slot * max_u * (DSA_IDX_DIM / 32));
-            ml5_linear_f16(sc.x_att.ptr, d.w_qkv_idx.ptr, sc.dsa_qkv.ptr, m, n_proj, 3072, st, "dsa_qkv_idx")?;
+            d.w_qkv_idx.forward_f16_rows(sc.x_att.ptr, sc.dsa_qkv.ptr, m, 0, n_proj, std::ptr::null_mut(), 0, st, "dsa_qkv_idx")?;
             let (q_ptr, k_ptr, v_ptr, idx_k_ptr): (*const c_void, *const c_void, *const c_void, *const c_void) = if m == 1 {
                 let base = sc.dsa_qkv.ptr as *const u8;
                 (
@@ -2789,7 +2842,7 @@ mod cuda_impl {
                     ), "dsa_mqa_dense")?;
                 } else {
                     ck(v100_sm70_ml5_layernorm_f16(sc.x_att.ptr, d.idx_q_in_w.ptr, d.idx_q_in_b.ptr, sc.idx_qin.ptr, m, 3072, 1e-6f32, st), "dsa_idx_qin")?;
-                    ml5_linear_f16(sc.idx_qin.ptr, d.idx_wq_b.ptr, sc.idx_q.ptr, m, (DSA_IDX_HEADS * DSA_IDX_DIM) as i32, 3072, st, "dsa_idx_wqb")?;
+                    d.idx_wq_b.forward_f16(sc.idx_qin.ptr, sc.idx_q.ptr, m, st, "dsa_idx_wqb")?;
                     ck(v100_sm70_ds41_f16_gemv_f32out(sc.x_att.ptr, d.idx_weights_proj.ptr, sc.idx_w.as_f32_mut(), m, DSA_IDX_HEADS as i32, 3072, DSA_IDX_W_SCALE, st), "dsa_idx_wproj")?;
 
                     if m_u > MAX_PREFILL_CHUNK {
@@ -2880,7 +2933,7 @@ mod cuda_impl {
                 }
             }
             let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
-            ml5_linear_f16(sc.dsa_o.ptr, d.wo.ptr, wo_dst, m, 3072, 1024, st, "dsa_wo")?;
+            d.wo.forward_f16(sc.dsa_o.ptr, wo_dst, m, st, "dsa_wo")?;
         }
         let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
         do_allreduce_f16(bus, sc, rank, 0, wo_dst, m_u * 3072, st, ar)
@@ -2936,22 +2989,22 @@ mod cuda_impl {
                     m, 10, e_start, 128, 768, 4096, cfg.clamped_relu2_scale,
                     sc.moe_ws.ptr, sc.moe_ws.bytes, st,
                 ), "moe_mxfp4")?;
-                if m <= 4 {
+                if let Some(w_ptr) = mc.shared_w1.fp16_ptr().filter(|_| m <= 4) {
                     ck(v100_sm70_ml5_f16_gemv_crelu2_f16(
-                        sc.x_ffn.ptr, mc.shared_w1.ptr, sc.dense_act.ptr, m, 1024, 3072, cfg.clamped_relu2_scale, st,
+                        sc.x_ffn.ptr, w_ptr, sc.dense_act.ptr, m, 1024, 3072, cfg.clamped_relu2_scale, st,
                     ), "sh_w1_act")?;
                 } else {
-                    ml5_linear_f16(sc.x_ffn.ptr, mc.shared_w1.ptr, sc.dense_h.ptr, m, 1024, 3072, st, "sh_w1")?;
+                    mc.shared_w1.forward_f16(sc.x_ffn.ptr, sc.dense_h.ptr, m, st, "sh_w1")?;
                     ck(v100_sm70_ml5_clamped_relu2_f16(sc.dense_h.ptr, sc.dense_act.ptr, (m as i64) * 1024, cfg.clamped_relu2_scale, st), "sh_act")?;
                 }
-                ml5_linear_f16(sc.dense_act.ptr, mc.shared_w2.ptr, shared_dst, m, 3072, 1024, st, "sh_w2")?;
+                mc.shared_w2.forward_f16(sc.dense_act.ptr, shared_dst, m, st, "sh_w2")?;
             }
             let pack_red = do_allreduce_f16(bus, sc, rank, 2, pack_send, m_u * 3840, st, ar)?;
             let routed_red = pack_red;
             let shared_red = unsafe { (pack_red as *const u8).add(m_u * 768 * 2) as *const c_void };
             unsafe {
                 ck(v100_sm70_ds41_rmsnorm_f16(routed_red, mc.routed_norm.ptr, sc.moe_lat_norm.ptr, m, 768, cfg.norm_eps, st), "moe_rnorm")?;
-                ml5_linear_f16(sc.moe_lat_norm.ptr, mc.up_proj.ptr, sc.routed_out.ptr, m, 3072, 768, st, "moe_up")?;
+                mc.up_proj.forward_f16(sc.moe_lat_norm.ptr, sc.routed_out.ptr, m, st, "moe_up")?;
             }
             if emit_sum {
                 unsafe {
@@ -2994,16 +3047,16 @@ mod cuda_impl {
         let sh_send = p2p_send_buf(ar, sc, sc.shared_out.ptr);
         unsafe {
             ck(v100_sm70_ds41_rmsnorm_f16(lat_red, mc.routed_norm.ptr, sc.moe_lat_norm.ptr, m, 768, cfg.norm_eps, st), "moe_rnorm")?;
-            ml5_linear_f16(sc.moe_lat_norm.ptr, mc.up_proj.ptr, sc.routed_out.ptr, m, 3072, 768, st, "moe_up")?;
-            if m <= 4 {
+            mc.up_proj.forward_f16(sc.moe_lat_norm.ptr, sc.routed_out.ptr, m, st, "moe_up")?;
+            if let Some(w_ptr) = mc.shared_w1.fp16_ptr().filter(|_| m <= 4) {
                 ck(v100_sm70_ml5_f16_gemv_crelu2_f16(
-                    sc.x_ffn.ptr, mc.shared_w1.ptr, sc.dense_act.ptr, m, 1024, 3072, cfg.clamped_relu2_scale, st,
+                    sc.x_ffn.ptr, w_ptr, sc.dense_act.ptr, m, 1024, 3072, cfg.clamped_relu2_scale, st,
                 ), "sh_w1_act")?;
             } else {
-                ml5_linear_f16(sc.x_ffn.ptr, mc.shared_w1.ptr, sc.dense_h.ptr, m, 1024, 3072, st, "sh_w1")?;
+                mc.shared_w1.forward_f16(sc.x_ffn.ptr, sc.dense_h.ptr, m, st, "sh_w1")?;
                 ck(v100_sm70_ml5_clamped_relu2_f16(sc.dense_h.ptr, sc.dense_act.ptr, (m as i64) * 1024, cfg.clamped_relu2_scale, st), "sh_act")?;
             }
-            ml5_linear_f16(sc.dense_act.ptr, mc.shared_w2.ptr, sh_send, m, 3072, 1024, st, "sh_w2")?;
+            mc.shared_w2.forward_f16(sc.dense_act.ptr, sh_send, m, st, "sh_w2")?;
         }
         let sh_red = do_allreduce_f16(bus, sc, rank, 3, sh_send, m_u * 3072, st, ar)?;
         if emit_sum {
@@ -3077,8 +3130,7 @@ mod cuda_impl {
             ), "mtp_kv_cat")?;
             ml5_linear_f16(sc.mtp_cat.ptr, mtp.linear_w.ptr, sc.mtp_res.ptr, m, 3072, 6144, st, "mtp_kv_lin")?;
             ck(v100_sm70_ds41_rmsnorm_f16(sc.mtp_res.ptr, mtp.att_norm.ptr, sc.x_att.ptr, m, 3072, cfg.norm_eps, st), "mtp_kv_norm")?;
-            let wk_off = (mtp.attn.w_qkv_idx.ptr as *const u8).add(1024 * 3072 * 2) as *const c_void;
-            ml5_linear_f16(sc.x_att.ptr, wk_off, sc.dsa_qkv.ptr, m, n_kv, 3072, st, "mtp_kv_proj")?;
+            mtp.attn.w_qkv_idx.forward_f16_rows(sc.x_att.ptr, sc.dsa_qkv.ptr, m, 1024, n_kv, std::ptr::null_mut(), 0, st, "mtp_kv_proj")?;
             let idx_out = if want_idx { sc.idx_k_raw.ptr } else { std::ptr::null_mut() };
             ck(v100_sm70_ml5_mqa_kv_append_strided_f16(
                 sc.dsa_qkv.ptr, mtp.attn.k_cache.ptr, mtp.attn.v_cache.ptr, idx_out,
@@ -3201,7 +3253,7 @@ mod cuda_impl {
         let st = rm.stream.raw;
         let sc = &rm.sc;
         unsafe {
-            ml5_linear_f32out(h_dev, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), m_v as i32, rm.vocab_local as i32, 3072, st, "batch_lm_head")?;
+            rm.output_w.forward_f32(h_dev, sc.logits_f32.as_f32_mut(), m_v as i32, 1.0f32, 0.0f32, st, "batch_lm_head")?;
             for i in 0..m_v {
                 let row_logits = sc.logits_f32.as_f32().add(i * rm.vocab_local);
                 ck(v100_sm70_ml5_argmax_f32(row_logits, rm.vocab_local as i32, sc.top64_ids.as_i32_mut().add(i), sc.top64_vals.as_f32_mut().add(i), st), "batch_argmax")?;
@@ -3287,14 +3339,14 @@ mod cuda_impl {
                 LayerDev::Dense(d) => {
                     unsafe {
                         ck(v100_sm70_ml5_wide_read_rmsnorm_f16(sc.x_state_f32.as_f32(), d.ffn_conn.read_logit.as_f32(), d.ffn_norm.ptr, sc.x_ffn.ptr, mi, 3072, cfg.norm_eps, st), "dense_read")?;
-                        if mi <= 4 {
-                            ck(v100_sm70_ml5_f16_gemv_crelu2_f16(sc.x_ffn.ptr, d.w1.ptr, sc.dense_act.ptr, mi, 3072, 3072, cfg.clamped_relu2_scale, st), "dense_w1_act")?;
+                        if let Some(w_ptr) = d.w1.fp16_ptr().filter(|_| mi <= 4) {
+                            ck(v100_sm70_ml5_f16_gemv_crelu2_f16(sc.x_ffn.ptr, w_ptr, sc.dense_act.ptr, mi, 3072, 3072, cfg.clamped_relu2_scale, st), "dense_w1_act")?;
                         } else {
-                            ml5_linear_f16(sc.x_ffn.ptr, d.w1.ptr, sc.dense_h.ptr, mi, 3072, 3072, st, "dense_w1")?;
+                            d.w1.forward_f16(sc.x_ffn.ptr, sc.dense_h.ptr, mi, st, "dense_w1")?;
                             ck(v100_sm70_ml5_clamped_relu2_f16(sc.dense_h.ptr, sc.dense_act.ptr, (m as i64) * 3072, cfg.clamped_relu2_scale, st), "dense_act")?;
                         }
                         let ar_buf = p2p_send_buf(ar, sc, sc.u_att.ptr);
-                        ml5_linear_f16(sc.dense_act.ptr, d.w2.ptr, ar_buf, mi, 3072, 3072, st, "dense_w2")?;
+                        d.w2.forward_f16(sc.dense_act.ptr, ar_buf, mi, st, "dense_w2")?;
                     }
                     let ar_buf = p2p_send_buf(ar, sc, sc.u_att.ptr);
                     let dense_red = do_allreduce_f16(bus, sc, rm.rank, 0, ar_buf, m * 3072, st, ar)?;
@@ -3432,7 +3484,7 @@ mod cuda_impl {
                             sc.mtp_raw_h.ptr, MAX_MTP_VERIFY as i32, 3072, cfg.norm_eps, st,
                         ), "g_verify_raw_read")?;
                     }
-                    ml5_linear_f32out(sc.h_final.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), MAX_MTP_VERIFY as i32, rm.vocab_local as i32, 3072, st, "g_verify_lm_head")?;
+                    rm.output_w.forward_f32(sc.h_final.ptr, sc.logits_f32.as_f32_mut(), MAX_MTP_VERIFY as i32, 1.0f32, 0.0f32, st, "g_verify_lm_head")?;
                     for i in 0..MAX_MTP_VERIFY {
                         let row_logits = sc.logits_f32.as_f32().add(i * rm.vocab_local);
                         ck(v100_sm70_ml5_argmax_f32(row_logits, rm.vocab_local as i32, sc.top64_ids.as_i32_mut().add(i), sc.top64_vals.as_f32_mut().add(i), st), "g_verify_argmax")?;
@@ -3519,7 +3571,7 @@ mod cuda_impl {
                 run_backbone_layers_gpu(rm, cfg, bus, 0, 1, 0, Some(sc.d_pos.as_i32()), false, &mut ar)?;
                 unsafe {
                     ck(v100_sm70_ml5_wide_read_rmsnorm_f16(sc.x_state_f32.as_f32(), rm.readout_logit.as_f32(), rm.final_norm.ptr, sc.h_final.ptr, 1, 3072, cfg.norm_eps, st), "gm1_final")?;
-                    ml5_linear_f32out(sc.h_final.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), 1, rm.vocab_local as i32, 3072, st, "gm1_lm")?;
+                    rm.output_w.forward_f32(sc.h_final.ptr, sc.logits_f32.as_f32_mut(), 1, 1.0f32, 0.0f32, st, "gm1_lm")?;
                     ck(v100_sm70_ml5_argmax_f32(sc.logits_f32.as_f32(), rm.vocab_local as i32, sc.top64_ids.as_i32_mut(), sc.top64_vals.as_f32_mut(), st), "gm1_argmax")?;
                 }
                 do_ll8b_argmax4(rm, sc.top64_ids.as_i32(), sc.top64_vals.as_f32(), sc.d_verify_toks.as_i32_mut(), 1, st, &mut ar)?;
@@ -3558,7 +3610,7 @@ mod cuda_impl {
                 run_backbone_layers_gpu(rm, cfg, bus, 0, 1, 0, Some(sc.d_pos.as_i32()), false, &mut ar)?;
                 unsafe {
                     ck(v100_sm70_ml5_wide_read_rmsnorm_f16(sc.x_state_f32.as_f32(), rm.readout_logit.as_f32(), rm.final_norm.ptr, sc.h_final.ptr, 1, 3072, cfg.norm_eps, st), "gs1_final")?;
-                    ml5_linear_f32out(sc.h_final.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), 1, rm.vocab_local as i32, 3072, st, "gs1_lm")?;
+                    rm.output_w.forward_f32(sc.h_final.ptr, sc.logits_f32.as_f32_mut(), 1, 1.0f32, 0.0f32, st, "gs1_lm")?;
                     ck(v100_sm70_ml5_topk64_f32(sc.logits_f32.as_f32(), rm.vocab_local as i32, k_req as i32, sc.top64_ids.as_i32_mut(), sc.top64_vals.as_f32_mut(), st), "gs1_topk64")?;
                 }
                 *ar_cnt = seq_off;
@@ -3702,7 +3754,7 @@ mod cuda_impl {
             sc.h_final.ptr as *const c_void
         };
         unsafe {
-            ml5_linear_f32out(last_h_ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), 1, rm.vocab_local as i32, 3072, st, "lm_head")?;
+            rm.output_w.forward_f32(last_h_ptr, sc.logits_f32.as_f32_mut(), 1, 1.0f32, 0.0f32, st, "lm_head")?;
         }
 
         if use_full_vocab {
@@ -3867,7 +3919,7 @@ mod cuda_impl {
     ) -> Result<*const c_void, String> {
         let q_scale = 1.0f32 / (128.0f32).sqrt();
         unsafe {
-            ml5_linear_f16(sc.x_att.ptr, g.w_all.ptr, sc.gdp_proj.ptr, b, 4632, 3072, st, "gdp_b_wall")?;
+            g.w_all.forward_f16(sc.x_att.ptr, sc.gdp_proj.ptr, b, st, "gdp_b_wall")?;
             ck(v100_sm70_ml5_gdp_conv3_silu_batch_f16(
                 sc.gdp_proj.ptr,
                 g.q_conv_w.ptr, g.q_conv_st.ptr, sc.q_conv.ptr,
@@ -3884,7 +3936,7 @@ mod cuda_impl {
             ), "gdp_b_rank3")?;
             let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
             ck(v100_sm70_ml5_gdp_rmsnorm_gated64_f16(sc.gdp_o.ptr, sc.gate_raw.ptr, g.o_norm.ptr, sc.gdp_og.ptr, b, 6, eps, st), "gdp_b_onorm")?;
-            ml5_linear_f16(sc.gdp_og.ptr, g.wo.ptr, wo_dst, b, 3072, 384, st, "gdp_b_wo")?;
+            g.wo.forward_f16(sc.gdp_og.ptr, wo_dst, b, st, "gdp_b_wo")?;
         }
         let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
         do_allreduce_f16(bus, sc, rank, 0, wo_dst, (b as usize) * 3072, st, ar)
@@ -3913,7 +3965,7 @@ mod cuda_impl {
         }
         let any_sparse = positions.iter().any(|&p| p >= 0 && (p as usize) + 1 > DSA_TOPK);
         unsafe {
-            ml5_linear_f16(sc.x_att.ptr, d.w_qkv_idx.ptr, sc.dsa_qkv.ptr, b, n_proj, 3072, st, "dsa_b_qkv")?;
+            d.w_qkv_idx.forward_f16_rows(sc.x_att.ptr, sc.dsa_qkv.ptr, b, 0, n_proj, std::ptr::null_mut(), 0, st, "dsa_b_qkv")?;
             let idx_out = if want_idx { sc.idx_k_raw.ptr } else { std::ptr::null_mut() };
             ck(v100_sm70_ml5_dsa_split_qkv_f16(
                 sc.dsa_qkv.ptr, sc.dsa_q.ptr, sc.dsa_k.ptr, sc.dsa_v.ptr, idx_out,
@@ -3936,7 +3988,7 @@ mod cuda_impl {
             ), "dsa_b_mqa")?;
             if any_sparse {
                 ck(v100_sm70_ml5_layernorm_f16(sc.x_att.ptr, d.idx_q_in_w.ptr, d.idx_q_in_b.ptr, sc.idx_qin.ptr, b, 3072, 1e-6f32, st), "dsa_bs_qin")?;
-                ml5_linear_f16(sc.idx_qin.ptr, d.idx_wq_b.ptr, sc.idx_q.ptr, b, (DSA_IDX_HEADS * DSA_IDX_DIM) as i32, 3072, st, "dsa_bs_wqb")?;
+                d.idx_wq_b.forward_f16(sc.idx_qin.ptr, sc.idx_q.ptr, b, st, "dsa_bs_wqb")?;
                 ck(v100_sm70_ds41_f16_gemv_f32out(sc.x_att.ptr, d.idx_weights_proj.ptr, sc.idx_w.as_f32_mut(), b, DSA_IDX_HEADS as i32, 3072, DSA_IDX_W_SCALE, st), "dsa_bs_wproj")?;
                 if nemochonk_dsa_cpu_topk_from_env() {
                     let mut host_scores = sc.idx_host_scores.borrow_mut();
@@ -4014,7 +4066,7 @@ mod cuda_impl {
                 }
             }
             let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
-            ml5_linear_f16(sc.dsa_o.ptr, d.wo.ptr, wo_dst, b, 3072, 1024, st, "dsa_b_wo")?;
+            d.wo.forward_f16(sc.dsa_o.ptr, wo_dst, b, st, "dsa_b_wo")?;
         }
         let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
         do_allreduce_f16(bus, sc, rank, 0, wo_dst, b_u * 3072, st, ar)
@@ -4217,7 +4269,7 @@ mod cuda_impl {
                     sc.mtp_raw_h.ptr, m_v as i32, 3072, cfg.norm_eps, st,
                 ), "ver_s_raw")?;
             }
-            ml5_linear_f32out(sc.h_final.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), m_v as i32, rm.vocab_local as i32, 3072, st, "ver_s_lm")?;
+            rm.output_w.forward_f32(sc.h_final.ptr, sc.logits_f32.as_f32_mut(), m_v as i32, 1.0f32, 0.0f32, st, "ver_s_lm")?;
         }
         let k_req = rm.vocab_local.min(64);
         let mut ids_all = vec![0i32; m_v * k_req];
@@ -4379,14 +4431,14 @@ mod cuda_impl {
                 LayerDev::Dense(d) => {
                     unsafe {
                         ck(v100_sm70_ml5_wide_read_rmsnorm_f16(sc.x_state_f32.as_f32(), d.ffn_conn.read_logit.as_f32(), d.ffn_norm.ptr, sc.x_ffn.ptr, bi, 3072, cfg.norm_eps, st), "bd_read")?;
-                        if bi <= 4 {
-                            ck(v100_sm70_ml5_f16_gemv_crelu2_f16(sc.x_ffn.ptr, d.w1.ptr, sc.dense_act.ptr, bi, 3072, 3072, cfg.clamped_relu2_scale, st), "bd_w1a")?;
+                        if let Some(w_ptr) = d.w1.fp16_ptr().filter(|_| bi <= 4) {
+                            ck(v100_sm70_ml5_f16_gemv_crelu2_f16(sc.x_ffn.ptr, w_ptr, sc.dense_act.ptr, bi, 3072, 3072, cfg.clamped_relu2_scale, st), "bd_w1a")?;
                         } else {
-                            ml5_linear_f16(sc.x_ffn.ptr, d.w1.ptr, sc.dense_h.ptr, bi, 3072, 3072, st, "bd_w1")?;
+                            d.w1.forward_f16(sc.x_ffn.ptr, sc.dense_h.ptr, bi, st, "bd_w1")?;
                             ck(v100_sm70_ml5_clamped_relu2_f16(sc.dense_h.ptr, sc.dense_act.ptr, (b as i64) * 3072, cfg.clamped_relu2_scale, st), "bd_act")?;
                         }
                         let ar_buf = p2p_send_buf(&ar, sc, sc.u_att.ptr);
-                        ml5_linear_f16(sc.dense_act.ptr, d.w2.ptr, ar_buf, bi, 3072, 3072, st, "bd_w2")?;
+                        d.w2.forward_f16(sc.dense_act.ptr, ar_buf, bi, st, "bd_w2")?;
                     }
                     let ar_buf = p2p_send_buf(&ar, sc, sc.u_att.ptr);
                     let dense_red = do_allreduce_f16(bus, sc, rm.rank, 0, ar_buf, b * 3072, st, &mut ar)?;
@@ -4446,7 +4498,7 @@ mod cuda_impl {
                 sc.x_state_f32.as_f32(), rm.readout_logit.as_f32(), rm.final_norm.ptr,
                 sc.h_final.ptr, bi, 3072, cfg.norm_eps, st,
             ), "bdec_final")?;
-            ml5_linear_f32out(sc.h_final.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), bi, rm.vocab_local as i32, 3072, st, "bdec_lm")?;
+            rm.output_w.forward_f32(sc.h_final.ptr, sc.logits_f32.as_f32_mut(), bi, 1.0f32, 0.0f32, st, "bdec_lm")?;
         }
         let toks = sample_batch_from_logits(rm, bus, b, samplings, min_ps, rngs)?;
         if use_ll8b {
@@ -5063,7 +5115,7 @@ mod cuda_impl {
                         let d_pos_d = sc.d_pos_mtp.as_i32().add(d);
                         ck(v100_sm70_ml5_embed_lookup_f16(d_in, rm.tok_emb.as_ref().expect("graph requires gpu tok_emb").ptr, sc.mtp_emb.ptr, 1, 3072, rm.vocab_size as i32, st), "gmega_d_emb")?;
                         run_mtp_forward(mtp, sc, bus, rm.rank, cfg, sc.mtp_emb.ptr, sc.mtp_step_h.ptr, 1, 0, Some(d_pos_d), rm.max_seq as i32, st, &mut ar)?;
-                        ml5_linear_f32out(sc.mtp_out.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), 1, rm.vocab_local as i32, 3072, st, "gmega_d_lm")?;
+                        rm.output_w.forward_f32(sc.mtp_out.ptr, sc.logits_f32.as_f32_mut(), 1, 1.0f32, 0.0f32, st, "gmega_d_lm")?;
                         ck(v100_sm70_ml5_argmax_f32(sc.logits_f32.as_f32(), rm.vocab_local as i32, sc.top64_ids.as_i32_mut(), sc.top64_vals.as_f32_mut(), st), "gmega_d_arg")?;
                         do_ll8b_argmax4(rm, sc.top64_ids.as_i32(), sc.top64_vals.as_f32(), d_out, 1, st, &mut ar)?;
                         if d + 1 < MAX_MTP_DEPTH {
@@ -5084,7 +5136,7 @@ mod cuda_impl {
                             sc.mtp_raw_h.ptr, MAX_MTP_VERIFY as i32, 3072, cfg.norm_eps, st,
                         ), "gmega_v_raw")?;
                     }
-                    ml5_linear_f32out(sc.h_final.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), MAX_MTP_VERIFY as i32, rm.vocab_local as i32, 3072, st, "gmega_v_lm")?;
+                    rm.output_w.forward_f32(sc.h_final.ptr, sc.logits_f32.as_f32_mut(), MAX_MTP_VERIFY as i32, 1.0f32, 0.0f32, st, "gmega_v_lm")?;
                     for i in 0..MAX_MTP_VERIFY {
                         let row_logits = sc.logits_f32.as_f32().add(i * rm.vocab_local);
                         ck(v100_sm70_ml5_argmax_f32(row_logits, rm.vocab_local as i32, sc.top64_ids.as_i32_mut().add(i), sc.top64_vals.as_f32_mut().add(i), st), "gmega_v_arg")?;
@@ -5140,7 +5192,7 @@ mod cuda_impl {
                         }
                         run_mtp_forward(mtp, sc, bus, rm.rank, cfg, sc.mtp_emb.ptr, sc.mtp_step_h.ptr, 1, 0, Some(sc.d_pos.as_i32()), rm.max_seq as i32, st, &mut ar)?;
                         unsafe {
-                            ml5_linear_f32out(sc.mtp_out.ptr, rm.output_w.ptr, sc.logits_f32.as_f32_mut(), 1, rm.vocab_local as i32, 3072, st, "g_mtp_lm")?;
+                            rm.output_w.forward_f32(sc.mtp_out.ptr, sc.logits_f32.as_f32_mut(), 1, 1.0f32, 0.0f32, st, "g_mtp_lm")?;
                             ck(v100_sm70_ml5_argmax_f32(sc.logits_f32.as_f32(), rm.vocab_local as i32, sc.top64_ids.as_i32_mut(), sc.top64_vals.as_f32_mut(), st), "g_mtp_argmax")?;
                             ck(v100_sm70_ml5_memcpy_d2d(sc.mtp_step_h.ptr, sc.mtp_out.ptr, 3072 * 2, st), "g_mtp_step_h")?;
                         }

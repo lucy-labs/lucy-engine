@@ -230,6 +230,10 @@ pub const KNOWN_LUCY_ENV_VARS: &[KnownEnvVar] = &[
     KnownEnvVar { name: "LUCY_MUSE_VISION_MAX_TOKENS", category: "serving", desc: "Maximum visual tokens per image for Muse-Glimmer 50L ViT (64..=4096, default=2048)" },
     KnownEnvVar { name: "LUCY_NEMOCHONK_VISION", category: "serving", desc: "Mistral 5 30L Pixtral vision tower tier: auto|vram|stream|off (default=auto: vram when >=4.5 GiB free, else 0-MiB pinned-RAM stream)" },
     KnownEnvVar { name: "LUCY_NEMOCHONK_VISION_MAX_SIZE", category: "serving", desc: "Maximum image edge in pixels for Mistral 5 Pixtral vision preprocessor (224..=1540, default=1540)" },
+    KnownEnvVar { name: "LUCY_NEMOCHONK_W8A16", category: "quant", desc: "Enable Unified Quant Layer W8A16 for Mistral 5 26/27 dense+LM-head projections (1=on, 0=default FP16; RouterGate & MtpLinear stay FP16)" },
+    KnownEnvVar { name: "LUCY_QUANT_W8A16_DENSE", category: "quant", desc: "Override Unified Quant Layer W8A16 for dense/attention/shared-expert projections (1=on, 0=off)" },
+    KnownEnvVar { name: "LUCY_QUANT_W8A16_LMHEAD", category: "quant", desc: "Override Unified Quant Layer W8A16 for LM head projection (1=on, 0=off)" },
+    KnownEnvVar { name: "LUCY_QUANT_FORCE_FP16_ROLES", category: "quant", desc: "Bitmask (dec or 0x hex) of LayerRole bits forced to stay FP16 (default=0x60: RouterGate|MtpLinear)" },
 ];
 
 pub fn levenshtein(a: &str, b: &str) -> usize {

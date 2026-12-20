@@ -5,6 +5,7 @@ pub mod lucy_vq;
 pub mod engine;
 pub mod ffi;
 pub mod cuda_ffi;
+pub mod quant_linear;
 pub mod sampling;
 pub mod vision_runtime;
 pub mod http_server;

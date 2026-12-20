@@ -3136,10 +3136,10 @@ mod cuda_rt {
         unsafe {
             ck(v100_sm70_dflash2_rmsnorm_f32_to_f16(sc.df_h_f32.as_f32(), df.final_norm.ptr, sc.df_x.ptr, b, MG_H as i32, MG_RMS_EPS, st), "df_fn")?;
             let out1 = (sc.df_x.ptr as *const u8).add(MG_H * 2) as *const c_void;
-            ck(v100_sm70_mg_fq4_lmhead_ws_f32(
+            ck(v100_sm70_q_linear_int4_affine_f32(
                 out1, rm.lm_head.qw.as_u32(), rm.lm_head.wmeta.ptr,
-                sc.logits_f32.as_f32_mut(), sc.deq_ws.ptr, sc.deq_ws.bytes,
-                DF_DRAFT_K as i32, rm.vocab_rank as i32, MG_H as i32,
+                sc.logits_f32.as_f32_mut(), std::ptr::null_mut(), 0,
+                DF_DRAFT_K as i32, rm.vocab_rank as i32, MG_H as i32, 128,
                 1.0f32, 0.0f32, st,
             ), "df_lmhead")?;
             for s in 0..DF_DRAFT_K {
@@ -3352,10 +3352,10 @@ mod cuda_rt {
         let mut lids = vec![0i32; m];
         let mut lvals = vec![f32::NEG_INFINITY; m];
         unsafe {
-            ck(v100_sm70_mg_fq4_lmhead_ws_f32(
+            ck(v100_sm70_q_linear_int4_affine_f32(
                 sc.x_norm.ptr, rm.lm_head.qw.as_u32(), rm.lm_head.wmeta.ptr,
-                sc.logits_f32.as_f32_mut(), sc.deq_ws.ptr, sc.deq_ws.bytes,
-                m as i32, rm.vocab_rank as i32, MG_H as i32,
+                sc.logits_f32.as_f32_mut(), std::ptr::null_mut(), 0,
+                m as i32, rm.vocab_rank as i32, MG_H as i32, 128,
                 MG_OUTPUT_MULT, MG_SOFTCAP, st,
             ), "lmhead_b")?;
             ck(v100_sm70_mg_argmax_batch_f32(
@@ -3405,10 +3405,10 @@ mod cuda_rt {
         let st = rm.stream.raw;
         let all_greedy = items.iter().all(|it| it.greedy);
         unsafe {
-            ck(v100_sm70_mg_fq4_lmhead_ws_f32(
+            ck(v100_sm70_q_linear_int4_affine_f32(
                 sc.x_norm.ptr, rm.lm_head.qw.as_u32(), rm.lm_head.wmeta.ptr,
-                sc.logits_f32.as_f32_mut(), sc.deq_ws.ptr, sc.deq_ws.bytes,
-                m as i32, rm.vocab_rank as i32, MG_H as i32,
+                sc.logits_f32.as_f32_mut(), std::ptr::null_mut(), 0,
+                m as i32, rm.vocab_rank as i32, MG_H as i32, 128,
                 MG_OUTPUT_MULT, MG_SOFTCAP, st,
             ), "b_lmhead")?;
         }
@@ -3631,10 +3631,10 @@ mod cuda_rt {
         let mut row_se = vec![0.0f32; m];
         let mut ll8b_to = 0u32;
         unsafe {
-            ck(v100_sm70_mg_fq4_lmhead_ws_f32(
+            ck(v100_sm70_q_linear_int4_affine_f32(
                 sc.x_norm.ptr, rm.lm_head.qw.as_u32(), rm.lm_head.wmeta.ptr,
-                sc.logits_f32.as_f32_mut(), sc.deq_ws.ptr, sc.deq_ws.bytes,
-                m as i32, rm.vocab_rank as i32, MG_H as i32,
+                sc.logits_f32.as_f32_mut(), std::ptr::null_mut(), 0,
+                m as i32, rm.vocab_rank as i32, MG_H as i32, 128,
                 MG_OUTPUT_MULT, MG_SOFTCAP, st,
             ), "dfs_lm")?;
             for i in 0..m {

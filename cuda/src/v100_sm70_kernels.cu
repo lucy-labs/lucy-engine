@@ -4523,3 +4523,7 @@ v100_status_t v100_sm70_awq_g32_expert_gemv_f16(
 #include "nemochonk_sm70.cuh"
 #include "muse_glimmer_sm70.cuh"
 #include "vision_v155_sm70.cuh"
+#include "quant_traits.cuh"
+#include "quant_gemm_sm70.cuh"
+#include "quant_gemm_sm60.cuh"
+#include "quant_dispatch.cuh"

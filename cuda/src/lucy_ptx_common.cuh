@@ -55,6 +55,24 @@ __device__ __forceinline__ uint32_t lucy_ld_stream_u32(const uint32_t* p, uint64
     return v;
 }
 
+__device__ __forceinline__ uint2 lucy_ld_stream_v2_u32(const uint2* p, uint64_t pol = 0ull) {
+    uint2 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (!defined(__CUDACC_VER_MAJOR__) || __CUDACC_VER_MAJOR__ > 11 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 4))
+    if (pol != 0ull) {
+        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(v.x), "=r"(v.y) : "l"(p), "l"(pol));
+    } else {
+        asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600
+    (void)pol;
+    asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+#else
+    (void)pol;
+    v = __ldg(p);
+#endif
+    return v;
+}
+
 __device__ __forceinline__ uint4 lucy_ld_stream_v4_u32(const uint4* p, uint64_t pol = 0ull) {
     uint4 v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (!defined(__CUDACC_VER_MAJOR__) || __CUDACC_VER_MAJOR__ > 11 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 4))
