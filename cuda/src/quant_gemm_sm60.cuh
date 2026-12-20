@@ -284,3 +284,94 @@ __global__ void sm60_q_int4_scalar_fallback_kernel(
         q_epilogue_store<F32_OUT>(y_out, (size_t)m * (size_t)N + (size_t)n, acc, out_scale, softcap);
     }
 }
+
+// SM60 (Pascal) Grouped MXFP4 MoE fallback for v100_sm70_q_moe_mxfp4_wmma_f16 (0 spill, FP32 accumulate)
+template <bool STAGE_W1>
+__global__ void __launch_bounds__(128, 4)
+sm60_q_moe_mxfp4_grp16_stage_kernel(
+    const __half* __restrict__ x_f16,
+    const uint8_t* __restrict__ w_u8,
+    const uint8_t* __restrict__ sc_u8,
+    const lucy_q_moe_grp16_t* __restrict__ groups,
+    const int32_t* __restrict__ d_num_groups,
+    void* __restrict__ y_out,
+    int32_t N, int32_t K, float clamp_scale, int32_t max_groups
+) {
+    int32_t num_groups = *d_num_groups;
+    if (num_groups <= 0) return;
+    if (num_groups > max_groups) num_groups = max_groups;
+
+    const int tid = (int)threadIdx.y * 32 + (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int32_t row = (int32_t)blockIdx.x * 4 + wid;
+    const int32_t k_blk = K >> 5;
+
+    __shared__ lucy_q_moe_grp16_t sh_grp;
+
+    for (int32_t gidx = (int32_t)blockIdx.y; gidx < num_groups; gidx += (int32_t)gridDim.y) {
+        if (tid == 0) sh_grp = groups[gidx];
+        __syncthreads();
+        const int32_t cnt = (sh_grp.count < 0) ? 0 : ((sh_grp.count > 16) ? 16 : sh_grp.count);
+        if (cnt > 0 && sh_grp.le >= 0 && row < N) {
+            const size_t ridx = (size_t)sh_grp.le * (size_t)N + (size_t)row;
+            const uint4* w_u4 = reinterpret_cast<const uint4*>(w_u8 + ridx * (size_t)(K >> 1));
+            const uint8_t* s_row = sc_u8 + ridx * (size_t)k_blk;
+            float acc[16];
+            #pragma unroll
+            for (int c = 0; c < 16; ++c) acc[c] = 0.0f;
+
+            for (int32_t g = lane; g < k_blk; g += 32) {
+                const uint8_t eb = __ldg(s_row + g);
+                if (eb == 255u) continue;
+                const float sc = (eb == 0u) ? __uint_as_float(0x00400000u) : __uint_as_float((uint32_t)eb << 23);
+                const uint4 q4 = __ldg(w_u4 + g);
+                const uint32_t qw[4] = {q4.x, q4.y, q4.z, q4.w};
+                float bdot[16];
+                #pragma unroll
+                for (int c = 0; c < 16; ++c) bdot[c] = 0.0f;
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    __half2 h0, h1, h2, h3;
+                    q_mxfp4x4_e2m1_to_h2x2(qw[b] & 0xFFFFu, h0, h1);
+                    q_mxfp4x4_e2m1_to_h2x2(qw[b] >> 16,     h2, h3);
+                    const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+                    const float2 f2 = __half22float2(h2), f3 = __half22float2(h3);
+                    const int32_t k_off = (g << 5) + (b << 3);
+                    for (int c = 0; c < cnt; ++c) {
+                        const int32_t xr = STAGE_W1 ? sh_grp.tok[c] : sh_grp.slot[c];
+                        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_f16 + (size_t)xr * (size_t)K + (size_t)k_off));
+                        const float2 x0 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
+                        const float2 x1 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
+                        const float2 x2 = __half22float2(*reinterpret_cast<const __half2*>(&xv.z));
+                        const float2 x3 = __half22float2(*reinterpret_cast<const __half2*>(&xv.w));
+                        float s = bdot[c];
+                        s = fmaf(f0.x, x0.x, s); s = fmaf(f0.y, x0.y, s);
+                        s = fmaf(f1.x, x1.x, s); s = fmaf(f1.y, x1.y, s);
+                        s = fmaf(f2.x, x2.x, s); s = fmaf(f2.y, x2.y, s);
+                        s = fmaf(f3.x, x3.x, s); s = fmaf(f3.y, x3.y, s);
+                        bdot[c] = s;
+                    }
+                }
+                for (int c = 0; c < cnt; ++c) acc[c] = fmaf(bdot[c], sc, acc[c]);
+            }
+            for (int c = 0; c < cnt; ++c) {
+                float v = acc[c];
+                v += __shfl_xor_sync(0xffffffffu, v, 16);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 2);
+                v += __shfl_xor_sync(0xffffffffu, v, 1);
+                if (lane == 0) {
+                    const size_t oidx = (size_t)sh_grp.slot[c] * (size_t)N + (size_t)row;
+                    if (STAGE_W1) {
+                        static_cast<__half*>(y_out)[oidx] = __float2half(q_clamped_relu2_f32(v, clamp_scale));
+                    } else {
+                        static_cast<float*>(y_out)[oidx] = v;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}

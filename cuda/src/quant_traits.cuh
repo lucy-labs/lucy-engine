@@ -58,16 +58,78 @@ __device__ __forceinline__ void q_int4_unpack8_to_h2x4(
     w67 = __hfma2(__hadd2(*reinterpret_cast<const __half2*>(&h67), neg1024), sc2, bias2);
 }
 
+// Mxfp4E8m0 exact PTX E2M1 unpack (4 nibbles in low 16 bits -> 2x __half2)
+__device__ __forceinline__ void q_mxfp4x4_e2m1_to_h2x2(
+    uint32_t pk16, __half2& h01, __half2& h23
+) {
+    const uint32_t pk_sh4 = pk16 << 4;
+    const uint32_t t01 = ptx_prmt_b32(pk16, pk_sh4, 0x0040u);
+    const uint32_t t23 = ptx_prmt_b32(pk16, pk_sh4, 0x1050u);
+    const uint32_t s01 = t01 & 0x80008000u;
+    const uint32_t s23 = t23 & 0x80008000u;
+    const uint32_t u01 = ptx_lop3_b32<0xF8>(s01, t01 >> 3, 0x0E000E00u);
+    const uint32_t u23 = ptx_lop3_b32<0xF8>(s23, t23 >> 3, 0x0E000E00u);
+    const uint32_t c16384_u = 0x74007400u;
+    const __half2 c16384 = *reinterpret_cast<const __half2*>(&c16384_u);
+    h01 = __hmul2(*reinterpret_cast<const __half2*>(&u01), c16384);
+    h23 = __hmul2(*reinterpret_cast<const __half2*>(&u23), c16384);
+}
+
 // Mxfp4E8m0 Per-Row Overflow-Free Scale Shift (BIAS=11 -> max |w| = 6*2^11 = 12288 < 65504)
+// Handles e==255 (MXFP4 NaN->0), e==0 (2^-127), and subnormal exact power-of-2 down to 2^-24.
 __device__ __forceinline__ __half2 q_mxfp4_shifted_scale_h2(uint8_t e_blk, uint8_t e_row_max) {
+    if (e_blk == 255u || e_row_max == 255u) return __float2half2_rn(0.0f);
     const int diff = (int)e_blk - (int)e_row_max + 11;
-    if (diff < -14) return __float2half2_rn(0.0f);
-    const int clamped = (diff > 15) ? 15 : diff;
-    const uint16_t hbits = (uint16_t)((clamped + 15) << 10);
+    if (diff < -24) return __float2half2_rn(0.0f);
+    uint16_t hbits;
+    if (diff >= -14) {
+        const int clamped = (diff > 15) ? 15 : diff;
+        hbits = (uint16_t)((clamped + 15) << 10);
+    } else {
+        hbits = (uint16_t)(1u << (diff + 24));
+    }
     const uint32_t h2bits = ((uint32_t)hbits << 16) | (uint32_t)hbits;
     return *reinterpret_cast<const __half2*>(&h2bits);
 }
 
 __device__ __forceinline__ float q_mxfp4_row_epilogue_scale(uint8_t e_row_max) {
+    if (e_row_max == 255u) return 0.0f;
     return ldexpf(1.0f, (int)e_row_max - 138); // 2^(e_row_max - 127 - 11)
+}
+
+__device__ __forceinline__ float q_clamped_relu2_f32(float x, float scale) {
+    const float c = scale * tanhf(x / scale);
+    const float r = isnan(c) ? c : ((c > 0.0f) ? c : 0.0f);
+    return r * r;
+}
+
+// Fast 0x6400 vectorized Int4Affine (GS in {32, 64, 128}) dequantization to FP16 workspace
+// (used only when caller explicitly supplies a 16B-aligned workspace for large-M >= 128 GEMM).
+template <int GS>
+__global__ void sm70_q_int4_dequant_f16_kernel(
+    const uint32_t* __restrict__ qw,
+    const __half2* __restrict__ wmeta,
+    __half* __restrict__ out_f16,
+    int32_t N, int32_t K
+) {
+    const int32_t k8 = K >> 3;
+    const int32_t n_groups = K / GS;
+    constexpr int GS_DIV8_SHIFT = (GS == 32) ? 2 : ((GS == 64) ? 3 : 4);
+    const int64_t total = (int64_t)N * (int64_t)k8;
+    const int64_t stride = (int64_t)gridDim.x * (int64_t)blockDim.x;
+    for (int64_t idx = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+         idx < total; idx += stride) {
+        const int32_t row = (int32_t)(idx / k8);
+        const int32_t w = (int32_t)(idx - (int64_t)row * k8);
+        const uint32_t word = __ldg(qw + idx);
+        const __half2 m2 = __ldg(wmeta + (size_t)row * (size_t)n_groups + (size_t)(w >> GS_DIV8_SHIFT));
+        __half2 w01, w23, w45, w67;
+        q_int4_unpack8_to_h2x4(word, __low2half2(m2), __high2half2(m2), w01, w23, w45, w67);
+        const uint4 out4 = make_uint4(
+            *reinterpret_cast<const uint32_t*>(&w01),
+            *reinterpret_cast<const uint32_t*>(&w23),
+            *reinterpret_cast<const uint32_t*>(&w45),
+            *reinterpret_cast<const uint32_t*>(&w67));
+        *reinterpret_cast<uint4*>(out_f16 + idx * 8) = out4;
+    }
 }

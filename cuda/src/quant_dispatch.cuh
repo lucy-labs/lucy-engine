@@ -166,11 +166,6 @@ static inline v100_status_t q_dispatch_int4_impl(
             return v100_sm70_mg_fq4_lmhead_f32(x_f16, qw_u32, wmeta_h2, static_cast<float*>(y_out), M, N, K, out_scale, softcap, st);
         }
     }
-    // Large-M prefill (M >= 128, F16_OUT, gs=128) with 16B-aligned scratch can leverage cuBLAS TensorOp path
-    if (!F32_OUT && group_size == 128 && qw_al16 && ws_al16 && M >= 128
-        && ws_bytes >= (size_t)N * (size_t)K * 2u) {
-        return v100_sm70_mg_fq4_linear_f16(x_f16, qw_u32, wmeta_h2, y_out, ws_f16, ws_bytes, M, N, K, st);
-    }
 #else
     if (group_size == 128 && qw_al16 && M <= 4) {
         if (!F32_OUT) {
@@ -180,6 +175,29 @@ static inline v100_status_t q_dispatch_int4_impl(
         }
     }
 #endif
+    // Large-M (M >= 128) with caller-supplied 16B-aligned workspace: dequant(0x6400) + cuBLAS peak GEMM
+    // Works across all group sizes (32/64/128) on both SM70 (TensorOp) and SM60 (Pascal FP16 GEMM).
+    if (M >= 128 && ws_al16 && ws_bytes >= (size_t)N * (size_t)K * 2u
+        && (!F32_OUT || (out_scale == 1.0f && softcap <= 0.0f))) {
+        const int64_t total = (int64_t)N * (int64_t)(K >> 3);
+        const int64_t blks64 = (total + 255) / 256;
+        const int blocks = (int)(blks64 < 4096 ? blks64 : 4096);
+        const __half2* wmp = static_cast<const __half2*>(wmeta_h2);
+        __half* wsp = static_cast<__half*>(ws_f16);
+        if (group_size == 32) {
+            sm70_q_int4_dequant_f16_kernel<32><<<blocks, 256, 0, cst>>>(qw_u32, wmp, wsp, N, K);
+        } else if (group_size == 64) {
+            sm70_q_int4_dequant_f16_kernel<64><<<blocks, 256, 0, cst>>>(qw_u32, wmp, wsp, N, K);
+        } else {
+            sm70_q_int4_dequant_f16_kernel<128><<<blocks, 256, 0, cst>>>(qw_u32, wmp, wsp, N, K);
+        }
+        if (cudaGetLastError() != cudaSuccess) return V100_ERR_CUDA;
+        if (!F32_OUT) {
+            return v100_sm70_vis_gemm_f16(x_f16, ws_f16, y_out, M, N, K, 0, st);
+        } else {
+            return v100_sm70_vis_gemm_f16_to_f32(x_f16, ws_f16, static_cast<float*>(y_out), M, N, K, 0, st);
+    }
+    }
     (void)ws_f16; (void)ws_bytes; (void)ws_al16;
     const __half* xp = static_cast<const __half*>(x_f16);
     const __half2* mp = static_cast<const __half2*>(wmeta_h2);
@@ -217,6 +235,55 @@ v100_status_t v100_sm70_q_linear_int4_affine_f32(
     float out_scale, float softcap, void* st
 ) {
     return q_dispatch_int4_impl<true>(x_f16, qw_u32, wmeta_h2, y_f32, ws_f16, ws_bytes, M, N, K, group_size, out_scale, softcap, st);
+}
+
+v100_status_t v100_sm70_q_moe_mxfp4_wmma_f16(
+    const void* h_lat_f16, const uint8_t* w1_u8, const uint8_t* sc1_u8,
+    const uint8_t* w2_u8, const uint8_t* sc2_u8,
+    const void* groups, const int32_t* d_num_groups,
+    void* mid_f16, float* y_grp_f32,
+    int32_t n_inter, int32_t k_lat, float clamp_scale, int32_t max_groups, void* st
+) {
+    if (!h_lat_f16 || !w1_u8 || !sc1_u8 || !w2_u8 || !sc2_u8
+        || !groups || !d_num_groups || !mid_f16 || !y_grp_f32
+        || n_inter <= 0 || n_inter > LUCY_Q_MAX_DIM || (n_inter & 31) != 0
+        || k_lat <= 0 || k_lat > LUCY_Q_MAX_DIM || (k_lat & 31) != 0
+        || !(clamp_scale > 0.0f) || max_groups <= 0 || max_groups > 65535)
+        return V100_ERR_INVALID_ARG;
+    if (((((uintptr_t)h_lat_f16) | ((uintptr_t)w1_u8) | ((uintptr_t)w2_u8) | ((uintptr_t)mid_f16)) & 15u) != 0u
+        || (((((uintptr_t)groups) | ((uintptr_t)d_num_groups) | ((uintptr_t)y_grp_f32)) & 3u) != 0u))
+        return V100_ERR_INVALID_ARG;
+    cudaStream_t cst = static_cast<cudaStream_t>(st);
+    const lucy_q_moe_grp16_t* gptr = static_cast<const lucy_q_moe_grp16_t*>(groups);
+    const uint32_t gy = (max_groups < 128) ? (uint32_t)max_groups : 128u;
+#ifndef LUCY_NO_WMMA
+    {
+        dim3 g1(lucy_q_ceil_div_u32(n_inter, 32u), gy);
+        sm70_q_moe_mxfp4_wmma_stage_kernel<true><<<g1, 128, 0, cst>>>(
+            static_cast<const __half*>(h_lat_f16), w1_u8, sc1_u8,
+            gptr, d_num_groups, mid_f16, n_inter, k_lat, clamp_scale, max_groups);
+        if (cudaGetLastError() != cudaSuccess) return V100_ERR_CUDA;
+        dim3 g2(lucy_q_ceil_div_u32(k_lat, 32u), gy);
+        sm70_q_moe_mxfp4_wmma_stage_kernel<false><<<g2, 128, 0, cst>>>(
+            static_cast<const __half*>(mid_f16), w2_u8, sc2_u8,
+            gptr, d_num_groups, y_grp_f32, k_lat, n_inter, clamp_scale, max_groups);
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
+#else
+    {
+        dim3 b(32, 4);
+        dim3 g1(lucy_q_ceil_div_u32(n_inter, 4u), gy);
+        sm60_q_moe_mxfp4_grp16_stage_kernel<true><<<g1, b, 0, cst>>>(
+            static_cast<const __half*>(h_lat_f16), w1_u8, sc1_u8,
+            gptr, d_num_groups, mid_f16, n_inter, k_lat, clamp_scale, max_groups);
+        if (cudaGetLastError() != cudaSuccess) return V100_ERR_CUDA;
+        dim3 g2(lucy_q_ceil_div_u32(k_lat, 4u), gy);
+        sm60_q_moe_mxfp4_grp16_stage_kernel<false><<<g2, b, 0, cst>>>(
+            static_cast<const __half*>(mid_f16), w2_u8, sc2_u8,
+            gptr, d_num_groups, y_grp_f32, k_lat, n_inter, clamp_scale, max_groups);
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+    }
+#endif
 }
 
 } // extern "C"

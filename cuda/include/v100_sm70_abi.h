@@ -681,6 +681,28 @@ v100_status_t v100_sm70_q_linear_int4_affine_f32(
     void* ws_f16, size_t ws_bytes, int32_t M, int32_t N, int32_t K, int32_t group_size,
     float out_scale, float softcap, void* st);
 
+/* Caller contract for v100_sm70_q_moe_mxfp4_wmma_f16:
+ *   - *d_num_groups <= max_groups.
+ *   - For each active group g < *d_num_groups with le >= 0 and 0 < count <= 16:
+ *       0 <= le < E (local experts), 0 <= tok[i] < M, 0 <= slot[i] < total_slots,
+ *       and all active slot[i] indices across all groups must be globally unique.
+ */
+typedef struct lucy_q_moe_grp16_t {
+    int32_t le;
+    int32_t count;
+    int32_t tok[16];
+    int32_t slot[16];
+} lucy_q_moe_grp16_t;
+
+v100_status_t v100_sm70_q_moe_mxfp4_wmma_f16(
+    const void* h_lat_f16, const uint8_t* w1_u8, const uint8_t* sc1_u8,
+    const uint8_t* w2_u8, const uint8_t* sc2_u8,
+    const void* groups, const int32_t* d_num_groups,
+    void* mid_f16, float* y_grp_f32,
+    int32_t n_inter, int32_t k_lat, float clamp_scale, int32_t max_groups, void* st);
+v100_status_t v100_sm70_vis_add_f32(
+    float* dst_f32, const float* src_f32, int64_t n, void* st);
+
 #ifdef __cplusplus
 }
 #endif

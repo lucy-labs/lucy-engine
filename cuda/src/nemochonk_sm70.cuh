@@ -693,6 +693,107 @@ __global__ void sm70_ml5_moe_build_groups_pf8_kernel(
     }
 }
 
+static constexpr size_t ML5_MOE_WS_HYB_HOT_GROUPS_OFF  = 0u;      // 256 * 136 = 34816 B
+static constexpr size_t ML5_MOE_WS_HYB_COLD_GROUPS_OFF = 34816u;  // 1280 * 72 = 92160 B (256B aligned)
+static constexpr size_t ML5_MOE_WS_HYB_NUMS_OFF        = 126976u; // [0]=n_hot, [1]=n_cold
+static constexpr size_t ML5_MOE_WS_HYB_YGRP_OFF        = 127232u; // 256B aligned
+static constexpr size_t ML5_MOE_WS_HYB_MIN_BYTES       = 127232u + (size_t)1280u * 768u * sizeof(float); // 3.87 MiB <= 4.50 MiB
+static constexpr int32_t ML5_MOE_HYB_HOT_THRESH        = 6;       // >=6 tokens/expert -> WMMA16; 1..5 -> HBM-bound c8
+
+/* Deterministic 128-thread hybrid group builder: routes hot experts (>=6 tokens, packed up to 16/grp)
+ * to Volta WMMA16 Tensor Cores and cold experts (1..5 tokens) to HBM-bandwidth-bound c8 scalar kernel. */
+__global__ void sm70_ml5_moe_build_groups_hybrid_kernel(
+    const int32_t* __restrict__ topk_ids,
+    lucy_q_moe_grp16_t* __restrict__ hot_groups,
+    sm70_ml5_moe_grp8_t* __restrict__ cold_groups,
+    int32_t* __restrict__ d_nums,
+    int32_t M, int32_t top_k, int32_t e_start, int32_t e_local
+) {
+    __shared__ int32_t sh_tids[1280];
+    __shared__ int32_t sh_hot_off[128];
+    __shared__ int32_t sh_cold_off[128];
+    const int32_t tid = threadIdx.x;
+    int32_t total = M * top_k;
+    if (total > 1280) total = 1280;
+    for (int32_t s = tid; s < total; s += 128) {
+        sh_tids[s] = topk_ids[s];
+    }
+    __syncthreads();
+    const int64_t target_e = (int64_t)e_start + (int64_t)tid;
+    int32_t my_cnt = 0;
+    if (tid < e_local) {
+        for (int32_t s = 0; s < total; ++s) {
+            if ((int64_t)sh_tids[s] == target_e) my_cnt += 1;
+        }
+        if (my_cnt >= ML5_MOE_HYB_HOT_THRESH) {
+            sh_hot_off[tid] = (my_cnt + 15) >> 4;
+            sh_cold_off[tid] = 0;
+        } else {
+            sh_hot_off[tid] = 0;
+            sh_cold_off[tid] = (my_cnt > 0) ? 1 : 0;
+        }
+    } else if (tid < 128) {
+        sh_hot_off[tid] = 0;
+        sh_cold_off[tid] = 0;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int32_t h_acc = 0, c_acc = 0;
+        const int32_t lim = (e_local < 128) ? e_local : 128;
+        for (int32_t e = 0; e < lim; ++e) {
+            int32_t hg = sh_hot_off[e];
+            int32_t cg = sh_cold_off[e];
+            sh_hot_off[e] = h_acc;
+            sh_cold_off[e] = c_acc;
+            h_acc += hg;
+            c_acc += cg;
+        }
+        if (h_acc > 256) h_acc = 256;
+        if (c_acc > 1280) c_acc = 1280;
+        d_nums[0] = h_acc;
+        d_nums[1] = c_acc;
+    }
+    __syncthreads();
+    if (tid < e_local && my_cnt > 0) {
+        if (my_cnt >= ML5_MOE_HYB_HOT_THRESH) {
+            int32_t g_out = sh_hot_off[tid];
+            lucy_q_moe_grp16_t cur;
+            cur.le = tid;
+            cur.count = 0;
+            for (int32_t s = 0; s < total; ++s) {
+                if ((int64_t)sh_tids[s] == target_e) {
+                    cur.tok[cur.count] = s / top_k;
+                    cur.slot[cur.count] = s;
+                    cur.count += 1;
+                    if (cur.count == 16) {
+                        if (g_out < 256) hot_groups[g_out] = cur;
+                        g_out += 1;
+                        cur.count = 0;
+                    }
+                }
+            }
+            if (cur.count > 0 && g_out < 256) {
+                hot_groups[g_out] = cur;
+            }
+        } else {
+            int32_t g_out = sh_cold_off[tid];
+            sm70_ml5_moe_grp8_t cur;
+            cur.le = tid;
+            cur.count = 0;
+            for (int32_t s = 0; s < total; ++s) {
+                if ((int64_t)sh_tids[s] == target_e) {
+                    cur.tok[cur.count] = s / top_k;
+                    cur.slot[cur.count] = s;
+                    cur.count += 1;
+                }
+            }
+            if (cur.count > 0 && g_out < 1280) {
+                cold_groups[g_out] = cur;
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256, 3)
 sm70_ml5_mxfp4_w1_grp768_c8_kernel(
     const __half* __restrict__ h_lat_f16,
@@ -2915,6 +3016,36 @@ v100_status_t v100_sm70_ml5_mxfp4_latent_moe_ws_f16(
         sm70_ml5_moe_reduce_slots768_kernel<<<M, 256, 0, cst>>>(
             ws_y_grp, topk_ids, topk_weights, (__half*)y_f16, M, top_k, e_start, e_local);
         return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+#ifndef LUCY_NO_WMMA
+    } else if (moe_ws && moe_ws_bytes >= ML5_MOE_WS_HYB_MIN_BYTES && ((((uintptr_t)moe_ws) & 15u) == 0u)
+        && M >= 32 && M <= 128 && d_lat == 768 && d_inter == 4096 && m_topk <= 1280 && e_local <= 128) {
+        uint8_t* ws_base = static_cast<uint8_t*>(moe_ws);
+        lucy_q_moe_grp16_t* ws_hot = reinterpret_cast<lucy_q_moe_grp16_t*>(ws_base + ML5_MOE_WS_HYB_HOT_GROUPS_OFF);
+        sm70_ml5_moe_grp8_t* ws_cold = reinterpret_cast<sm70_ml5_moe_grp8_t*>(ws_base + ML5_MOE_WS_HYB_COLD_GROUPS_OFF);
+        int32_t* ws_nums = reinterpret_cast<int32_t*>(ws_base + ML5_MOE_WS_HYB_NUMS_OFF);
+        float* ws_y_grp = reinterpret_cast<float*>(ws_base + ML5_MOE_WS_HYB_YGRP_OFF);
+        sm70_ml5_moe_build_groups_hybrid_kernel<<<1, 128, 0, cst>>>(
+            topk_ids, ws_hot, ws_cold, ws_nums, M, top_k, e_start, e_local);
+        if (cudaGetLastError() != cudaSuccess) return V100_ERR_CUDA;
+        // 1. Hot experts (>=6 tokens/expert) -> Volta WMMA16 Tensor Cores (max 256 groups)
+        int32_t hot_max = (int32_t)((m_topk + 5) / 6);
+        if (hot_max > 256) hot_max = 256;
+        v100_status_t st_wmma = v100_sm70_q_moe_mxfp4_wmma_f16(
+            h_lat_f16, w1_u8, sc1_u8, w2_u8, sc2_u8,
+            ws_hot, ws_nums + 0, mid_f16, ws_y_grp,
+            d_inter, d_lat, clamp_scale, hot_max, st);
+        if (st_wmma != V100_OK) return st_wmma;
+        // 2. Cold experts (1..5 tokens/expert) -> HBM-bound c8 scalar kernel
+        dim3 b(32, 8);
+        int32_t gy = (m_topk < 96) ? (int32_t)m_topk : 96;
+        sm70_ml5_mxfp4_w1_grp768_c8_kernel<<<dim3(128, gy), b, 0, cst>>>(
+            (const __half*)h_lat_f16, w1_u8, sc1_u8, ws_cold, ws_nums + 1, (__half*)mid_f16, clamp_scale);
+        sm70_ml5_mxfp4_w2_grp768_c8_kernel<<<dim3(96, gy), b, 0, cst>>>(
+            (const __half*)mid_f16, w2_u8, sc2_u8, ws_cold, ws_nums + 1, ws_y_grp);
+        sm70_ml5_moe_reduce_slots768_kernel<<<M, 256, 0, cst>>>(
+            ws_y_grp, topk_ids, topk_weights, (__half*)y_f16, M, top_k, e_start, e_local);
+        return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+#endif
     } else if (moe_ws && moe_ws_bytes >= ML5_MOE_WS_PF8_MIN_BYTES && ((((uintptr_t)moe_ws) & 15u) == 0u)
         && M > 24 && M <= 128 && d_lat == 768 && d_inter == 4096 && m_topk <= 1280 && e_local <= 128) {
         uint8_t* ws_base = static_cast<uint8_t*>(moe_ws);

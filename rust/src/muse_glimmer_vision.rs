@@ -424,6 +424,49 @@ pub struct MuseEncodedImage {
     pub embeds_f16: Vec<u16>,
 }
 
+/// Repack Muse-Glimmer Vision Q4A (`packed` sequential nibbles + separate `scale_f16`/`vmin_f16`)
+/// into Unified `Int4Affine` layout (`qw_u32`: byte `j` holds `lo4=q[j], hi4=q[4+j]`; `wmeta_h2`: `{scale, vmin}`).
+pub fn repack_q4a_to_int4_affine(
+    packed: &[u8],
+    scale_f16: &[u8],
+    vmin_f16: &[u8],
+    n: usize,
+    k: usize,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if n == 0 || k == 0 || (k & 31) != 0 {
+        return Err(format!("repack_q4a invalid shape {}x{}", n, k));
+    }
+    let exp_pk = n.checked_mul(k / 2).ok_or_else(|| "repack_q4a overflow".to_string())?;
+    let exp_grp = n.checked_mul(k / 32).ok_or_else(|| "repack_q4a grp overflow".to_string())?;
+    if packed.len() != exp_pk || scale_f16.len() != exp_grp * 2 || vmin_f16.len() != exp_grp * 2 {
+        return Err("repack_q4a buffer size mismatch".to_string());
+    }
+    let mut qw = vec![0u8; exp_pk];
+    // Each 4-byte block holds 8 sequential nibbles [q0..q7]:
+    // input byte b has lo4=q[2b], hi4=q[2b+1].
+    // output byte j (0..4) has lo4=q[j], hi4=q[4+j].
+    for (src, dst) in packed.chunks_exact(4).zip(qw.chunks_exact_mut(4)) {
+        let q = [
+            src[0] & 0x0Fu8, src[0] >> 4,
+            src[1] & 0x0Fu8, src[1] >> 4,
+            src[2] & 0x0Fu8, src[2] >> 4,
+            src[3] & 0x0Fu8, src[3] >> 4,
+        ];
+        dst[0] = q[0] | (q[4] << 4);
+        dst[1] = q[1] | (q[5] << 4);
+        dst[2] = q[2] | (q[6] << 4);
+        dst[3] = q[3] | (q[7] << 4);
+    }
+    let mut wmeta = vec![0u8; exp_grp * 4];
+    for g in 0..exp_grp {
+        wmeta[g * 4 + 0] = scale_f16[g * 2 + 0];
+        wmeta[g * 4 + 1] = scale_f16[g * 2 + 1];
+        wmeta[g * 4 + 2] = vmin_f16[g * 2 + 0];
+        wmeta[g * 4 + 3] = vmin_f16[g * 2 + 1];
+    }
+    Ok((qw, wmeta))
+}
+
 #[cfg(feature = "cuda")]
 mod cuda_impl {
     use super::*;
@@ -440,9 +483,8 @@ mod cuda_impl {
     use crate::vision_runtime::cuda_buf::{BufStore, DevBuf, StreamWrap};
 
     struct Q4aStore {
-        packed: BufStore,
-        scale: BufStore,
-        vmin: BufStore,
+        qw: BufStore,
+        wmeta: BufStore,
         bias: BufStore,
         n: i32,
         k: i32,
@@ -517,10 +559,10 @@ mod cuda_impl {
         let sc = read_bf16_as_f16_bytes(st_files, &format!("{}.weight_scale", prefix), exp_grp)?;
         let mn = read_bf16_as_f16_bytes(st_files, &format!("{}.weight_min", prefix), exp_grp)?;
         let bi = read_bf16_as_f16_bytes(st_files, &format!("{}.bias", prefix), nu)?;
+        let (qw_bytes, wmeta_bytes) = repack_q4a_to_int4_affine(&pk, &sc, &mn, nu, ku)?;
         Ok(Q4aStore {
-            packed: BufStore::create(dev, &pk, stream_mode, st)?,
-            scale: BufStore::create(dev, &sc, stream_mode, st)?,
-            vmin: BufStore::create(dev, &mn, stream_mode, st)?,
+            qw: BufStore::create(dev, &qw_bytes, stream_mode, st)?,
+            wmeta: BufStore::create(dev, &wmeta_bytes, stream_mode, st)?,
             bias: BufStore::create(dev, &bi, stream_mode, st)?,
             n,
             k,
@@ -638,11 +680,11 @@ mod cuda_impl {
                     + adapter_fc1.bytes() + adapter_fc2.bytes() + vision_proj.bytes();
                 for l in &layers {
                     b += l.norm1_w.bytes() + l.norm1_b.bytes() + l.norm2_w.bytes() + l.norm2_b.bytes()
-                        + l.q.packed.bytes() + l.q.scale.bytes() + l.q.vmin.bytes() + l.q.bias.bytes()
-                        + l.k.packed.bytes() + l.k.scale.bytes() + l.k.vmin.bytes() + l.k.bias.bytes()
+                        + l.q.qw.bytes() + l.q.wmeta.bytes() + l.q.bias.bytes()
+                        + l.k.qw.bytes() + l.k.wmeta.bytes() + l.k.bias.bytes()
                         + l.v.weight.bytes() + l.v.scale.bytes() + l.v.bias.bytes()
-                        + l.proj.packed.bytes() + l.proj.scale.bytes() + l.proj.vmin.bytes() + l.proj.bias.bytes()
-                        + l.fc1.packed.bytes() + l.fc1.scale.bytes() + l.fc1.vmin.bytes() + l.fc1.bias.bytes()
+                        + l.proj.qw.bytes() + l.proj.wmeta.bytes() + l.proj.bias.bytes()
+                        + l.fc1.qw.bytes() + l.fc1.wmeta.bytes() + l.fc1.bias.bytes()
                         + l.fc2.weight.bytes() + l.fc2.scale.bytes() + l.fc2.bias.bytes();
                 }
                 b
@@ -714,33 +756,35 @@ mod cuda_impl {
             let max_w_f16_bytes = (MG_VIS_PROJ_H * MG_VIS_TEXT_H).max(MG_VIS_INTER * MG_VIS_H) * 2; // 54.5 MiB
             let d_deq = DevBuf::alloc(dev, max_w_f16_bytes)?;
             let d_stage_p = DevBuf::alloc(dev, if g.stream_mode { MG_VIS_INTER * MG_VIS_H } else { 64 })?; // 13.7 MiB max (fc2 i8)
-            let d_stage_s = DevBuf::alloc(dev, if g.stream_mode { MG_VIS_INTER * (MG_VIS_H / 32) * 2 } else { 64 })?;
-            let d_stage_m = DevBuf::alloc(dev, if g.stream_mode { MG_VIS_INTER * (MG_VIS_H / 32) * 2 } else { 64 })?;
+            let d_stage_s = DevBuf::alloc(dev, if g.stream_mode { MG_VIS_INTER * (MG_VIS_H / 32) * 4 } else { 64 })?;
             let d_stage_b = DevBuf::alloc(dev, if g.stream_mode { MG_VIS_INTER * 2 } else { 64 })?;
             let d_stage_nw = DevBuf::alloc(dev, if g.stream_mode { MG_VIS_H * 2 } else { 64 })?;
             let d_stage_nb = DevBuf::alloc(dev, if g.stream_mode { MG_VIS_H * 2 } else { 64 })?;
 
-            // Helper closures for Q4A / Q8S linear: Y = X @ W^T + bias (FP16 or FP32 residual accumulate)
-            let run_q4a = |x_ptr: *const c_void, w: &Q4aStore, y_ptr: *mut c_void, m_rows: i32, acc: i32| -> Result<(), String> {
-                let p_ptr = w.packed.ptr_on_gpu(&d_stage_p, st)?;
-                let s_ptr = w.scale.ptr_on_gpu(&d_stage_s, st)?;
-                let mn_ptr = w.vmin.ptr_on_gpu(&d_stage_m, st)?;
+            // Helper closures for Q4A (0-scratch Unified Int4Affine gs=32) & Q8S linear: Y = X @ W^T + bias
+            let run_q4a = |x_ptr: *const c_void, w: &Q4aStore, y_ptr: *mut c_void, m_rows: i32| -> Result<(), String> {
+                let qw_ptr = w.qw.ptr_on_gpu(&d_stage_p, st)?;
+                let wm_ptr = w.wmeta.ptr_on_gpu(&d_stage_s, st)?;
                 let b_ptr = w.bias.ptr_on_gpu(&d_stage_b, st)?;
                 unsafe {
-                    ck(v100_sm70_vis_deq_q4a_f16(p_ptr as *const u8, s_ptr, mn_ptr, d_deq.ptr(), w.n, w.k, st), "deq_q4a")?;
-                    ck(v100_sm70_vis_gemm_f16(x_ptr, d_deq.ptr(), y_ptr, m_rows, w.n, w.k, acc, st), "gemm_q4a")?;
+                    ck(v100_sm70_q_linear_int4_affine_f16(
+                        x_ptr, qw_ptr as *const u32, wm_ptr, y_ptr,
+                        d_deq.ptr(), max_w_f16_bytes, m_rows, w.n, w.k, 32, st,
+                    ), "q4a_int4_f16")?;
                     ck(v100_sm70_vis_add_bias_f16(y_ptr, b_ptr, m_rows, w.n, st), "bias_q4a")?;
                 }
                 Ok(())
             };
-            let run_q4a_f32 = |x_ptr: *const c_void, w: &Q4aStore, y_f32: *mut f32, m_rows: i32, acc: i32| -> Result<(), String> {
-                let p_ptr = w.packed.ptr_on_gpu(&d_stage_p, st)?;
-                let s_ptr = w.scale.ptr_on_gpu(&d_stage_s, st)?;
-                let mn_ptr = w.vmin.ptr_on_gpu(&d_stage_m, st)?;
+            let run_q4a_f32_acc = |x_ptr: *const c_void, w: &Q4aStore, y_f32: *mut f32, tmp_f32: *mut f32, m_rows: i32| -> Result<(), String> {
+                let qw_ptr = w.qw.ptr_on_gpu(&d_stage_p, st)?;
+                let wm_ptr = w.wmeta.ptr_on_gpu(&d_stage_s, st)?;
                 let b_ptr = w.bias.ptr_on_gpu(&d_stage_b, st)?;
                 unsafe {
-                    ck(v100_sm70_vis_deq_q4a_f16(p_ptr as *const u8, s_ptr, mn_ptr, d_deq.ptr(), w.n, w.k, st), "deq_q4a")?;
-                    ck(v100_sm70_vis_gemm_f16_to_f32(x_ptr, d_deq.ptr(), y_f32, m_rows, w.n, w.k, acc, st), "gemm_q4a_f32")?;
+                    ck(v100_sm70_q_linear_int4_affine_f32(
+                        x_ptr, qw_ptr as *const u32, wm_ptr, tmp_f32,
+                        d_deq.ptr(), max_w_f16_bytes, m_rows, w.n, w.k, 32, 1.0f32, 0.0f32, st,
+                    ), "q4a_int4_f32")?;
+                    ck(v100_sm70_vis_add_f32(y_f32, tmp_f32, (m_rows as i64) * (w.n as i64), st), "q4a_acc_f32")?;
                     ck(v100_sm70_vis_add_bias_f32(y_f32, b_ptr, m_rows, w.n, st), "bias_q4a_f32")?;
                 }
                 Ok(())
@@ -821,8 +865,8 @@ mod cuda_impl {
                 unsafe {
                     ck(v100_sm70_vis_layernorm_f32_to_f16(d_h_f32.ptr() as *const f32, n1w, n1b, d_h_f16.ptr(), s as i32, MG_VIS_H as i32, MG_VIS_EPS, st), "n1")?;
                 }
-                run_q4a(d_h_f16.ptr(), &lyr.q, d_q.ptr(), s as i32, 0)?;
-                run_q4a(d_h_f16.ptr(), &lyr.k, d_k.ptr(), s as i32, 0)?;
+                run_q4a(d_h_f16.ptr(), &lyr.q, d_q.ptr(), s as i32)?;
+                run_q4a(d_h_f16.ptr(), &lyr.k, d_k.ptr(), s as i32)?;
                 run_q8s(d_h_f16.ptr(), &lyr.v, d_v.ptr(), s as i32, 0)?;
                 unsafe {
                     ck(v100_sm70_vis_rope2d_f16(d_q.ptr(), d_k.ptr(), d_cos.ptr() as *const f32, d_sin.ptr() as *const f32, s as i32, MG_VIS_HEADS as i32, MG_VIS_HD as i32, 0, st), "rope2d")?;
@@ -830,14 +874,14 @@ mod cuda_impl {
                     ck(v100_sm70_vis_varlen_attn_f16(d_q.ptr(), d_k.ptr(), d_v.ptr(), d_ao.ptr(), cu_ptr, n_segs, s as i32, MG_VIS_HEADS as i32, MG_VIS_HD as i32, scale, st), "attn")?;
                 }
                 // h_f32 += proj(ao)
-                run_q4a_f32(d_ao.ptr(), &lyr.proj, d_h_f32.ptr() as *mut f32, s as i32, 1)?;
+                run_q4a_f32_acc(d_ao.ptr(), &lyr.proj, d_h_f32.ptr() as *mut f32, d_h_f32_tmp.ptr() as *mut f32, s as i32)?;
 
                 let n2w = lyr.norm2_w.ptr_on_gpu(&d_stage_nw, st)?;
                 let n2b = lyr.norm2_b.ptr_on_gpu(&d_stage_nb, st)?;
                 unsafe {
                     ck(v100_sm70_vis_layernorm_f32_to_f16(d_h_f32.ptr() as *const f32, n2w, n2b, d_h_f16.ptr(), s as i32, MG_VIS_H as i32, MG_VIS_EPS, st), "n2")?;
                 }
-                run_q4a(d_h_f16.ptr(), &lyr.fc1, d_mlp.ptr(), s as i32, 0)?;
+                run_q4a(d_h_f16.ptr(), &lyr.fc1, d_mlp.ptr(), s as i32)?;
                 unsafe {
                     ck(v100_sm70_vis_gelu_f16(d_mlp.ptr(), (s * MG_VIS_INTER) as i64, 0, st), "mlp_gelu")?;
                 }
@@ -995,5 +1039,72 @@ mod tests {
         let (rh2, rw2) = mg_smart_resize(8192, 1, 64);
         let toks2 = (rh2 / (MG_VIS_PATCH * MG_VIS_MERGE)) * (rw2 / (MG_VIS_PATCH * MG_VIS_MERGE));
         assert!(toks2 >= 1 && toks2 <= 64, "toks2={} exceeded 64 ({}x{})", toks2, rh2, rw2);
+    }
+
+    #[test]
+    fn test_repack_q4a_to_int4_affine_exact() {
+        let (n, k) = (2usize, 32usize);
+        let mut packed = vec![0u8; n * (k / 2)];
+        for r in 0..n {
+            for c in 0..(k / 2) {
+                let q0 = ((r * 7 + 2 * c) & 15) as u8;
+                let q1 = ((r * 7 + 2 * c + 1) & 15) as u8;
+                packed[r * (k / 2) + c] = q0 | (q1 << 4);
+            }
+        }
+        let scale: Vec<u8> = [0x00u8, 0x3Cu8, 0x00u8, 0x38u8].to_vec();
+        let vmin: Vec<u8> = [0x00u8, 0xBCu8, 0x00u8, 0xB8u8].to_vec();
+        let (qw, wm) = repack_q4a_to_int4_affine(&packed, &scale, &vmin, n, k).unwrap();
+        assert_eq!(qw.len(), packed.len());
+        assert_eq!(wm, vec![0x00, 0x3C, 0x00, 0xBC, 0x00, 0x38, 0x00, 0xB8]);
+        // Verify nibble order: for every 4-byte word, byte j has lo4=q[j], hi4=q[4+j]
+        for r in 0..n {
+            for w in 0..(k / 8) {
+                let off = r * (k / 2) + w * 4;
+                for j in 0..4 {
+                    let b = qw[off + j];
+                    let exp_lo = ((r * 7 + w * 8 + j) & 15) as u8;
+                    let exp_hi = ((r * 7 + w * 8 + 4 + j) & 15) as u8;
+                    assert_eq!(b & 0x0F, exp_lo);
+                    assert_eq!(b >> 4, exp_hi);
+                }
+            }
+        }
+        // Multi-group-per-row verification (n=3, k=96 -> 3 groups of 32 per row)
+        let (n2, k2) = (3usize, 96usize);
+        let ng2 = k2 / 32;
+        let mut packed2 = vec![0u8; n2 * (k2 / 2)];
+        for r in 0..n2 {
+            for c in 0..(k2 / 2) {
+                let q0 = ((r * 11 + 2 * c + 3) & 15) as u8;
+                let q1 = ((r * 11 + 2 * c + 4) & 15) as u8;
+                packed2[r * (k2 / 2) + c] = q0 | (q1 << 4);
+            }
+        }
+        let mut sc2 = vec![0u8; n2 * ng2 * 2];
+        let mut vm2 = vec![0u8; n2 * ng2 * 2];
+        for idx in 0..(n2 * ng2) {
+            sc2[idx * 2] = (idx as u8).wrapping_mul(3);
+            sc2[idx * 2 + 1] = 0x3C;
+            vm2[idx * 2] = (idx as u8).wrapping_mul(5);
+            vm2[idx * 2 + 1] = 0xBC;
+        }
+        let (qw2, wm2) = repack_q4a_to_int4_affine(&packed2, &sc2, &vm2, n2, k2).unwrap();
+        assert_eq!(qw2.len(), packed2.len());
+        assert_eq!(wm2.len(), n2 * ng2 * 4);
+        for idx in 0..(n2 * ng2) {
+            assert_eq!(&wm2[idx * 4..idx * 4 + 2], &sc2[idx * 2..idx * 2 + 2]);
+            assert_eq!(&wm2[idx * 4 + 2..idx * 4 + 4], &vm2[idx * 2..idx * 2 + 2]);
+        }
+        for r in 0..n2 {
+            for w in 0..(k2 / 8) {
+                let off = r * (k2 / 2) + w * 4;
+                for j in 0..4 {
+                    let b = qw2[off + j];
+                    assert_eq!(b & 0x0F, ((r * 11 + w * 8 + j + 3) & 15) as u8);
+                    assert_eq!(b >> 4, ((r * 11 + w * 8 + 4 + j + 3) & 15) as u8);
+                }
+            }
+        }
     }
 }

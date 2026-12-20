@@ -626,6 +626,13 @@ __global__ void sm70_vis_gather_rows_f32_kernel(
     for (int32_t d = threadIdx.x; d < D; d += blockDim.x) dr[d] = sr[d];
 }
 
+
+__global__ void sm70_vis_add_f32_kernel(float* __restrict__ dst, const float* __restrict__ src, uint64_t n) {
+    uint64_t idx = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
+    const uint64_t stride = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
+    for (; idx < n; idx += stride) dst[idx] += src[idx];
+}
+
 extern "C" {
 
 v100_status_t v100_sm70_vis_gemm_f16_to_f32(
@@ -869,4 +876,19 @@ v100_status_t v100_sm70_vis_patch_merge_2x2_f16(
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
 }
 
+
+v100_status_t v100_sm70_vis_add_f32(
+    float* dst_f32, const float* src_f32, int64_t n, void* st
+) {
+    if (n < 0) return V100_ERR_INVALID_ARG;
+    if (n == 0) return V100_OK;
+    const int64_t max_elems = (int64_t)(0x7FFFFFFFFFFFFFFFULL / sizeof(float));
+    if (n > max_elems) return V100_ERR_INVALID_ARG;
+    if (!dst_f32 || !src_f32) return V100_ERR_INVALID_ARG;
+    if ((((uintptr_t)dst_f32 | (uintptr_t)src_f32) & 3u) != 0u) return V100_ERR_INVALID_ARG;
+    int64_t blks = 1 + (n - 1) / 256;
+    int grid = (int)(blks < 4096 ? blks : 4096);
+    sm70_vis_add_f32_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(st)>>>(dst_f32, src_f32, (uint64_t)n);
+    return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;
+}
 } // extern "C"

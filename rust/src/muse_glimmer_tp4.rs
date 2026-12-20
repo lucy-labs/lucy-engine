@@ -2742,8 +2742,8 @@ mod cuda_rt {
     unsafe fn fq4_lin(
         x: *const c_void, w: &Fq4Dev, y: *mut c_void, sc: &RankScratch, m: i32, st: *mut c_void, ctx: &str,
     ) -> Result<(), String> {
-        ck(v100_sm70_mg_fq4_linear_f16(
-            x, w.qw.as_u32(), w.wmeta.ptr, y, sc.deq_ws.ptr, sc.deq_ws.bytes, m, w.n, w.k, st,
+        ck(v100_sm70_q_linear_int4_affine_f16(
+            x, w.qw.as_u32(), w.wmeta.ptr, y, sc.deq_ws.ptr, sc.deq_ws.bytes, m, w.n, w.k, 128, st,
         ), ctx)
     }
 
