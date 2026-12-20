@@ -27,6 +27,15 @@ pub const NEMOCHONK_EOS_ID: i32 = 2;
 pub const NEMOCHONK_THINK_START_ID: i32 = 34;
 pub const NEMOCHONK_THINK_END_ID: i32 = 35;
 pub const MAX_BATCH: usize = 64;
+
+fn nemochonk_dsa_cpu_topk_from_env() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var("LUCY_ML5_DSA_CPU_TOPK")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+            .unwrap_or(false)
+    })
+}
 pub const MAX_HTTP_CONNS: usize = 128;
 pub const MAX_QUEUE_DEPTH: usize = 128;
 pub const MAX_MTP_DEPTH: usize = 3;
@@ -1102,7 +1111,7 @@ mod cuda_impl {
         beta_raw: DevBuf, decay_raw: DevBuf, gate_raw: DevBuf, gdp_o: DevBuf, gdp_og: DevBuf,
         dsa_qkv: DevBuf, dsa_q: DevBuf, dsa_k: DevBuf, dsa_v: DevBuf, dsa_o: DevBuf,
         idx_qin: DevBuf, idx_q: DevBuf, idx_k_raw: DevBuf, idx_k: DevBuf, idx_w: DevBuf,
-        idx_score_batch: usize, idx_scores: DevBuf, idx_sel: DevBuf,
+        idx_score_batch: usize, idx_scores_elems: usize, idx_scores: DevBuf, idx_sel: DevBuf,
         idx_host_scores: std::cell::RefCell<Vec<f32>>,
         idx_host_sel: std::cell::RefCell<Vec<i32>>,
         router_logits: DevBuf, topk_ids: DevBuf, topk_wts: DevBuf,
@@ -1167,6 +1176,7 @@ mod cuda_impl {
                 idx_k: DevBuf::alloc(dev_id, c * 128 * 2)?,
                 idx_w: DevBuf::alloc(dev_id, c * 4 * 4)?,
                 idx_score_batch,
+                idx_scores_elems: idx_score_batch * max_seq.max(1),
                 idx_scores: DevBuf::alloc(dev_id, idx_score_batch * max_seq.max(1) * 4)?,
                 idx_sel: DevBuf::alloc(dev_id, c * DSA_TOPK * 4)?,
                 idx_host_scores: std::cell::RefCell::new(Vec::new()),
@@ -2626,46 +2636,74 @@ mod cuda_impl {
                     ml5_linear_f16(sc.idx_qin.ptr, d.idx_wq_b.ptr, sc.idx_q.ptr, m, (DSA_IDX_HEADS * DSA_IDX_DIM) as i32, 3072, st, "dsa_idx_wqb")?;
                     ck(v100_sm70_ds41_f16_gemv_f32out(sc.x_att.ptr, d.idx_weights_proj.ptr, sc.idx_w.as_f32_mut(), m, DSA_IDX_HEADS as i32, 3072, DSA_IDX_W_SCALE, st), "dsa_idx_wproj")?;
 
-                    let batch_cap = sc.idx_score_batch.max(1);
-                    let mut host_scores = sc.idx_host_scores.borrow_mut();
-                    let mut host_sel = sc.idx_host_sel.borrow_mut();
-                    let need_sel = m_u * DSA_TOPK;
-                    if host_sel.len() < need_sel {
-                        host_sel.resize(need_sel, -1);
+                    if m_u > MAX_PREFILL_CHUNK {
+                        return Err(format!("DSA m={} > MAX_PREFILL_CHUNK={}", m_u, MAX_PREFILL_CHUNK));
                     }
-                    let mut sub_off = 0usize;
-                    while sub_off < m_u {
-                        let sub_m = (m_u - sub_off).min(batch_cap);
-                        let sub_kv = (pos_u + sub_off + sub_m).min(max_u);
-                        let n_sc = sub_m * sub_kv;
-                        if host_scores.len() < n_sc {
-                            host_scores.resize(n_sc, 0.0);
+                    if nemochonk_dsa_cpu_topk_from_env() {
+                        let batch_cap = sc.idx_score_batch.max(1);
+                        let mut host_scores = sc.idx_host_scores.borrow_mut();
+                        let mut host_sel = sc.idx_host_sel.borrow_mut();
+                        let need_sel = m_u * DSA_TOPK;
+                        if host_sel.len() < need_sel {
+                            host_sel.resize(need_sel, -1);
                         }
-                        let iq_ptr = (sc.idx_q.ptr as *const u8).add(sub_off * DSA_IDX_HEADS * DSA_IDX_DIM * 2) as *const c_void;
-                        let iw_ptr = sc.idx_w.as_f32().add(sub_off * DSA_IDX_HEADS);
-                        ck(v100_sm70_ds41_csa2_indexer_score_f16(
-                            iq_ptr, iw_ptr, ik_fp4_slot as *const u8, ik_sc_slot as *const u8,
-                            sc.idx_scores.as_f32_mut(), sub_m as i32,
-                            DSA_IDX_HEADS as i32, DSA_IDX_DIM as i32, 0, sub_kv as i32, st,
-                        ), "dsa_idx_score")?;
-                        ck(v100_sm70_memcpy_d2h(host_scores.as_mut_ptr() as *mut c_void, sc.idx_scores.ptr, n_sc * 4, st), "dsa_idx_d2h")?;
-                        ck(v100_sm70_stream_sync(st), "dsa_idx_sync")?;
-                        select_dsa_topk_causal(
-                            &host_scores[..n_sc],
-                            sub_kv,
-                            pos_u + sub_off,
-                            sub_m,
-                            max_u,
-                            DSA_TOPK,
-                            &mut host_sel[sub_off * DSA_TOPK..(sub_off + sub_m) * DSA_TOPK],
-                        );
-                        sub_off += sub_m;
+                        let mut sub_off = 0usize;
+                        while sub_off < m_u {
+                            let sub_m = (m_u - sub_off).min(batch_cap);
+                            let sub_kv = (pos_u + sub_off + sub_m).min(max_u);
+                            let n_sc = sub_m * sub_kv;
+                            if host_scores.len() < n_sc {
+                                host_scores.resize(n_sc, 0.0);
+                            }
+                            let iq_ptr = (sc.idx_q.ptr as *const u8).add(sub_off * DSA_IDX_HEADS * DSA_IDX_DIM * 2) as *const c_void;
+                            let iw_ptr = sc.idx_w.as_f32().add(sub_off * DSA_IDX_HEADS);
+                            ck(v100_sm70_ds41_csa2_indexer_score_f16(
+                                iq_ptr, iw_ptr, ik_fp4_slot as *const u8, ik_sc_slot as *const u8,
+                                sc.idx_scores.as_f32_mut(), sub_m as i32,
+                                DSA_IDX_HEADS as i32, DSA_IDX_DIM as i32, 0, sub_kv as i32, st,
+                            ), "dsa_idx_score")?;
+                            ck(v100_sm70_memcpy_d2h(host_scores.as_mut_ptr() as *mut c_void, sc.idx_scores.ptr, n_sc * 4, st), "dsa_idx_d2h")?;
+                            ck(v100_sm70_stream_sync(st), "dsa_idx_sync")?;
+                            select_dsa_topk_causal(
+                                &host_scores[..n_sc],
+                                sub_kv,
+                                pos_u + sub_off,
+                                sub_m,
+                                max_u,
+                                DSA_TOPK,
+                                &mut host_sel[sub_off * DSA_TOPK..(sub_off + sub_m) * DSA_TOPK],
+                            );
+                            sub_off += sub_m;
+                        }
+                        ck(v100_sm70_memcpy_h2d(sc.idx_sel.ptr, host_sel.as_ptr() as *const c_void, need_sel * 4, st), "dsa_sel_h2d")?;
+                    } else {
+                        let max_sub_kv = (pos_u + m_u).min(max_u).max(1);
+                        let dyn_cap = (sc.idx_scores_elems / max_sub_kv).clamp(1, m_u);
+                        let mut sub_off = 0usize;
+                        while sub_off < m_u {
+                            let sub_m = (m_u - sub_off).min(dyn_cap);
+                            let sub_kv = (pos_u + sub_off + sub_m).min(max_u);
+                            let iq_ptr = (sc.idx_q.ptr as *const u8).add(sub_off * DSA_IDX_HEADS * DSA_IDX_DIM * 2) as *const c_void;
+                            let iw_ptr = sc.idx_w.as_f32().add(sub_off * DSA_IDX_HEADS);
+                            let sel_ptr = sc.idx_sel.as_i32_mut().add(sub_off * DSA_TOPK);
+                            ck(v100_sm70_ds41_csa2_indexer_score_f16(
+                                iq_ptr, iw_ptr, ik_fp4_slot as *const u8, ik_sc_slot as *const u8,
+                                sc.idx_scores.as_f32_mut(), sub_m as i32,
+                                DSA_IDX_HEADS as i32, DSA_IDX_DIM as i32, 0, sub_kv as i32, st,
+                            ), "dsa_idx_score")?;
+                            ck(v100_sm70_ml5_dsa_topk_causal_f32(
+                                sc.idx_scores.as_f32(), sel_ptr,
+                                sub_m as i32, sub_kv as i32, (pos_u + sub_off) as i32,
+                                max_seq, DSA_TOPK as i32, st,
+                            ), "dsa_idx_topk_gpu")?;
+                            sub_off += sub_m;
+                        }
                     }
-                    ck(v100_sm70_memcpy_h2d(sc.idx_sel.ptr, host_sel.as_ptr() as *const c_void, need_sel * 4, st), "dsa_sel_h2d")?;
-                    ck(v100_sm70_ml5_mqa_nope_sparse_f16(
+                    ck(v100_sm70_ml5_mqa_nope_sparse_ws_f16(
                         q_ptr, k_ptr, v_ptr,
                         k_cache_slot, v_cache_slot, sc.idx_sel.as_i32(), sc.dsa_o.ptr,
-                        m, pos_start, max_seq, DSA_TOPK as i32, 4, 256, sm_scale, st,
+                        m, pos_start, max_seq, DSA_TOPK as i32, 4, 256, sm_scale,
+                        sc.idx_scores.as_f32_mut(), sc.idx_scores_elems * 4, st,
                     ), "dsa_mqa_sparse")?;
                 }
             }
@@ -3677,7 +3715,10 @@ mod cuda_impl {
         let want_idx = max_seq > DSA_TOPK;
         let idx_d = if want_idx { DSA_IDX_DIM as i32 } else { 0 };
         let n_proj = 1024 + 256 + 256 + idx_d;
-        let any_sparse = positions.iter().any(|&p| (p as usize) + 1 > DSA_TOPK);
+        if b_u > MAX_BATCH {
+            return Err(format!("DSA batch b={} > MAX_BATCH={}", b_u, MAX_BATCH));
+        }
+        let any_sparse = positions.iter().any(|&p| p >= 0 && (p as usize) + 1 > DSA_TOPK);
         unsafe {
             ml5_linear_f16(sc.x_att.ptr, d.w_qkv_idx.ptr, sc.dsa_qkv.ptr, b, n_proj, 3072, st, "dsa_b_qkv")?;
             let idx_out = if want_idx { sc.idx_k_raw.ptr } else { std::ptr::null_mut() };
@@ -3704,38 +3745,79 @@ mod cuda_impl {
                 ck(v100_sm70_ml5_layernorm_f16(sc.x_att.ptr, d.idx_q_in_w.ptr, d.idx_q_in_b.ptr, sc.idx_qin.ptr, b, 3072, 1e-6f32, st), "dsa_bs_qin")?;
                 ml5_linear_f16(sc.idx_qin.ptr, d.idx_wq_b.ptr, sc.idx_q.ptr, b, (DSA_IDX_HEADS * DSA_IDX_DIM) as i32, 3072, st, "dsa_bs_wqb")?;
                 ck(v100_sm70_ds41_f16_gemv_f32out(sc.x_att.ptr, d.idx_weights_proj.ptr, sc.idx_w.as_f32_mut(), b, DSA_IDX_HEADS as i32, 3072, DSA_IDX_W_SCALE, st), "dsa_bs_wproj")?;
-                let mut host_scores = sc.idx_host_scores.borrow_mut();
-                let mut host_sel = sc.idx_host_sel.borrow_mut();
-                if host_sel.len() < DSA_TOPK { host_sel.resize(DSA_TOPK, -1); }
-                for i in 0..b_u {
-                    let pos_u = positions[i] as usize;
-                    let total_kv = pos_u + 1;
-                    if total_kv <= DSA_TOPK { continue; }
-                    let sl = slot_ids[i] as usize;
-                    if host_scores.len() < total_kv { host_scores.resize(total_kv, 0.0); }
-                    let iq_ptr = (sc.idx_q.ptr as *const u8).add(i * DSA_IDX_HEADS * DSA_IDX_DIM * 2) as *const c_void;
-                    let iw_ptr = sc.idx_w.as_f32().add(i * DSA_IDX_HEADS);
-                    let ik_fp4_slot = d.ik_fp4.as_u8().add(sl * max_seq * (DSA_IDX_DIM / 2));
-                    let ik_sc_slot = d.ik_sc.as_u8().add(sl * max_seq * (DSA_IDX_DIM / 32));
-                    ck(v100_sm70_ds41_csa2_indexer_score_f16(
-                        iq_ptr, iw_ptr, ik_fp4_slot, ik_sc_slot,
-                        sc.idx_scores.as_f32_mut(), 1,
-                        DSA_IDX_HEADS as i32, DSA_IDX_DIM as i32, 0, total_kv as i32, st,
-                    ), "dsa_bs_score")?;
-                    ck(v100_sm70_memcpy_d2h(host_scores.as_mut_ptr() as *mut c_void, sc.idx_scores.ptr, total_kv * 4, st), "dsa_bs_d2h")?;
-                    ck(v100_sm70_stream_sync(st), "dsa_bs_sync")?;
-                    select_dsa_topk_causal(&host_scores[..total_kv], total_kv, pos_u, 1, max_seq, DSA_TOPK, &mut host_sel[..DSA_TOPK]);
-                    ck(v100_sm70_memcpy_h2d(sc.idx_sel.ptr, host_sel.as_ptr() as *const c_void, DSA_TOPK * 4, st), "dsa_bs_h2d")?;
-                    let q_i = (sc.dsa_q.ptr as *const u8).add(i * 1024 * 2) as *const c_void;
-                    let k_i = (sc.dsa_k.ptr as *const u8).add(i * 256 * 2) as *const c_void;
-                    let v_i = (sc.dsa_v.ptr as *const u8).add(i * 256 * 2) as *const c_void;
-                    let o_i = (sc.dsa_o.ptr as *mut u8).add(i * 1024 * 2) as *mut c_void;
-                    let kc_s = (d.k_cache.ptr as *mut u8).add(sl * max_seq * 256 * 2) as *mut c_void;
-                    let vc_s = (d.v_cache.ptr as *mut u8).add(sl * max_seq * 256 * 2) as *mut c_void;
-                    ck(v100_sm70_ml5_mqa_nope_sparse_f16(
-                        q_i, k_i, v_i, kc_s, vc_s, sc.idx_sel.as_i32(), o_i,
-                        1, pos_u as i32, max_seq as i32, DSA_TOPK as i32, 4, 256, sm_scale, st,
-                    ), "dsa_bs_mqa")?;
+                if nemochonk_dsa_cpu_topk_from_env() {
+                    let mut host_scores = sc.idx_host_scores.borrow_mut();
+                    let mut host_sel = sc.idx_host_sel.borrow_mut();
+                    if host_sel.len() < DSA_TOPK { host_sel.resize(DSA_TOPK, -1); }
+                    for i in 0..b_u {
+                        if positions[i] < 0 || (positions[i] as usize) >= max_seq { continue; }
+                        let pos_u = positions[i] as usize;
+                        let total_kv = pos_u + 1;
+                        if total_kv <= DSA_TOPK { continue; }
+                        let sl = slot_ids[i] as usize;
+                        if host_scores.len() < total_kv { host_scores.resize(total_kv, 0.0); }
+                        let iq_ptr = (sc.idx_q.ptr as *const u8).add(i * DSA_IDX_HEADS * DSA_IDX_DIM * 2) as *const c_void;
+                        let iw_ptr = sc.idx_w.as_f32().add(i * DSA_IDX_HEADS);
+                        let ik_fp4_slot = d.ik_fp4.as_u8().add(sl * max_seq * (DSA_IDX_DIM / 2));
+                        let ik_sc_slot = d.ik_sc.as_u8().add(sl * max_seq * (DSA_IDX_DIM / 32));
+                        ck(v100_sm70_ds41_csa2_indexer_score_f16(
+                            iq_ptr, iw_ptr, ik_fp4_slot, ik_sc_slot,
+                            sc.idx_scores.as_f32_mut(), 1,
+                            DSA_IDX_HEADS as i32, DSA_IDX_DIM as i32, 0, total_kv as i32, st,
+                        ), "dsa_bs_score")?;
+                        ck(v100_sm70_memcpy_d2h(host_scores.as_mut_ptr() as *mut c_void, sc.idx_scores.ptr, total_kv * 4, st), "dsa_bs_d2h")?;
+                        ck(v100_sm70_stream_sync(st), "dsa_bs_sync")?;
+                        select_dsa_topk_causal(&host_scores[..total_kv], total_kv, pos_u, 1, max_seq, DSA_TOPK, &mut host_sel[..DSA_TOPK]);
+                        ck(v100_sm70_memcpy_h2d(sc.idx_sel.ptr, host_sel.as_ptr() as *const c_void, DSA_TOPK * 4, st), "dsa_bs_h2d")?;
+                        let q_i = (sc.dsa_q.ptr as *const u8).add(i * 1024 * 2) as *const c_void;
+                        let k_i = (sc.dsa_k.ptr as *const u8).add(i * 256 * 2) as *const c_void;
+                        let v_i = (sc.dsa_v.ptr as *const u8).add(i * 256 * 2) as *const c_void;
+                        let o_i = (sc.dsa_o.ptr as *mut u8).add(i * 1024 * 2) as *mut c_void;
+                        let kc_s = (d.k_cache.ptr as *mut u8).add(sl * max_seq * 256 * 2) as *mut c_void;
+                        let vc_s = (d.v_cache.ptr as *mut u8).add(sl * max_seq * 256 * 2) as *mut c_void;
+                        ck(v100_sm70_ml5_mqa_nope_sparse_f16(
+                            q_i, k_i, v_i, kc_s, vc_s, sc.idx_sel.as_i32(), o_i,
+                            1, pos_u as i32, max_seq as i32, DSA_TOPK as i32, 4, 256, sm_scale, st,
+                        ), "dsa_bs_mqa")?;
+                    }
+                } else {
+                    let mut max_kv = 0usize;
+                    for &p in positions {
+                        if p >= 0 {
+                            let kv = (p as usize).saturating_add(1).min(max_seq);
+                            if kv > max_kv { max_kv = kv; }
+                        }
+                    }
+                    let k_stride = max_kv.max(1);
+                    let sub_cap = (sc.idx_scores_elems / k_stride).clamp(1, b_u);
+                    let mut off = 0usize;
+                    while off < b_u {
+                        let sub_b = (b_u - off).min(sub_cap);
+                        let iq_ptr = (sc.idx_q.ptr as *const u8).add(off * DSA_IDX_HEADS * DSA_IDX_DIM * 2) as *const c_void;
+                        let iw_ptr = sc.idx_w.as_f32().add(off * DSA_IDX_HEADS);
+                        let sl_ptr = sc.d_batch_slots.as_i32().add(off);
+                        let pos_ptr = sc.d_batch_pos.as_i32().add(off);
+                        let sel_ptr = sc.idx_sel.as_i32_mut().add(off * DSA_TOPK);
+                        ck(v100_sm70_ml5_dsa_indexer_score_batch_f16(
+                            iq_ptr, iw_ptr, d.ik_fp4.as_u8(), d.ik_sc.as_u8(),
+                            sc.idx_scores.as_f32_mut(), sl_ptr, pos_ptr,
+                            sub_b as i32, DSA_IDX_HEADS as i32, DSA_IDX_DIM as i32,
+                            max_seq as i32, max_slots as i32, k_stride as i32, DSA_TOPK as i32, st,
+                        ), "dsa_bs_score_batch")?;
+                        ck(v100_sm70_ml5_dsa_topk_causal_batch_f32(
+                            sc.idx_scores.as_f32(), sel_ptr, pos_ptr,
+                            sub_b as i32, k_stride as i32, max_seq as i32, DSA_TOPK as i32, 1, st,
+                        ), "dsa_bs_topk_batch")?;
+                        off += sub_b;
+                    }
+                    ck(v100_sm70_ml5_mqa_nope_sparse_batch_f16(
+                        sc.dsa_q.ptr, d.k_cache.ptr, d.v_cache.ptr,
+                        sc.idx_sel.as_i32(), sc.dsa_o.ptr,
+                        sc.d_batch_slots.as_i32(), sc.d_batch_pos.as_i32(),
+                        b, max_seq as i32, max_slots as i32, DSA_TOPK as i32,
+                        4, 256, sm_scale, DSA_TOPK as i32,
+                        sc.idx_scores.as_f32_mut(), sc.idx_scores_elems * 4, st,
+                    ), "dsa_bs_mqa_batch")?;
                 }
             }
             ml5_linear_f16(sc.dsa_o.ptr, d.wo.ptr, sc.u_att.ptr, b, 3072, 1024, st, "dsa_b_wo")?;

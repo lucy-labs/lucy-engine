@@ -547,6 +547,36 @@ v100_status_t v100_sm70_ml5_mqa_nope_batch_f16(
     const int32_t* d_slot_ids, const int32_t* d_positions,
     int32_t B, int32_t max_seq, int32_t max_slots, int32_t n_q_heads, int32_t head_dim,
     float sm_scale, int32_t skip_gt_kv, void* st);
+v100_status_t v100_sm70_ml5_dsa_indexer_score_batch_f16(
+    const void* iq_f16, const float* iw_f32,
+    const uint8_t* ik_fp4_pool, const uint8_t* ik_sc_pool,
+    float* scores_out,
+    const int32_t* d_slot_ids, const int32_t* d_positions,
+    int32_t B, int32_t H_idx, int32_t D_idx,
+    int32_t max_seq, int32_t max_slots,
+    int32_t k_stride, int32_t skip_le_kv, void* st);
+v100_status_t v100_sm70_ml5_dsa_topk_causal_f32(
+    const float* scores, int32_t* out_sel,
+    int32_t M, int32_t k_stride, int32_t pos_start,
+    int32_t max_seq, int32_t topk, void* st);
+v100_status_t v100_sm70_ml5_dsa_topk_causal_batch_f32(
+    const float* scores, int32_t* out_sel,
+    const int32_t* d_positions,
+    int32_t B, int32_t k_stride, int32_t max_seq,
+    int32_t topk, int32_t skip_le_topk, void* st);
+v100_status_t v100_sm70_ml5_mqa_nope_sparse_ws_f16(
+    const void* q_f16, const void* k_new_f16, const void* v_new_f16,
+    void* k_cache_f16, void* v_cache_f16, const int32_t* sel_idx, void* out_f16,
+    int32_t M, int32_t pos_start, int32_t max_seq, int32_t max_sel,
+    int32_t n_q_heads, int32_t head_dim, float sm_scale,
+    float* split_ws, size_t split_ws_bytes, void* st);
+v100_status_t v100_sm70_ml5_mqa_nope_sparse_batch_f16(
+    const void* q_f16, const void* k_cache_pool_f16, const void* v_cache_pool_f16,
+    const int32_t* sel_idx, void* out_f16,
+    const int32_t* d_slot_ids, const int32_t* d_positions,
+    int32_t B, int32_t max_seq, int32_t max_slots, int32_t max_sel,
+    int32_t n_q_heads, int32_t head_dim, float sm_scale, int32_t skip_le_kv,
+    float* split_ws, size_t split_ws_bytes, void* st);
 
 
 /* v1.5.5 Lossless T>0 Top-64 coverage & Shared Vision (Muse-Glimmer 50L + Mistral 5 30L) */
