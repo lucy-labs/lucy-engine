@@ -224,7 +224,7 @@ pub const KNOWN_LUCY_ENV_VARS: &[KnownEnvVar] = &[
     KnownEnvVar { name: "LUCY_MUSE_GRAPH", category: "serving", desc: "Enable Muse-Glimmer-1.5-30B CUDA Graph + GPU-side LL8B NVLink PTX AllReduce (1=default on, 0=off)" },
     KnownEnvVar { name: "LUCY_MUSE_PREFIX_CACHE_GB", category: "cache", desc: "Host RAM capacity in GiB for Muse-Glimmer-1.5-30B multi-turn prefix state cache (default 4.0, 0=off)" },
     KnownEnvVar { name: "LUCY_MUSE_MAX_SLOTS", category: "serving", desc: "Maximum concurrent continuous-batching KV slots for Muse-Glimmer-1.5-30B (1..=64, default=auto from free VRAM)" },
-    KnownEnvVar { name: "LUCY_SM60_FP16_GEMM", category: "perf", desc: "Enable FP16 accumulate cuBLAS GEMM on Pascal sm_60 P100 (1=on, 0=default FP32 accumulate)" },
+    KnownEnvVar { name: "LUCY_SM60_FP16_GEMM", category: "perf", desc: "Enable FP16 accumulate cuBLAS GEMM on Pascal sm_60 P100 (default=1 FP16 accumulate, 0/false/off=FP32 accumulate)" },
     KnownEnvVar { name: "LUCY_MUSE_HOST_EMB", category: "serving", desc: "Keep Muse-Glimmer FQ4 tok_embeddings (2.37 GiB) in host RAM for 1x16GB P100/V100 full-VRAM serving (1=force, 0=off, default=auto on 16GB TP1)" },
     KnownEnvVar { name: "LUCY_MUSE_VISION", category: "serving", desc: "Muse-Glimmer 50L vision tower tier: auto|vram|stream|off (default=auto: vram when >=3.5 GiB free, else 0-MiB pinned-RAM stream)" },
     KnownEnvVar { name: "LUCY_MUSE_VISION_MAX_TOKENS", category: "serving", desc: "Maximum visual tokens per image for Muse-Glimmer 50L ViT (64..=4096, default=2048)" },

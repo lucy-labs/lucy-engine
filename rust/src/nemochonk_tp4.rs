@@ -708,6 +708,7 @@ struct SyncState {
     job_err: Option<String>,
     done_epoch: u64,
     done_arrived: usize,
+    last_done_err: Option<String>,
     engine_failed: bool,
     fatal_err: Option<String>,
     shutdown: bool,
@@ -730,6 +731,7 @@ impl CancellableSyncBus {
                 job_err: None,
                 done_epoch: 0,
                 done_arrived: 0,
+                last_done_err: None,
                 engine_failed: false,
                 fatal_err: None,
                 shutdown: false,
@@ -814,17 +816,17 @@ impl CancellableSyncBus {
             return Err(g.fatal_err.clone().unwrap_or_else(|| "엔진 종료".to_string()));
         }
         let my_ep = g.done_epoch;
-        let captured_err = g.job_err.clone();
         g.done_arrived += 1;
         if g.done_arrived == self.n_ranks {
+            let final_err = g.job_err.take();
+            g.last_done_err = final_err.clone();
             g.done_arrived = 0;
             g.done_epoch = g.done_epoch.wrapping_add(1);
             g.step_arrived = 0;
             g.step_epoch = g.step_epoch.wrapping_add(1);
             g.job_aborted = false;
-            g.job_err = None;
             self.cv.notify_all();
-            return Ok(captured_err);
+            return Ok(final_err);
         }
         while g.done_epoch == my_ep && !g.engine_failed && !g.shutdown {
             g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
@@ -832,7 +834,7 @@ impl CancellableSyncBus {
         if g.engine_failed || g.shutdown {
             return Err(g.fatal_err.clone().unwrap_or_else(|| "엔진 종료".to_string()));
         }
-        Ok(captured_err)
+        Ok(g.last_done_err.clone())
     }
 }
 
@@ -1136,6 +1138,7 @@ mod cuda_impl {
         d_p2p_bar_ptrs: DevBuf,
         d_p2p_base_seq: DevBuf,
         d_p2p_timeout: DevBuf,
+        p2p_send: [DevBuf; 2],
         d_vis_rows: DevBuf,
         d_vis_emb: DevBuf,
     }
@@ -1218,6 +1221,7 @@ mod cuda_impl {
                 d_p2p_bar_ptrs: DevBuf::alloc(dev_id, 4 * std::mem::size_of::<u64>())?,
                 d_p2p_base_seq: DevBuf::alloc(dev_id, 4)?,
                 d_p2p_timeout: DevBuf::alloc(dev_id, 4)?,
+                p2p_send: [DevBuf::alloc(dev_id, c * 3840 * 2)?, DevBuf::alloc(dev_id, c * 3840 * 2)?],
                 d_vis_rows: DevBuf::alloc(dev_id, c * 4)?,
                 d_vis_emb: DevBuf::alloc(dev_id, c * 3072 * 2)?,
             })
@@ -1243,6 +1247,17 @@ mod cuda_impl {
     impl NemoGraphCache {
         fn new(dev_id: i32) -> Self {
             Self { dev_id, slots: [GraphSlot::default(); 5] }
+        }
+        fn reset_all(&mut self) {
+            unsafe {
+                let _ = v100_sm70_set_device(self.dev_id);
+                for sl in &mut self.slots {
+                    if !sl.exec.is_null() {
+                        let _ = v100_sm70_q4_graph_destroy(sl.exec);
+                    }
+                    *sl = GraphSlot::default();
+                }
+            }
         }
     }
     impl Drop for NemoGraphCache {
@@ -1514,7 +1529,7 @@ mod cuda_impl {
                     return Err(format!("rank {} tok_embeddings GPU 할당 실패 (CUDA rc={})", rank, alloc_rc));
                 }
             };
-            let graph_enabled = nemochonk_graph_enabled_from_env() && tok_emb.is_some();
+            let graph_enabled = nemochonk_graph_enabled_from_env();
             if rank == 0 && mtp.is_some() && mtp_pre_norm {
                 eprintln!("[NemoChonk Phase 2] LUCY_NEMOCHONK_MTP_PRE_NORM=1 (pre-final_norm WideResidual hidden -> MTP h_prev)");
             }
@@ -1942,7 +1957,7 @@ mod cuda_impl {
         p2p_all_ok: bool,
         pinned_ar: Option<PinnedArHost>,
         ptrs: Mutex<[[usize; 4]; 4]>,
-        fixed_ar_ptrs: Mutex<[[usize; 4]; 4]>,
+        p2p_send_ptrs: Mutex<[[usize; 4]; 2]>,
         p2p_bars: Mutex<[u64; 4]>,
         cands: Mutex<Vec<Vec<(i32, f32)>>>,
         slot_cands: Mutex<Vec<Vec<Vec<(i32, f32)>>>>,
@@ -1989,7 +2004,7 @@ mod cuda_impl {
                 p2p_all_ok,
                 pinned_ar,
                 ptrs: Mutex::new([[0usize; 4]; 4]),
-                fixed_ar_ptrs: Mutex::new([[0usize; 4]; 4]),
+                p2p_send_ptrs: Mutex::new([[0usize; 4]; 2]),
                 p2p_bars: Mutex::new([0u64; 4]),
                 cands: Mutex::new(vec![Vec::new(); 4]),
                 slot_cands: Mutex::new(vec![Vec::new(); 4]),
@@ -2193,9 +2208,10 @@ mod cuda_impl {
             d_base_seq: *const u32,
         },
         P2pGpu {
+            base_seq: u32,
             seq_off: &'a mut u32,
             d_base_seq: *const u32,
-            fixed_ptrs: [[usize; 4]; 4],
+            send_ptrs: [[usize; 4]; 2],
         },
     }
 
@@ -2207,6 +2223,18 @@ mod cuda_impl {
         }).sum()
     }
 
+    #[inline]
+    fn p2p_send_buf(ar: &ArMode<'_>, sc: &RankScratch, default_buf: *mut c_void) -> *mut c_void {
+        match ar {
+            ArMode::P2pGpu { base_seq, seq_off, .. } => {
+                let bank = (base_seq.wrapping_add(**seq_off) & 1) as usize;
+                sc.p2p_send[bank].ptr
+            }
+            _ => default_buf,
+        }
+    }
+
+    /// 1-Barrier Ping-Pong 2-Buffer P2P GPU AllReduce (zero D2D copy).
     fn do_allreduce_f16(
         bus: &SharedPeerBus,
         sc: &RankScratch,
@@ -2216,14 +2244,21 @@ mod cuda_impl {
         n_elems: usize,
         st: *mut c_void,
         ar: &mut ArMode<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<*const c_void, String> {
         match ar {
-            ArMode::HostSync => bus.sync_allreduce_f16(rank, slot, buf, sc.peer_tmp.ptr, n_elems, st),
-            ArMode::P2pGpu { seq_off, d_base_seq, fixed_ptrs } => {
+            ArMode::HostSync => {
+                bus.sync_allreduce_f16(rank, slot, buf, sc.peer_tmp.ptr, n_elems, st)?;
+                Ok(buf as *const c_void)
+            }
+            ArMode::P2pGpu { base_seq, seq_off, d_base_seq, send_ptrs } => {
                 let off0 = **seq_off;
-                **seq_off = off0.checked_add(2).ok_or_else(|| "P2pGpu seq_off 오버플로".to_string())?;
-                let snap = fixed_ptrs[slot];
+                **seq_off = off0.checked_add(1).ok_or_else(|| "P2pGpu seq_off 오버플로".to_string())?;
+                let bank = (base_seq.wrapping_add(off0) & 1) as usize;
                 let bytes = n_elems * 2;
+                if bytes > sc.p2p_send[bank].bytes || bytes > sc.peer_tmp.bytes {
+                    return Err(format!("P2pGpu 버퍼 초과: bytes={} send={} tmp={}", bytes, sc.p2p_send[bank].bytes, sc.peer_tmp.bytes));
+                }
+                let snap = send_ptrs[bank];
                 unsafe {
                     ck(v100_sm70_mg_p2p_sys_barrier(
                         sc.d_p2p_bar.ptr as *mut u32,
@@ -2244,18 +2279,8 @@ mod cuda_impl {
                         n_elems as i64,
                         st,
                     ), "p2p_gpu_ar4")?;
-                    ck(v100_sm70_mg_p2p_sys_barrier(
-                        sc.d_p2p_bar.ptr as *mut u32,
-                        sc.d_p2p_bar_ptrs.ptr as *const *mut u32,
-                        sc.d_p2p_timeout.ptr as *mut u32,
-                        *d_base_seq,
-                        off0 + 1,
-                        rank as i32,
-                        4,
-                        st,
-                    ), "p2p_bar_post")?;
-                    ck(v100_sm70_ml5_memcpy_d2d(buf, sc.peer_tmp.ptr, bytes, st), "p2p_gpu_d2d")
                 }
+                Ok(sc.peer_tmp.ptr as *const c_void)
             }
             ArMode::Ll8b { seq_off, d_base_seq } => {
                 if n_elems > LL8B_MAX_ELEMS || (n_elems & 7) != 0 {
@@ -2279,8 +2304,9 @@ mod cuda_impl {
                             st,
                         ),
                         "ll8b_ar",
-                    )
+                    )?;
                 }
+                Ok(buf as *const c_void)
             }
         }
     }
@@ -2488,7 +2514,7 @@ mod cuda_impl {
         save_hist: bool,
         st: *mut c_void,
         ar: &mut ArMode<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<*const c_void, String> {
         let q_st_ptr = unsafe { (g.q_conv_st.ptr as *mut u8).add(slot * 768 * 3 * 2) as *mut c_void };
         let k_st_ptr = unsafe { (g.k_conv_st.ptr as *mut u8).add(slot * 2304 * 3 * 2) as *mut c_void };
         let v_st_ptr = unsafe { (g.v_conv_st.ptr as *mut u8).add(slot * 1152 * 3 * 2) as *mut c_void };
@@ -2546,10 +2572,12 @@ mod cuda_impl {
                     g_st_ptr, sc.gdp_o.ptr, m, 6, q_scale, 1e-6f32, st,
                 ), "gdp_rank3")?;
             }
+            let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
             ck(v100_sm70_ml5_gdp_rmsnorm_gated64_f16(sc.gdp_o.ptr, gate_ptr, g.o_norm.ptr, sc.gdp_og.ptr, m, 6, eps, st), "gdp_onorm")?;
-            ml5_linear_f16(sc.gdp_og.ptr, g.wo.ptr, sc.u_att.ptr, m, 3072, 384, st, "gdp_wo")?;
+            ml5_linear_f16(sc.gdp_og.ptr, g.wo.ptr, wo_dst, m, 3072, 384, st, "gdp_wo")?;
         }
-        do_allreduce_f16(bus, sc, rank, 0, sc.u_att.ptr, (m as usize) * 3072, st, ar)
+        let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
+        do_allreduce_f16(bus, sc, rank, 0, wo_dst, (m as usize) * 3072, st, ar)
     }
 
     fn run_dsa_core(
@@ -2564,7 +2592,7 @@ mod cuda_impl {
         max_seq: i32,
         st: *mut c_void,
         ar: &mut ArMode<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<*const c_void, String> {
         if m <= 0 || max_seq <= 0 || (d_pos_opt.is_none() && pos_start < 0) {
             return Err(format!("DSA 잘못된 인자: m={} pos_start={} max_seq={}", m, pos_start, max_seq));
         }
@@ -2657,11 +2685,19 @@ mod cuda_impl {
                             }
                             let iq_ptr = (sc.idx_q.ptr as *const u8).add(sub_off * DSA_IDX_HEADS * DSA_IDX_DIM * 2) as *const c_void;
                             let iw_ptr = sc.idx_w.as_f32().add(sub_off * DSA_IDX_HEADS);
-                            ck(v100_sm70_ds41_csa2_indexer_score_f16(
-                                iq_ptr, iw_ptr, ik_fp4_slot as *const u8, ik_sc_slot as *const u8,
-                                sc.idx_scores.as_f32_mut(), sub_m as i32,
-                                DSA_IDX_HEADS as i32, DSA_IDX_DIM as i32, 0, sub_kv as i32, st,
-                            ), "dsa_idx_score")?;
+                            if sub_m >= 2 {
+                                ck(v100_sm70_ml5_dsa_indexer_score_prefill_tile_f16(
+                                    iq_ptr, iw_ptr, ik_fp4_slot as *const u8, ik_sc_slot as *const u8,
+                                    sc.idx_scores.as_f32_mut(), sub_m as i32,
+                                    DSA_IDX_HEADS as i32, DSA_IDX_DIM as i32, 0, sub_kv as i32, st,
+                                ), "dsa_idx_score_tile")?;
+                            } else {
+                                ck(v100_sm70_ds41_csa2_indexer_score_f16(
+                                    iq_ptr, iw_ptr, ik_fp4_slot as *const u8, ik_sc_slot as *const u8,
+                                    sc.idx_scores.as_f32_mut(), sub_m as i32,
+                                    DSA_IDX_HEADS as i32, DSA_IDX_DIM as i32, 0, sub_kv as i32, st,
+                                ), "dsa_idx_score")?;
+                            }
                             ck(v100_sm70_memcpy_d2h(host_scores.as_mut_ptr() as *mut c_void, sc.idx_scores.ptr, n_sc * 4, st), "dsa_idx_d2h")?;
                             ck(v100_sm70_stream_sync(st), "dsa_idx_sync")?;
                             select_dsa_topk_causal(
@@ -2686,11 +2722,19 @@ mod cuda_impl {
                             let iq_ptr = (sc.idx_q.ptr as *const u8).add(sub_off * DSA_IDX_HEADS * DSA_IDX_DIM * 2) as *const c_void;
                             let iw_ptr = sc.idx_w.as_f32().add(sub_off * DSA_IDX_HEADS);
                             let sel_ptr = sc.idx_sel.as_i32_mut().add(sub_off * DSA_TOPK);
-                            ck(v100_sm70_ds41_csa2_indexer_score_f16(
-                                iq_ptr, iw_ptr, ik_fp4_slot as *const u8, ik_sc_slot as *const u8,
-                                sc.idx_scores.as_f32_mut(), sub_m as i32,
-                                DSA_IDX_HEADS as i32, DSA_IDX_DIM as i32, 0, sub_kv as i32, st,
-                            ), "dsa_idx_score")?;
+                            if sub_m >= 2 {
+                                ck(v100_sm70_ml5_dsa_indexer_score_prefill_tile_f16(
+                                    iq_ptr, iw_ptr, ik_fp4_slot as *const u8, ik_sc_slot as *const u8,
+                                    sc.idx_scores.as_f32_mut(), sub_m as i32,
+                                    DSA_IDX_HEADS as i32, DSA_IDX_DIM as i32, 0, sub_kv as i32, st,
+                                ), "dsa_idx_score_tile")?;
+                            } else {
+                                ck(v100_sm70_ds41_csa2_indexer_score_f16(
+                                    iq_ptr, iw_ptr, ik_fp4_slot as *const u8, ik_sc_slot as *const u8,
+                                    sc.idx_scores.as_f32_mut(), sub_m as i32,
+                                    DSA_IDX_HEADS as i32, DSA_IDX_DIM as i32, 0, sub_kv as i32, st,
+                                ), "dsa_idx_score")?;
+                            }
                             ck(v100_sm70_ml5_dsa_topk_causal_f32(
                                 sc.idx_scores.as_f32(), sel_ptr,
                                 sub_m as i32, sub_kv as i32, (pos_u + sub_off) as i32,
@@ -2707,9 +2751,11 @@ mod cuda_impl {
                     ), "dsa_mqa_sparse")?;
                 }
             }
-            ml5_linear_f16(sc.dsa_o.ptr, d.wo.ptr, sc.u_att.ptr, m, 3072, 1024, st, "dsa_wo")?;
+            let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
+            ml5_linear_f16(sc.dsa_o.ptr, d.wo.ptr, wo_dst, m, 3072, 1024, st, "dsa_wo")?;
         }
-        do_allreduce_f16(bus, sc, rank, 0, sc.u_att.ptr, m_u * 3072, st, ar)
+        let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
+        do_allreduce_f16(bus, sc, rank, 0, wo_dst, m_u * 3072, st, ar)
     }
 
     fn run_latent_moe_core_impl(
@@ -2732,8 +2778,9 @@ mod cuda_impl {
         );
         if coalesce {
             // Coalesced AllReduce: Routed [0..m*768] + Shared [m*768..m*3840] (saves 28 AR barriers/step)
-            let routed_dst = sc.moe_ar_pack.ptr;
-            let shared_dst = unsafe { (sc.moe_ar_pack.ptr as *mut u8).add(m_u * 768 * 2) as *mut c_void };
+            let pack_send = p2p_send_buf(ar, sc, sc.moe_ar_pack.ptr);
+            let routed_dst = pack_send;
+            let shared_dst = unsafe { (pack_send as *mut u8).add(m_u * 768 * 2) as *mut c_void };
             unsafe {
                 if m <= 4 {
                     ck(v100_sm70_ml5_moe_gate_down_gemv_f16(
@@ -2771,17 +2818,19 @@ mod cuda_impl {
                 }
                 ml5_linear_f16(sc.dense_act.ptr, mc.shared_w2.ptr, shared_dst, m, 3072, 1024, st, "sh_w2")?;
             }
-            do_allreduce_f16(bus, sc, rank, 2, sc.moe_ar_pack.ptr, m_u * 3840, st, ar)?;
+            let pack_red = do_allreduce_f16(bus, sc, rank, 2, pack_send, m_u * 3840, st, ar)?;
+            let routed_red = pack_red;
+            let shared_red = unsafe { (pack_red as *const u8).add(m_u * 768 * 2) as *const c_void };
             unsafe {
-                ck(v100_sm70_ds41_rmsnorm_f16(routed_dst, mc.routed_norm.ptr, sc.moe_lat_norm.ptr, m, 768, cfg.norm_eps, st), "moe_rnorm")?;
+                ck(v100_sm70_ds41_rmsnorm_f16(routed_red, mc.routed_norm.ptr, sc.moe_lat_norm.ptr, m, 768, cfg.norm_eps, st), "moe_rnorm")?;
                 ml5_linear_f16(sc.moe_lat_norm.ptr, mc.up_proj.ptr, sc.routed_out.ptr, m, 3072, 768, st, "moe_up")?;
             }
             if emit_sum {
                 unsafe {
-                    ck(v100_sm70_ds41_add_f16(sc.routed_out.ptr, shared_dst, sc.u_ffn.ptr, (m as i64) * 3072, st), "moe_add_sh")?;
+                    ck(v100_sm70_ds41_add_f16(sc.routed_out.ptr, shared_red, sc.u_ffn.ptr, (m as i64) * 3072, st), "moe_add_sh")?;
                 }
             }
-            return Ok(shared_dst as *const c_void);
+            return Ok(shared_red);
         }
         unsafe {
             if m <= 4 {
@@ -2804,16 +2853,19 @@ mod cuda_impl {
                 ), "moe_topk")?;
                 ml5_linear_f16(sc.x_sc.ptr, down_w, sc.h_lat.ptr, m, 768, 3072, st, "moe_down")?;
             }
+            let lat_send = p2p_send_buf(ar, sc, sc.moe_lat_out.ptr);
             ck(v100_sm70_ml5_mxfp4_latent_moe_ws_f16(
                 sc.h_lat.ptr, mc.exp_w1.as_u8(), mc.exp_sc1.as_u8(), mc.exp_w2.as_u8(), mc.exp_sc2.as_u8(),
-                sc.topk_ids.as_i32_mut(), sc.topk_wts.as_f32(), sc.moe_mid.ptr, sc.moe_lat_out.ptr,
+                sc.topk_ids.as_i32_mut(), sc.topk_wts.as_f32(), sc.moe_mid.ptr, lat_send,
                 m, 10, e_start, 128, 768, 4096, cfg.clamped_relu2_scale,
                 sc.moe_ws.ptr, sc.moe_ws.bytes, st,
             ), "moe_mxfp4")?;
         }
-        do_allreduce_f16(bus, sc, rank, 1, sc.moe_lat_out.ptr, m_u * 768, st, ar)?;
+        let lat_send = p2p_send_buf(ar, sc, sc.moe_lat_out.ptr);
+        let lat_red = do_allreduce_f16(bus, sc, rank, 1, lat_send, m_u * 768, st, ar)?;
+        let sh_send = p2p_send_buf(ar, sc, sc.shared_out.ptr);
         unsafe {
-            ck(v100_sm70_ds41_rmsnorm_f16(sc.moe_lat_out.ptr, mc.routed_norm.ptr, sc.moe_lat_norm.ptr, m, 768, cfg.norm_eps, st), "moe_rnorm")?;
+            ck(v100_sm70_ds41_rmsnorm_f16(lat_red, mc.routed_norm.ptr, sc.moe_lat_norm.ptr, m, 768, cfg.norm_eps, st), "moe_rnorm")?;
             ml5_linear_f16(sc.moe_lat_norm.ptr, mc.up_proj.ptr, sc.routed_out.ptr, m, 3072, 768, st, "moe_up")?;
             if m <= 4 {
                 ck(v100_sm70_ml5_f16_gemv_crelu2_f16(
@@ -2823,15 +2875,15 @@ mod cuda_impl {
                 ml5_linear_f16(sc.x_ffn.ptr, mc.shared_w1.ptr, sc.dense_h.ptr, m, 1024, 3072, st, "sh_w1")?;
                 ck(v100_sm70_ml5_clamped_relu2_f16(sc.dense_h.ptr, sc.dense_act.ptr, (m as i64) * 1024, cfg.clamped_relu2_scale, st), "sh_act")?;
             }
-            ml5_linear_f16(sc.dense_act.ptr, mc.shared_w2.ptr, sc.shared_out.ptr, m, 3072, 1024, st, "sh_w2")?;
+            ml5_linear_f16(sc.dense_act.ptr, mc.shared_w2.ptr, sh_send, m, 3072, 1024, st, "sh_w2")?;
         }
-        do_allreduce_f16(bus, sc, rank, 3, sc.shared_out.ptr, m_u * 3072, st, ar)?;
+        let sh_red = do_allreduce_f16(bus, sc, rank, 3, sh_send, m_u * 3072, st, ar)?;
         if emit_sum {
             unsafe {
-                ck(v100_sm70_ds41_add_f16(sc.routed_out.ptr, sc.shared_out.ptr, sc.u_ffn.ptr, (m as i64) * 3072, st), "moe_add_sh")?;
+                ck(v100_sm70_ds41_add_f16(sc.routed_out.ptr, sh_red, sc.u_ffn.ptr, (m as i64) * 3072, st), "moe_add_sh")?;
             }
         }
-        Ok(sc.shared_out.ptr as *const c_void)
+        Ok(sh_red)
     }
 
     fn run_latent_moe_core(
@@ -2945,9 +2997,9 @@ mod cuda_impl {
             ck(v100_sm70_ds41_rmsnorm_f16(sc.mtp_res.ptr, mtp.sc_norm.ptr, sc.x_sc.ptr, m, 3072, cfg.norm_eps, st), "mtp_sc_norm")?;
             ck(v100_sm70_ds41_rmsnorm_f16(sc.mtp_res.ptr, mtp.att_norm.ptr, sc.x_att.ptr, m, 3072, cfg.norm_eps, st), "mtp_att_norm")?;
         }
-        run_dsa_core(&mtp.attn, sc, bus, rank, 0, m, pos_start, d_pos_opt, max_seq, st, ar)?;
+        let att_red = run_dsa_core(&mtp.attn, sc, bus, rank, 0, m, pos_start, d_pos_opt, max_seq, st, ar)?;
         unsafe {
-            ck(v100_sm70_ds41_add_f16(sc.mtp_res.ptr, sc.u_att.ptr, sc.mtp_res_tmp.ptr, (m as i64) * 3072, st), "mtp_res_att")?;
+            ck(v100_sm70_ds41_add_f16(sc.mtp_res.ptr, att_red, sc.mtp_res_tmp.ptr, (m as i64) * 3072, st), "mtp_res_att")?;
             ck(v100_sm70_ds41_rmsnorm_f16(sc.mtp_res_tmp.ptr, mtp.ffn_norm.ptr, sc.x_ffn.ptr, m, 3072, cfg.norm_eps, st), "mtp_ffn_norm")?;
         }
         run_latent_moe_core(&mtp.moe, sc, bus, rank, m, cfg, st, ar)?;
@@ -3113,17 +3165,19 @@ mod cuda_impl {
                             ml5_linear_f16(sc.x_ffn.ptr, d.w1.ptr, sc.dense_h.ptr, mi, 3072, 3072, st, "dense_w1")?;
                             ck(v100_sm70_ml5_clamped_relu2_f16(sc.dense_h.ptr, sc.dense_act.ptr, (m as i64) * 3072, cfg.clamped_relu2_scale, st), "dense_act")?;
                         }
-                        ml5_linear_f16(sc.dense_act.ptr, d.w2.ptr, sc.u_att.ptr, mi, 3072, 3072, st, "dense_w2")?;
+                        let ar_buf = p2p_send_buf(ar, sc, sc.u_att.ptr);
+                        ml5_linear_f16(sc.dense_act.ptr, d.w2.ptr, ar_buf, mi, 3072, 3072, st, "dense_w2")?;
                     }
-                    do_allreduce_f16(bus, sc, rm.rank, 0, sc.u_att.ptr, m * 3072, st, ar)?;
+                    let ar_buf = p2p_send_buf(ar, sc, sc.u_att.ptr);
+                    let dense_red = do_allreduce_f16(bus, sc, rm.rank, 0, ar_buf, m * 3072, st, ar)?;
                     unsafe {
-                        ck(v100_sm70_ml5_wide_write_f16(sc.x_state_f32.as_f32_mut(), sc.u_att.ptr, d.ffn_conn.write_logit.as_f32(), d.ffn_conn.ret_logit.as_f32(), cfg.max_forget, mi, 3072, st), "dense_write")?;
+                        ck(v100_sm70_ml5_wide_write_f16(sc.x_state_f32.as_f32_mut(), dense_red, d.ffn_conn.write_logit.as_f32(), d.ffn_conn.ret_logit.as_f32(), cfg.max_forget, mi, 3072, st), "dense_write")?;
                     }
                 }
                 LayerDev::GdpOnly(g) => {
                     unsafe { ck(v100_sm70_ml5_wide_read_rmsnorm_f16(sc.x_state_f32.as_f32(), g.att_conn.read_logit.as_f32(), g.att_norm.ptr, sc.x_att.ptr, mi, 3072, cfg.norm_eps, st), "gdp_read")?; }
-                    run_gdp_block(g, sc, bus, rm.rank, slot, mi, cfg.norm_eps, save_hist, st, ar)?;
-                    unsafe { ck(v100_sm70_ml5_wide_write_f16(sc.x_state_f32.as_f32_mut(), sc.u_att.ptr, g.att_conn.write_logit.as_f32(), g.att_conn.ret_logit.as_f32(), cfg.max_forget, mi, 3072, st), "gdp_write")?; }
+                    let att_red = run_gdp_block(g, sc, bus, rm.rank, slot, mi, cfg.norm_eps, save_hist, st, ar)?;
+                    unsafe { ck(v100_sm70_ml5_wide_write_f16(sc.x_state_f32.as_f32_mut(), att_red, g.att_conn.write_logit.as_f32(), g.att_conn.ret_logit.as_f32(), cfg.max_forget, mi, 3072, st), "gdp_write")?; }
                 }
                 LayerDev::GdpMoe(g, lm) => {
                     unsafe {
@@ -3134,10 +3188,10 @@ mod cuda_impl {
                             mi, 3072, cfg.norm_eps, st,
                         ), "gm_read2")?;
                     }
-                    run_gdp_block(g, sc, bus, rm.rank, slot, mi, cfg.norm_eps, save_hist, st, ar)?;
+                    let att_red = run_gdp_block(g, sc, bus, rm.rank, slot, mi, cfg.norm_eps, save_hist, st, ar)?;
                     unsafe {
                         ck(v100_sm70_ml5_wide_write_read_rmsnorm_f16(
-                            sc.x_state_f32.as_f32_mut(), sc.u_att.ptr,
+                            sc.x_state_f32.as_f32_mut(), att_red,
                             g.att_conn.write_logit.as_f32(), g.att_conn.ret_logit.as_f32(), cfg.max_forget,
                             lm.ffn_conn.read_logit.as_f32(), lm.ffn_norm.ptr, sc.x_ffn.ptr,
                             mi, 3072, cfg.norm_eps, st,
@@ -3154,10 +3208,10 @@ mod cuda_impl {
                             mi, 3072, cfg.norm_eps, st,
                         ), "dm_read2")?;
                     }
-                    run_dsa_core(&d.core, sc, bus, rm.rank, slot, mi, pos_start as i32, d_pos_opt, rm.max_seq as i32, st, ar)?;
+                    let att_red = run_dsa_core(&d.core, sc, bus, rm.rank, slot, mi, pos_start as i32, d_pos_opt, rm.max_seq as i32, st, ar)?;
                     unsafe {
                         ck(v100_sm70_ml5_wide_write_read_rmsnorm_f16(
-                            sc.x_state_f32.as_f32_mut(), sc.u_att.ptr,
+                            sc.x_state_f32.as_f32_mut(), att_red,
                             d.att_conn.write_logit.as_f32(), d.att_conn.ret_logit.as_f32(), cfg.max_forget,
                             lm.ffn_conn.read_logit.as_f32(), lm.ffn_norm.ptr, sc.x_ffn.ptr,
                             mi, 3072, cfg.norm_eps, st,
@@ -3212,10 +3266,10 @@ mod cuda_impl {
             run_backbone_layers_gpu_vis(rm, cfg, bus, slot, m, pos_start, None, save_hist, vis_inject, &mut ar)
         } else if bus.p2p_all_ok {
             let ar_cnt = backbone_ar_count(&rm.layers);
-            let _ = prepare_p2p_base_seq(rm, bus, ar_cnt * 2)?;
+            let p2p_base = prepare_p2p_base_seq(rm, bus, ar_cnt)?;
             let mut seq_off = 0u32;
-            let fixed_ptrs = *bus.fixed_ar_ptrs.lock().unwrap_or_else(|e| e.into_inner());
-            let mut ar = ArMode::P2pGpu { seq_off: &mut seq_off, d_base_seq: sc.d_p2p_base_seq.ptr as *const u32, fixed_ptrs };
+            let send_ptrs = *bus.p2p_send_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ar = ArMode::P2pGpu { base_seq: p2p_base, seq_off: &mut seq_off, d_base_seq: sc.d_p2p_base_seq.ptr as *const u32, send_ptrs };
             run_backbone_layers_gpu_vis(rm, cfg, bus, slot, m, pos_start, None, save_hist, vis_inject, &mut ar)
         } else {
             let mut ar = ArMode::HostSync;
@@ -3265,6 +3319,9 @@ mod cuda_impl {
                     ck(v100_sm70_set_device(rm.dev_id), "gv_set_dev")?;
                     ck(v100_sm70_memcpy_h2d(sc.d_tok_ids.ptr, tok_ids.as_ptr() as *const c_void, MAX_MTP_VERIFY * 4, st), "gv_tok_h2d")?;
                     ck(v100_sm70_memcpy_h2d(sc.d_pos.ptr, &pos_i32 as *const i32 as *const c_void, 4, st), "gv_pos_h2d")?;
+                }
+                if let Some(ref h_emb) = rm.tok_emb_host {
+                    upload_host_emb_f16(rm, h_emb, &tok_ids[..MAX_MTP_VERIFY], sc.emb_f16.ptr, st)?;
                 }
                 let _ = prepare_ll8b_base_seq(rm, bus, ar_cnt)?;
                 unsafe { ck(v100_sm70_q4_graph_launch(exec, st), "gv_launch")?; }
@@ -3350,6 +3407,9 @@ mod cuda_impl {
                     ck(v100_sm70_memcpy_h2d(sc.d_tok_ids.ptr, tok_ids.as_ptr() as *const c_void, 4, st), "gm1_tok_h2d")?;
                     ck(v100_sm70_memcpy_h2d(sc.d_pos.ptr, &pos_i32 as *const i32 as *const c_void, 4, st), "gm1_pos_h2d")?;
                 }
+                if let Some(ref h_emb) = rm.tok_emb_host {
+                    upload_host_emb_f16(rm, h_emb, &tok_ids[..1], sc.emb_f16.ptr, st)?;
+                }
                 let _ = prepare_ll8b_base_seq(rm, bus, ar_cnt)?;
                 unsafe {
                     ck(v100_sm70_q4_graph_launch(exec, st), "gm1_launch")?;
@@ -3385,6 +3445,9 @@ mod cuda_impl {
                     ck(v100_sm70_set_device(rm.dev_id), "gs1_set_dev")?;
                     ck(v100_sm70_memcpy_h2d(sc.d_tok_ids.ptr, tok_ids.as_ptr() as *const c_void, 4, st), "gs1_tok_h2d")?;
                     ck(v100_sm70_memcpy_h2d(sc.d_pos.ptr, &pos_i32 as *const i32 as *const c_void, 4, st), "gs1_pos_h2d")?;
+                }
+                if let Some(ref h_emb) = rm.tok_emb_host {
+                    upload_host_emb_f16(rm, h_emb, &tok_ids[..1], sc.emb_f16.ptr, st)?;
                 }
                 let _ = prepare_ll8b_base_seq(rm, bus, ar_cnt)?;
                 unsafe {
@@ -3673,7 +3736,7 @@ mod cuda_impl {
         eps: f32,
         st: *mut c_void,
         ar: &mut ArMode<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<*const c_void, String> {
         let q_scale = 1.0f32 / (128.0f32).sqrt();
         unsafe {
             ml5_linear_f16(sc.x_att.ptr, g.w_all.ptr, sc.gdp_proj.ptr, b, 4632, 3072, st, "gdp_b_wall")?;
@@ -3691,10 +3754,12 @@ mod cuda_impl {
                 g.gdp_state.as_f32_mut(), sc.gdp_o.ptr,
                 sc.d_batch_slots.as_i32(), b, 6, max_slots, q_scale, 1e-6f32, st,
             ), "gdp_b_rank3")?;
+            let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
             ck(v100_sm70_ml5_gdp_rmsnorm_gated64_f16(sc.gdp_o.ptr, sc.gate_raw.ptr, g.o_norm.ptr, sc.gdp_og.ptr, b, 6, eps, st), "gdp_b_onorm")?;
-            ml5_linear_f16(sc.gdp_og.ptr, g.wo.ptr, sc.u_att.ptr, b, 3072, 384, st, "gdp_b_wo")?;
+            ml5_linear_f16(sc.gdp_og.ptr, g.wo.ptr, wo_dst, b, 3072, 384, st, "gdp_b_wo")?;
         }
-        do_allreduce_f16(bus, sc, rank, 0, sc.u_att.ptr, (b as usize) * 3072, st, ar)
+        let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
+        do_allreduce_f16(bus, sc, rank, 0, wo_dst, (b as usize) * 3072, st, ar)
     }
 
     fn run_dsa_core_batch(
@@ -3708,7 +3773,7 @@ mod cuda_impl {
         max_slots: usize,
         st: *mut c_void,
         ar: &mut ArMode<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<*const c_void, String> {
         let b_u = slot_ids.len();
         let b = b_u as i32;
         let sm_scale = 1.0f32 / (256.0f32).sqrt();
@@ -3820,9 +3885,11 @@ mod cuda_impl {
                     ), "dsa_bs_mqa_batch")?;
                 }
             }
-            ml5_linear_f16(sc.dsa_o.ptr, d.wo.ptr, sc.u_att.ptr, b, 3072, 1024, st, "dsa_b_wo")?;
+            let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
+            ml5_linear_f16(sc.dsa_o.ptr, d.wo.ptr, wo_dst, b, 3072, 1024, st, "dsa_b_wo")?;
         }
-        do_allreduce_f16(bus, sc, rank, 0, sc.u_att.ptr, b_u * 3072, st, ar)
+        let wo_dst = p2p_send_buf(ar, sc, sc.u_att.ptr);
+        do_allreduce_f16(bus, sc, rank, 0, wo_dst, b_u * 3072, st, ar)
     }
 
     /// Lossless batched sampling or greedy selection from sc.logits_f32 [b, vocab_local].
@@ -4155,20 +4222,21 @@ mod cuda_impl {
             upload_host_emb_f16(rm, h_emb, tok_ids, sc.emb_f16.ptr, st)?;
         }
         let mut seq_off = 0u32;
-        let fixed_ptrs = *bus.fixed_ar_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+        let send_ptrs = *bus.p2p_send_ptrs.lock().unwrap_or_else(|e| e.into_inner());
         let use_ll8b = b <= MAX_MTP_VERIFY && rm.graph_enabled && bus.p2p_all_ok;
         let use_p2p_gpu = !use_ll8b && bus.p2p_all_ok;
+        let mut p2p_base = 0u32;
         if use_ll8b {
             let ar_cnt = backbone_ar_count(&rm.layers);
             let _ = prepare_ll8b_base_seq(rm, bus, ar_cnt)?;
         } else if use_p2p_gpu {
             let ar_cnt = backbone_ar_count(&rm.layers);
-            let _ = prepare_p2p_base_seq(rm, bus, ar_cnt * 2)?;
+            p2p_base = prepare_p2p_base_seq(rm, bus, ar_cnt)?;
         }
         let mut ar = if use_ll8b {
             ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 }
         } else if use_p2p_gpu {
-            ArMode::P2pGpu { seq_off: &mut seq_off, d_base_seq: sc.d_p2p_base_seq.ptr as *const u32, fixed_ptrs }
+            ArMode::P2pGpu { base_seq: p2p_base, seq_off: &mut seq_off, d_base_seq: sc.d_p2p_base_seq.ptr as *const u32, send_ptrs }
         } else {
             ArMode::HostSync
         };
@@ -4189,17 +4257,19 @@ mod cuda_impl {
                             ml5_linear_f16(sc.x_ffn.ptr, d.w1.ptr, sc.dense_h.ptr, bi, 3072, 3072, st, "bd_w1")?;
                             ck(v100_sm70_ml5_clamped_relu2_f16(sc.dense_h.ptr, sc.dense_act.ptr, (b as i64) * 3072, cfg.clamped_relu2_scale, st), "bd_act")?;
                         }
-                        ml5_linear_f16(sc.dense_act.ptr, d.w2.ptr, sc.u_att.ptr, bi, 3072, 3072, st, "bd_w2")?;
+                        let ar_buf = p2p_send_buf(&ar, sc, sc.u_att.ptr);
+                        ml5_linear_f16(sc.dense_act.ptr, d.w2.ptr, ar_buf, bi, 3072, 3072, st, "bd_w2")?;
                     }
-                    do_allreduce_f16(bus, sc, rm.rank, 0, sc.u_att.ptr, b * 3072, st, &mut ar)?;
+                    let ar_buf = p2p_send_buf(&ar, sc, sc.u_att.ptr);
+                    let dense_red = do_allreduce_f16(bus, sc, rm.rank, 0, ar_buf, b * 3072, st, &mut ar)?;
                     unsafe {
-                        ck(v100_sm70_ml5_wide_write_f16(sc.x_state_f32.as_f32_mut(), sc.u_att.ptr, d.ffn_conn.write_logit.as_f32(), d.ffn_conn.ret_logit.as_f32(), cfg.max_forget, bi, 3072, st), "bd_write")?;
+                        ck(v100_sm70_ml5_wide_write_f16(sc.x_state_f32.as_f32_mut(), dense_red, d.ffn_conn.write_logit.as_f32(), d.ffn_conn.ret_logit.as_f32(), cfg.max_forget, bi, 3072, st), "bd_write")?;
                     }
                 }
                 LayerDev::GdpOnly(g) => {
                     unsafe { ck(v100_sm70_ml5_wide_read_rmsnorm_f16(sc.x_state_f32.as_f32(), g.att_conn.read_logit.as_f32(), g.att_norm.ptr, sc.x_att.ptr, bi, 3072, cfg.norm_eps, st), "bg_read")?; }
-                    run_gdp_block_batch(g, sc, bus, rm.rank, bi, rm.max_slots as i32, cfg.norm_eps, st, &mut ar)?;
-                    unsafe { ck(v100_sm70_ml5_wide_write_f16(sc.x_state_f32.as_f32_mut(), sc.u_att.ptr, g.att_conn.write_logit.as_f32(), g.att_conn.ret_logit.as_f32(), cfg.max_forget, bi, 3072, st), "bg_write")?; }
+                    let att_red = run_gdp_block_batch(g, sc, bus, rm.rank, bi, rm.max_slots as i32, cfg.norm_eps, st, &mut ar)?;
+                    unsafe { ck(v100_sm70_ml5_wide_write_f16(sc.x_state_f32.as_f32_mut(), att_red, g.att_conn.write_logit.as_f32(), g.att_conn.ret_logit.as_f32(), cfg.max_forget, bi, 3072, st), "bg_write")?; }
                 }
                 LayerDev::GdpMoe(g, lm) => {
                     unsafe {
@@ -4210,10 +4280,10 @@ mod cuda_impl {
                             bi, 3072, cfg.norm_eps, st,
                         ), "bgm_rd2")?;
                     }
-                    run_gdp_block_batch(g, sc, bus, rm.rank, bi, rm.max_slots as i32, cfg.norm_eps, st, &mut ar)?;
+                    let att_red = run_gdp_block_batch(g, sc, bus, rm.rank, bi, rm.max_slots as i32, cfg.norm_eps, st, &mut ar)?;
                     unsafe {
                         ck(v100_sm70_ml5_wide_write_read_rmsnorm_f16(
-                            sc.x_state_f32.as_f32_mut(), sc.u_att.ptr,
+                            sc.x_state_f32.as_f32_mut(), att_red,
                             g.att_conn.write_logit.as_f32(), g.att_conn.ret_logit.as_f32(), cfg.max_forget,
                             lm.ffn_conn.read_logit.as_f32(), lm.ffn_norm.ptr, sc.x_ffn.ptr,
                             bi, 3072, cfg.norm_eps, st,
@@ -4230,10 +4300,10 @@ mod cuda_impl {
                             bi, 3072, cfg.norm_eps, st,
                         ), "bdm_rd2")?;
                     }
-                    run_dsa_core_batch(&d.core, sc, bus, rm.rank, slot_ids, positions, rm.max_seq, rm.max_slots, st, &mut ar)?;
+                    let att_red = run_dsa_core_batch(&d.core, sc, bus, rm.rank, slot_ids, positions, rm.max_seq, rm.max_slots, st, &mut ar)?;
                     unsafe {
                         ck(v100_sm70_ml5_wide_write_read_rmsnorm_f16(
-                            sc.x_state_f32.as_f32_mut(), sc.u_att.ptr,
+                            sc.x_state_f32.as_f32_mut(), att_red,
                             d.att_conn.write_logit.as_f32(), d.att_conn.ret_logit.as_f32(), cfg.max_forget,
                             lm.ffn_conn.read_logit.as_f32(), lm.ffn_norm.ptr, sc.x_ffn.ptr,
                             bi, 3072, cfg.norm_eps, st,
@@ -4441,11 +4511,9 @@ mod cuda_impl {
                     {
                         bus_c.ll8b_inboxes.lock().unwrap_or_else(|e| e.into_inner())[rank] = rm.sc.d_ll8b_inbox.ptr as u64;
                         bus_c.p2p_bars.lock().unwrap_or_else(|e| e.into_inner())[rank] = rm.sc.d_p2p_bar.ptr as u64;
-                        let mut fp = bus_c.fixed_ar_ptrs.lock().unwrap_or_else(|e| e.into_inner());
-                        fp[0][rank] = rm.sc.u_att.ptr as usize;
-                        fp[1][rank] = rm.sc.moe_lat_out.ptr as usize;
-                        fp[2][rank] = rm.sc.moe_ar_pack.ptr as usize;
-                        fp[3][rank] = rm.sc.shared_out.ptr as usize;
+                        let mut sp = bus_c.p2p_send_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+                        sp[0][rank] = rm.sc.p2p_send[0].ptr as usize;
+                        sp[1][rank] = rm.sc.p2p_send[1].ptr as usize;
                     }
                     let ll8b_res: Result<(), String> = pool_res
                         .and_then(|_| bus_c.sync.step_barrier())
@@ -4853,7 +4921,7 @@ mod cuda_impl {
         let greedy = sampling.temperature <= 0.0;
         let depth = cfg.mtp_depth.min(MAX_MTP_DEPTH).min(rem - 1).min(rm.max_seq - pos - 1);
         let mut mega_done: Option<(Vec<i32>, usize, usize, i32)> = None;
-        if greedy && depth == MAX_MTP_DEPTH && pos >= 1 && pos + MAX_MTP_VERIFY <= DSA_TOPK && rm.graph_enabled && bus.p2p_all_ok {
+        if greedy && depth == MAX_MTP_DEPTH && pos >= 1 && pos + MAX_MTP_VERIFY <= DSA_TOPK && rm.graph_enabled && rm.tok_emb.is_some() && bus.p2p_all_ok {
             let gopt = ensure_graph_slot(4, rm, bus, |ar_cnt| {
                 let mut seq_off = 0u32;
                 let mut ar = ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 };
@@ -4937,8 +5005,10 @@ mod cuda_impl {
                     let gopt = ensure_graph_slot(3, rm, bus, |ar_cnt| {
                         let mut seq_off = 0u32;
                         let mut ar = ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 };
-                        unsafe {
-                            ck(v100_sm70_ml5_embed_lookup_f16(sc.d_tok_ids.as_i32(), rm.tok_emb.as_ref().expect("graph requires gpu tok_emb").ptr, sc.mtp_emb.ptr, 1, 3072, rm.vocab_size as i32, st), "g_mtp_emb")?;
+                        if let Some(ref te) = rm.tok_emb {
+                            unsafe {
+                                ck(v100_sm70_ml5_embed_lookup_f16(sc.d_tok_ids.as_i32(), te.ptr, sc.mtp_emb.ptr, 1, 3072, rm.vocab_size as i32, st), "g_mtp_emb")?;
+                            }
                         }
                         run_mtp_forward(mtp, sc, bus, rm.rank, cfg, sc.mtp_emb.ptr, sc.mtp_step_h.ptr, 1, 0, Some(sc.d_pos.as_i32()), rm.max_seq as i32, st, &mut ar)?;
                         unsafe {
@@ -4952,8 +5022,12 @@ mod cuda_impl {
                     if let Some((exec, ar_cnt)) = gopt {
                         let pos_i32 = pos_d as i32;
                         unsafe {
+                            ck(v100_sm70_set_device(rm.dev_id), "gm_set_dev")?;
                             ck(v100_sm70_memcpy_h2d(sc.d_tok_ids.ptr, &tok_in as *const i32 as *const c_void, 4, st), "gm_tok_h2d")?;
                             ck(v100_sm70_memcpy_h2d(sc.d_pos.ptr, &pos_i32 as *const i32 as *const c_void, 4, st), "gm_pos_h2d")?;
+                        }
+                        if let Some(ref h_emb) = rm.tok_emb_host {
+                            upload_host_emb_f16(rm, h_emb, &[tok_in], sc.mtp_emb.ptr, st)?;
                         }
                         let _ = prepare_ll8b_base_seq(rm, bus, ar_cnt)?;
                         unsafe { ck(v100_sm70_q4_graph_launch(exec, st), "gm_launch")?; }
@@ -5334,6 +5408,7 @@ mod cuda_impl {
             return false;
         }
         if bus.sync.step_barrier().is_err() { return false; }
+        rm.graphs.borrow_mut().reset_all();
         if let Err(re) = rm.reset_ll8b_state() {
             bus.sync.fail_engine(format!("rank {} LL8B/P2P 상태 재설정 실패: {}", rm.rank, re));
             return false;
@@ -5804,6 +5879,30 @@ mod tests {
         }
         for h in handles {
             h.join().expect("worker must not panic");
+        }
+    }
+
+    #[test]
+    fn test_cancellable_sync_bus_late_failure_consistent_across_ranks() {
+        let bus = Arc::new(CancellableSyncBus::new(4));
+        let mut handles = Vec::new();
+        for r in 0..4usize {
+            let b = Arc::clone(&bus);
+            handles.push(std::thread::spawn(move || {
+                if r == 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    b.abort_job("rank 3 late timeout".to_string());
+                }
+                let end1 = b.end_job_barrier().expect("late fail end1");
+                assert_eq!(end1.as_deref(), Some("rank 3 late timeout"), "rank {} saw mismatched end1", r);
+                b.step_barrier().expect("recovery bar1");
+                b.step_barrier().expect("recovery bar2");
+                let end2 = b.end_job_barrier().expect("next job end2");
+                assert!(end2.is_none());
+            }));
+        }
+        for h in handles {
+            h.join().expect("late failure worker must not panic");
         }
     }
 

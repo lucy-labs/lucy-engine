@@ -10,7 +10,7 @@
 #include <mutex>
 
 static cublasHandle_t g_lucy_v155_cublas[16] = {};
-static std::mutex g_lucy_v155_cublas_mu;
+static std::mutex g_lucy_v155_cublas_mu[16];
 
 static v100_status_t lucy_v155_cublas_gemm_locked(
     const void* a_f16, const void* b_f16, void* c_out, cudaDataType_t c_type,
@@ -18,7 +18,7 @@ static v100_status_t lucy_v155_cublas_gemm_locked(
 ) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return V100_ERR_CUDA;
-    std::lock_guard<std::mutex> lk(g_lucy_v155_cublas_mu);
+    std::lock_guard<std::mutex> lk(g_lucy_v155_cublas_mu[dev]);
     if (!g_lucy_v155_cublas[dev]) {
         if (cublasCreate(&g_lucy_v155_cublas[dev]) != CUBLAS_STATUS_SUCCESS) {
             g_lucy_v155_cublas[dev] = nullptr;

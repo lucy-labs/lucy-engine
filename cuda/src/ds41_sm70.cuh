@@ -589,13 +589,13 @@ __global__ void sm70_ds41_csa2_indexer_score_kernel(
     int m = blockIdx.y;
     int k_rel = blockIdx.x * blockDim.y + threadIdx.y;
     if (m >= M || k_rel >= k_count) return;
-    int k = k_start + k_rel;
+    int64_t k = (int64_t)k_start + (int64_t)k_rel;
     int lane = threadIdx.x;
     int n_blk = D_idx >> 5;
     int half_d = D_idx >> 1;
 
-    const uint8_t* kfp = ik_fp4 + (size_t)k * half_d;
-    const uint8_t* ksc = ik_sc + (size_t)k * n_blk;
+    const uint8_t* kfp = ik_fp4 + (size_t)k * (size_t)half_d;
+    const uint8_t* ksc = ik_sc + (size_t)k * (size_t)n_blk;
     const __half* q_m = iq + (size_t)m * H_idx * D_idx;
     const float* w_m = iw + (size_t)m * H_idx;
     float tot = 0.0f;
@@ -1540,10 +1540,11 @@ v100_status_t v100_sm70_ds41_csa2_indexer_score_f16(
     const void* iq, const float* iw, const uint8_t* ik_fp4, const uint8_t* ik_sc,
     float* scores, int32_t M, int32_t H_idx, int32_t D_idx, int32_t k_start, int32_t k_count, void* st
 ) {
-    if (M <= 0 || H_idx <= 0 || D_idx <= 0 || D_idx > 128 || (D_idx & 31) != 0 || k_count <= 0)
+    if (!iq || !iw || !ik_fp4 || !ik_sc || !scores
+        || M <= 0 || M > 65535 || H_idx <= 0 || D_idx <= 0 || D_idx > 128 || (D_idx & 31) != 0 || k_start < 0 || k_count <= 0)
         return V100_ERR_INVALID_ARG;
     dim3 b(32, 8);
-    dim3 g((k_count + 7) / 8, M);
+    dim3 g(1u + (uint32_t)(k_count - 1) / 8u, (uint32_t)M);
     sm70_ds41_csa2_indexer_score_kernel<<<g, b, 0, static_cast<cudaStream_t>(st)>>>(
         (const __half*)iq, iw, ik_fp4, ik_sc, scores, M, H_idx, D_idx, k_start, k_count);
     return (cudaGetLastError() == cudaSuccess) ? V100_OK : V100_ERR_CUDA;

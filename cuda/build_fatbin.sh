@@ -37,7 +37,7 @@ case "$FAMILY" in
 esac
 
 echo "[Lucy CUDA Fatbin] Compiling libv100_sm70.so ($FAMILY): ${GENCODE_FLAGS[*]} ${EXTRA_FLAGS[*]:-}"
-nvcc -O3 "${GENCODE_FLAGS[@]}" "${EXTRA_FLAGS[@]}" -Xcompiler -fPIC -shared \
+nvcc -O3 -prec-div=false -prec-sqrt=false "${GENCODE_FLAGS[@]}" "${EXTRA_FLAGS[@]}" -Xcompiler -fPIC -shared \
   -I"$SCRIPT_DIR/include" -I"$SCRIPT_DIR/src" \
   "$SCRIPT_DIR/src/v100_sm70_kernels.cu" \
   -o "$SCRIPT_DIR/build/libv100_sm70.so" \

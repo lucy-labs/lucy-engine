@@ -1227,9 +1227,9 @@ mod cuda_rt {
     const LL8B_M1_H2_STRIDE: usize = MG_H / 2; // 3328 -> 852 KB (100% L2-resident on V100!)
     const LL8B_M1_INBOX_BYTES: usize = 8 * 4 * LL8B_M1_H2_STRIDE * 8;
     const TARGET_AR_COUNT_M1: u32 = (MG_LAYERS as u32) * 2 + 1;
-    const TARGET_P2P_BAR_COUNT_M16: u32 = (MG_LAYERS as u32) * 4;
+    const TARGET_P2P_BAR_COUNT_M16: u32 = (MG_LAYERS as u32) * 2;
     const TARGET_LL8B_ARG_COUNT_M16: u32 = 4;
-    const DFLASH_P2P_BAR_COUNT: u32 = (DF_LAYERS as u32) * 4;
+    const DFLASH_P2P_BAR_COUNT: u32 = (DF_LAYERS as u32) * 2;
 
     #[inline]
     fn ck(rc: i32, ctx: &str) -> Result<(), String> {
@@ -1598,6 +1598,7 @@ mod cuda_rt {
         gate_buf: DevBuf,
         att_out: DevBuf,
         branch_out: DevBuf,
+        branch_out_b: DevBuf,
         peer_tmp: DevBuf,
         mlp_gu_buf: DevBuf,
         mlp_mid: DevBuf,
@@ -1627,6 +1628,7 @@ mod cuda_rt {
         df_vn: DevBuf,
         df_ao: DevBuf,
         df_o: DevBuf,
+        df_o_b: DevBuf,
         df_hp_f32: DevBuf,  // [DF_DRAFT_K, DF_SEL_RANK] f32
         // LL8B AllReduce (M=1 CUDA Graph & M=16 Argmax)
         d_ll8b_inbox: DevBuf,
@@ -1681,6 +1683,7 @@ mod cuda_rt {
                 gate_buf: DevBuf::alloc(dev, max_m * qh_rank * MG_HD * 2)?,
                 att_out: DevBuf::alloc(dev, max_m * qh_rank * MG_HD * 2)?,
                 branch_out: DevBuf::alloc(dev, max_m * MG_H * 2)?,
+                branch_out_b: DevBuf::alloc(dev, if tp > 1 { max_m * MG_H * 2 } else { 64 })?,
                 peer_tmp: DevBuf::alloc(dev, peer_tmp_bytes)?,
                 mlp_gu_buf: DevBuf::alloc(dev, max_m * 2 * inter_rank * 2)?,
                 mlp_mid: DevBuf::alloc(dev, max_m * inter_rank * 2)?,
@@ -1709,6 +1712,7 @@ mod cuda_rt {
                 df_vn: DevBuf::alloc(dev, df_sz(DF_BLOCK_SIZE * df_kvh_rank * MG_HD * 2))?,
                 df_ao: DevBuf::alloc(dev, df_sz(DF_BLOCK_SIZE * df_qh_rank * MG_HD * 2))?,
                 df_o: DevBuf::alloc(dev, df_sz(DF_BLOCK_SIZE * MG_H * 2))?,
+                df_o_b: DevBuf::alloc(dev, if tp > 1 { df_sz(DF_BLOCK_SIZE * MG_H * 2) } else { 64 })?,
                 df_hp_f32: DevBuf::alloc(dev, df_sz(DF_DRAFT_K * DF_SEL_RANK * 4))?,
                 d_ll8b_inbox,
                 d_ll8b_peer_ptrs: DevBuf::alloc(dev, 4 * 8)?,
@@ -1746,8 +1750,8 @@ mod cuda_rt {
         sc: RankScratch,
         ll8b_seq: u32,
         p2p_bar_seq: u32,
-        peer_branch_ptrs: [usize; 4],
-        peer_dfo_ptrs: [usize; 4],
+        peer_branch_ptrs: [[usize; 4]; 2],
+        peer_dfo_ptrs: [[usize; 4]; 2],
         stream: CudaStream,
     }
 
@@ -1972,8 +1976,8 @@ mod cuda_rt {
                 sc,
                 ll8b_seq: 1,
                 p2p_bar_seq: 1,
-                peer_branch_ptrs: [0usize; 4],
-                peer_dfo_ptrs: [0usize; 4],
+                peer_branch_ptrs: [[0usize; 4]; 2],
+                peer_dfo_ptrs: [[0usize; 4]; 2],
                 stream,
             })
         }
@@ -2217,8 +2221,8 @@ mod cuda_rt {
         batch_step: Mutex<Option<BatchStep>>,
         ll8b_inboxes: Mutex<[u64; 4]>,
         p2p_bar_ptrs: Mutex<[u64; 4]>,
-        p2p_branch_ptrs: Mutex<[usize; 4]>,
-        p2p_dfo_ptrs: Mutex<[usize; 4]>,
+        p2p_branch_ptrs: Mutex<[[usize; 4]; 2]>,
+        p2p_dfo_ptrs: Mutex<[[usize; 4]; 2]>,
         graph_ok_mask: Mutex<u32>,
         quiesced: (Mutex<(usize, bool)>, Condvar),
         prefix_cache: Mutex<MusePrefixCache>,
@@ -2260,8 +2264,8 @@ mod cuda_rt {
                 batch_step: Mutex::new(None),
                 ll8b_inboxes: Mutex::new([0u64; 4]),
                 p2p_bar_ptrs: Mutex::new([0u64; 4]),
-                p2p_branch_ptrs: Mutex::new([0usize; 4]),
-                p2p_dfo_ptrs: Mutex::new([0usize; 4]),
+                p2p_branch_ptrs: Mutex::new([[0usize; 4]; 2]),
+                p2p_dfo_ptrs: Mutex::new([[0usize; 4]; 2]),
                 graph_ok_mask: Mutex::new(0u32),
                 quiesced: (Mutex::new((0, false)), Condvar::new()),
                 prefix_cache: Mutex::new(MusePrefixCache::new(muse_prefix_cache_bytes_from_env())),
@@ -2404,18 +2408,22 @@ mod cuda_rt {
     enum ArMode<'a> {
         HostSync,
         Ll8b { seq_off: &'a mut u32, d_base_seq: *const u32, h2_stride: i32 },
-        P2pGpu { seq_off: &'a mut u32, d_base_seq: *const u32, peer_bufs: [usize; 4] },
+        P2pGpu { seq_off: &'a mut u32, d_base_seq: *const u32, peer_bufs: [[usize; 4]; 2] },
     }
 
+    /// Ping-Pong 2-Buffer 1-Barrier P2P GPU AllReduce (zero D2D copy).
     fn do_allreduce_f16(
         bus: &SharedPeerBus, sc: &RankScratch, rank: usize, slot: usize,
         buf: *mut c_void, n_elems: usize, st: *mut c_void, ar: &mut ArMode<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<*const c_void, String> {
         if bus.tp == 1 {
-            return Ok(());
+            return Ok(buf as *const c_void);
         }
         match ar {
-            ArMode::HostSync => bus.sync_allreduce_f16(rank, slot, buf, sc.peer_tmp.ptr, n_elems, st),
+            ArMode::HostSync => {
+                bus.sync_allreduce_f16(rank, slot, buf, sc.peer_tmp.ptr, n_elems, st)?;
+                Ok(buf as *const c_void)
+            }
             ArMode::Ll8b { seq_off, d_base_seq, h2_stride } => {
                 if (n_elems / 2) > (*h2_stride as usize) || (n_elems & 7) != 0 {
                     return Err(format!("LL8B AllReduce 크기 초과: n_elems={} h2_stride={}", n_elems, *h2_stride));
@@ -2435,48 +2443,46 @@ mod cuda_rt {
                         rank as i32,
                         bus.tp as i32,
                         st,
-                    ), "mg_ll8b_ar")
+                    ), "mg_ll8b_ar")?;
                 }
+                Ok(buf as *const c_void)
             }
             ArMode::P2pGpu { seq_off, d_base_seq, peer_bufs } => {
-                let off1 = **seq_off;
-                let off2 = off1.checked_add(1).ok_or_else(|| "P2P bar seq_off overflow".to_string())?;
-                **seq_off = off2.checked_add(1).ok_or_else(|| "P2P bar seq_off overflow".to_string())?;
+                let off = **seq_off;
+                **seq_off = off.checked_add(1).ok_or_else(|| "P2P bar seq_off overflow".to_string())?;
+                let bank = slot & 1;
+                if (off as usize & 1) != bank {
+                    return Err(format!("P2pGpu ping-pong bank mismatch: off={} slot={}", off, slot));
+                }
+                let snap = peer_bufs[bank];
                 let bytes = n_elems * 2;
+                if bytes > sc.peer_tmp.bytes {
+                    return Err(format!("P2pGpu peer_tmp overflow: bytes={} > {}", bytes, sc.peer_tmp.bytes));
+                }
                 unsafe {
-                    // 1) All peers finish writing their local buf
                     ck(v100_sm70_mg_p2p_sys_barrier(
                         sc.d_p2p_bar.ptr as *mut u32,
                         sc.d_p2p_bar_ptrs.ptr as *const *mut u32,
                         sc.d_ll8b_timeouts.ptr as *mut u32,
-                        *d_base_seq, off1, rank as i32, bus.tp as i32, st,
+                        *d_base_seq, off, rank as i32, bus.tp as i32, st,
                     ), "p2p_bar1")?;
-                    // 2) 1-pass NVLink direct sum into local peer_tmp
                     if bus.tp == 4 {
                         ck(v100_sm70_ml5_p2p_allreduce4_f16(
-                            peer_bufs[0] as *const c_void, peer_bufs[1] as *const c_void,
-                            peer_bufs[2] as *const c_void, peer_bufs[3] as *const c_void,
+                            snap[0] as *const c_void, snap[1] as *const c_void,
+                            snap[2] as *const c_void, snap[3] as *const c_void,
                             sc.peer_tmp.ptr, n_elems as i64, st,
                         ), "p2p_gpu_ar4")?;
                     } else if bus.tp == 2 {
                         let peer = 1 - rank;
                         ck(v100_sm70_ds41_add_f16(
-                            peer_bufs[rank] as *const c_void, peer_bufs[peer] as *const c_void,
+                            snap[rank] as *const c_void, snap[peer] as *const c_void,
                             sc.peer_tmp.ptr, n_elems as i64, st,
                         ), "p2p_gpu_ar2")?;
                     } else {
                         return Err(format!("P2pGpu unsupported tp={}", bus.tp));
                     }
-                    // 3) All peers finish reading our local buf before overwrite
-                    ck(v100_sm70_mg_p2p_sys_barrier(
-                        sc.d_p2p_bar.ptr as *mut u32,
-                        sc.d_p2p_bar_ptrs.ptr as *const *mut u32,
-                        sc.d_ll8b_timeouts.ptr as *mut u32,
-                        *d_base_seq, off2, rank as i32, bus.tp as i32, st,
-                    ), "p2p_bar2")?;
-                    // 4) Local HBM2 copy back to buf
-                    ck(v100_sm70_ml5_memcpy_d2d(buf, sc.peer_tmp.ptr, bytes, st), "p2p_gpu_d2d")
                 }
+                Ok(sc.peer_tmp.ptr as *const c_void)
             }
         }
     }
@@ -2590,22 +2596,23 @@ mod cuda_rt {
                 ), "mqa_gated")?;
                 fq4_lin(sc.att_out.ptr, &lyr.o_proj, sc.branch_out.ptr, sc, m, st, "o_proj")?;
             }
-            do_allreduce_f16(bus, sc, rm.rank, 0, sc.branch_out.ptr, n_ar, st, ar)?;
+            let att_red = do_allreduce_f16(bus, sc, rm.rank, 0, sc.branch_out.ptr, n_ar, st, ar)?;
+            let mlp_send = if matches!(ar, ArMode::P2pGpu { .. }) { sc.branch_out_b.ptr } else { sc.branch_out.ptr };
             unsafe {
                 ck(v100_sm70_mg_post_norm_add_f16_to_f32(
-                    sc.branch_out.ptr, lyr.post_att_ln.ptr, sc.h_f32.as_f32_mut(), m, MG_H as i32, MG_POST_NORM_EPS, st,
+                    att_red, lyr.post_att_ln.ptr, sc.h_f32.as_f32_mut(), m, MG_H as i32, MG_POST_NORM_EPS, st,
                 ), "post_att_ln")?;
                 ck(v100_sm70_mg_rmsnorm_f32_to_f16(
                     sc.h_f32.as_f32(), lyr.pre_ffn_ln.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st,
                 ), "pre_ffn_ln")?;
                 fq4_lin(sc.x_norm.ptr, &lyr.mlp_gu, sc.mlp_gu_buf.ptr, sc, m, st, "mlp_gu")?;
                 ck(v100_sm70_mg_fused_gu_swiglu_f16(sc.mlp_gu_buf.ptr, sc.mlp_mid.ptr, m, rm.inter_rank as i32, st), "gu_swiglu")?;
-                fq4_lin(sc.mlp_mid.ptr, &lyr.mlp_down, sc.branch_out.ptr, sc, m, st, "mlp_down")?;
+                fq4_lin(sc.mlp_mid.ptr, &lyr.mlp_down, mlp_send, sc, m, st, "mlp_down")?;
             }
-            do_allreduce_f16(bus, sc, rm.rank, 1, sc.branch_out.ptr, n_ar, st, ar)?;
+            let mlp_red = do_allreduce_f16(bus, sc, rm.rank, 1, mlp_send, n_ar, st, ar)?;
             unsafe {
                 ck(v100_sm70_mg_post_norm_add_f16_to_f32(
-                    sc.branch_out.ptr, lyr.post_ffn_ln.ptr, sc.h_f32.as_f32_mut(), m, MG_H as i32, MG_POST_NORM_EPS, st,
+                    mlp_red, lyr.post_ffn_ln.ptr, sc.h_f32.as_f32_mut(), m, MG_H as i32, MG_POST_NORM_EPS, st,
                 ), "post_ffn_ln")?;
             }
         }
@@ -2677,22 +2684,23 @@ mod cuda_rt {
                 ), "b_mqa_gated")?;
                 fq4_lin(sc.att_out.ptr, &lyr.o_proj, sc.branch_out.ptr, sc, m, st, "b_o_proj")?;
             }
-            do_allreduce_f16(bus, sc, rm.rank, 0, sc.branch_out.ptr, n_ar, st, ar)?;
+            let att_red = do_allreduce_f16(bus, sc, rm.rank, 0, sc.branch_out.ptr, n_ar, st, ar)?;
+            let mlp_send = if matches!(ar, ArMode::P2pGpu { .. }) { sc.branch_out_b.ptr } else { sc.branch_out.ptr };
             unsafe {
                 ck(v100_sm70_mg_post_norm_add_f16_to_f32(
-                    sc.branch_out.ptr, lyr.post_att_ln.ptr, sc.h_f32.as_f32_mut(), m, MG_H as i32, MG_POST_NORM_EPS, st,
+                    att_red, lyr.post_att_ln.ptr, sc.h_f32.as_f32_mut(), m, MG_H as i32, MG_POST_NORM_EPS, st,
                 ), "b_post_att_ln")?;
                 ck(v100_sm70_mg_rmsnorm_f32_to_f16(
                     sc.h_f32.as_f32(), lyr.pre_ffn_ln.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st,
                 ), "b_pre_ffn_ln")?;
                 fq4_lin(sc.x_norm.ptr, &lyr.mlp_gu, sc.mlp_gu_buf.ptr, sc, m, st, "b_mlp_gu")?;
                 ck(v100_sm70_mg_fused_gu_swiglu_f16(sc.mlp_gu_buf.ptr, sc.mlp_mid.ptr, m, rm.inter_rank as i32, st), "b_gu_swiglu")?;
-                fq4_lin(sc.mlp_mid.ptr, &lyr.mlp_down, sc.branch_out.ptr, sc, m, st, "b_mlp_down")?;
+                fq4_lin(sc.mlp_mid.ptr, &lyr.mlp_down, mlp_send, sc, m, st, "b_mlp_down")?;
             }
-            do_allreduce_f16(bus, sc, rm.rank, 1, sc.branch_out.ptr, n_ar, st, ar)?;
+            let mlp_red = do_allreduce_f16(bus, sc, rm.rank, 1, mlp_send, n_ar, st, ar)?;
             unsafe {
                 ck(v100_sm70_mg_post_norm_add_f16_to_f32(
-                    sc.branch_out.ptr, lyr.post_ffn_ln.ptr, sc.h_f32.as_f32_mut(), m, MG_H as i32, MG_POST_NORM_EPS, st,
+                    mlp_red, lyr.post_ffn_ln.ptr, sc.h_f32.as_f32_mut(), m, MG_H as i32, MG_POST_NORM_EPS, st,
                 ), "b_post_ffn_ln")?;
             }
         }
@@ -2807,22 +2815,23 @@ mod cuda_rt {
                 ), "df_attn")?;
                 fq4_lin(sc.df_ao.ptr, &lyr.o_proj, sc.df_o.ptr, sc, b, st, "df_o")?;
             }
-            do_allreduce_f16(bus, sc, rm.rank, 0, sc.df_o.ptr, n_ar, st, &mut ar_host)?;
+            let df_att_red = do_allreduce_f16(bus, sc, rm.rank, 0, sc.df_o.ptr, n_ar, st, &mut ar_host)?;
+            let df_mlp_send = if matches!(ar_host, ArMode::P2pGpu { .. }) { sc.df_o_b.ptr } else { sc.df_o.ptr };
             unsafe {
                 let ac_b1 = (lyr.ac_base.ptr as *const u8).add(base_side1_off) as *const c_void;
                 let mc_b0 = lyr.mc_base.ptr as *const c_void;
-                ck(v100_sm70_mg_dflash_dyn_conv_f16_add_f32(sc.df_o.ptr, sc.df_dyn_f32.as_f32(), ac_b1, sc.df_h_f32.as_f32_mut(), b, MG_H as i32, DF_CONV_GS as i32, DF_CONV_STRIDE as i32, DF_CONV_OUT_OFF as i32, st), "df_ac1")?;
+                ck(v100_sm70_mg_dflash_dyn_conv_f16_add_f32(df_att_red, sc.df_dyn_f32.as_f32(), ac_b1, sc.df_h_f32.as_f32_mut(), b, MG_H as i32, DF_CONV_GS as i32, DF_CONV_STRIDE as i32, DF_CONV_OUT_OFF as i32, st), "df_ac1")?;
                 ck(v100_sm70_dflash2_rmsnorm_f32_to_f16(sc.df_h_f32.as_f32(), lyr.post_ln.ptr, sc.df_x.ptr, b, MG_H as i32, MG_RMS_EPS, st), "df_postln")?;
                 ck(v100_sm70_f16_linear_f32_out(sc.df_x.ptr, lyr.mc_proj.ptr, sc.df_dyn_f32.as_f32_mut(), b, DF_CONV_STRIDE as i32, MG_H as i32, st), "df_mcproj")?;
                 ck(v100_sm70_dflash2_dyn_conv_f32_to_f16(sc.df_x.ptr, sc.df_dyn_f32.as_f32(), mc_b0, sc.df_x2.ptr, b, MG_H as i32, DF_CONV_GS as i32, DF_CONV_STRIDE as i32, 0, st), "df_mc0")?;
                 fq4_lin(sc.df_x2.ptr, &lyr.mlp_gu, sc.mlp_gu_buf.ptr, sc, b, st, "df_mgu")?;
                 ck(v100_sm70_mg_fused_gu_swiglu_f16(sc.mlp_gu_buf.ptr, sc.mlp_mid.ptr, b, rm.df_inter_rank as i32, st), "df_swiglu")?;
-                fq4_lin(sc.mlp_mid.ptr, &lyr.mlp_down, sc.df_o.ptr, sc, b, st, "df_md")?;
+                fq4_lin(sc.mlp_mid.ptr, &lyr.mlp_down, df_mlp_send, sc, b, st, "df_md")?;
             }
-            do_allreduce_f16(bus, sc, rm.rank, 1, sc.df_o.ptr, n_ar, st, &mut ar_host)?;
+            let df_mlp_red = do_allreduce_f16(bus, sc, rm.rank, 1, df_mlp_send, n_ar, st, &mut ar_host)?;
             unsafe {
                 let mc_b1 = (lyr.mc_base.ptr as *const u8).add(base_side1_off) as *const c_void;
-                ck(v100_sm70_mg_dflash_dyn_conv_f16_add_f32(sc.df_o.ptr, sc.df_dyn_f32.as_f32(), mc_b1, sc.df_h_f32.as_f32_mut(), b, MG_H as i32, DF_CONV_GS as i32, DF_CONV_STRIDE as i32, DF_CONV_OUT_OFF as i32, st), "df_mc1")?;
+                ck(v100_sm70_mg_dflash_dyn_conv_f16_add_f32(df_mlp_red, sc.df_dyn_f32.as_f32(), mc_b1, sc.df_h_f32.as_f32_mut(), b, MG_H as i32, DF_CONV_GS as i32, DF_CONV_STRIDE as i32, DF_CONV_OUT_OFF as i32, st), "df_mc1")?;
             }
         }
         // 최종 norm -> 슬롯 1..15에 대해 타깃 lm_head (multiplier=1.0, no softcap) + top16
@@ -4399,8 +4408,14 @@ mod cuda_rt {
                             {
                                 bus_c.ll8b_inboxes.lock().unwrap_or_else(|e| e.into_inner())[rank] = rm.sc.d_ll8b_inbox.ptr as u64;
                                 bus_c.p2p_bar_ptrs.lock().unwrap_or_else(|e| e.into_inner())[rank] = rm.sc.d_p2p_bar.ptr as u64;
-                                bus_c.p2p_branch_ptrs.lock().unwrap_or_else(|e| e.into_inner())[rank] = rm.sc.branch_out.ptr as usize;
-                                bus_c.p2p_dfo_ptrs.lock().unwrap_or_else(|e| e.into_inner())[rank] = rm.sc.df_o.ptr as usize;
+                                {
+                                    let mut bp = bus_c.p2p_branch_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+                                    bp[0][rank] = rm.sc.branch_out.ptr as usize;
+                                    bp[1][rank] = rm.sc.branch_out_b.ptr as usize;
+                                    let mut dp = bus_c.p2p_dfo_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+                                    dp[0][rank] = rm.sc.df_o.ptr as usize;
+                                    dp[1][rank] = rm.sc.df_o_b.ptr as usize;
+                                }
                             }
                             if let Err(e) = bus_c.sync.step_barrier() {
                                 let _ = itx.send((rank, Err(e)));

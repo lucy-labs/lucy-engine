@@ -53,7 +53,7 @@ else
   GENCODE_FLAGS=(-arch="$ARCH")
 fi
 echo "[Lucy CUDA] Compiling libv100_sm70.so for ${GENCODE_FLAGS[*]} ${EXTRA_FLAGS[*]:-}"
-nvcc -O3 "${GENCODE_FLAGS[@]}" "${EXTRA_FLAGS[@]}" -Xcompiler -fPIC -shared \
+nvcc -O3 -prec-div=false -prec-sqrt=false "${GENCODE_FLAGS[@]}" "${EXTRA_FLAGS[@]}" -Xcompiler -fPIC -shared \
   -I"$SCRIPT_DIR/include" -I"$SCRIPT_DIR/src" \
   "$SCRIPT_DIR/src/v100_sm70_kernels.cu" \
   -o "$SCRIPT_DIR/build/libv100_sm70.so" \

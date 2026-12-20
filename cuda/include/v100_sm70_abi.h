@@ -555,6 +555,11 @@ v100_status_t v100_sm70_ml5_dsa_indexer_score_batch_f16(
     int32_t B, int32_t H_idx, int32_t D_idx,
     int32_t max_seq, int32_t max_slots,
     int32_t k_stride, int32_t skip_le_kv, void* st);
+v100_status_t v100_sm70_ml5_dsa_indexer_score_prefill_tile_f16(
+    const void* iq_f16, const float* iw_f32,
+    const uint8_t* ik_fp4, const uint8_t* ik_sc,
+    float* scores_out,
+    int32_t M, int32_t H_idx, int32_t D_idx, int32_t k_start, int32_t k_count, void* st);
 v100_status_t v100_sm70_ml5_dsa_topk_causal_f32(
     const float* scores, int32_t* out_sel,
     int32_t M, int32_t k_stride, int32_t pos_start,

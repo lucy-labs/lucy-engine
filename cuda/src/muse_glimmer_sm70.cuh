@@ -1275,7 +1275,7 @@ v100_status_t v100_sm70_mg_fq4_linear_f16(
 #ifdef LUCY_TARGET_SM60
         static const bool s_sm60_fp16 = []() {
             const char* ev = getenv("LUCY_SM60_FP16_GEMM");
-            return (ev && ev[0] == '1');
+            return !(ev && (ev[0] == '0' || ev[0] == 'f' || ev[0] == 'F' || ev[0] == 'n' || ev[0] == 'N' || ((ev[0] == 'o' || ev[0] == 'O') && (ev[1] == 'f' || ev[1] == 'F'))));
         }();
         cublasStatus_t cs;
         if (s_sm60_fp16) {
