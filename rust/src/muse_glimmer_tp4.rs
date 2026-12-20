@@ -31,7 +31,7 @@ pub const MG_KVH_RANK: usize = 1;
 pub const MG_INTER_RANK: usize = 4992;
 pub const MG_VOCAB_RANK: usize = MG_VOCAB / 4;
 pub const MG_SWA_WIN: usize = 2048;
-pub const MG_SWA_RING_CAP: usize = 2176; // 2048 + 128: DFlash-2 16-token rollback safe margin
+pub const MG_SWA_RING_CAP: usize = 2304; // 2048 + 256: 256-token prefill chunk & DFlash-2 rollback safe margin
 pub const MG_ROPE_THETA: f32 = 500_000.0;
 pub const MG_RMS_EPS: f32 = 1e-5;
 pub const MG_POST_NORM_EPS: f32 = 1e-8;
@@ -89,7 +89,7 @@ pub const DF_CONV_OUT_OFF: usize = 832;
 pub const DF_SEL_RANK: usize = 256;
 pub const DF_SEL_TOPK: usize = 16;
 
-pub const MAX_PREFILL_CHUNK: usize = 128;
+pub const MAX_PREFILL_CHUNK: usize = 256;
 pub const MAX_BATCH: usize = 64;
 pub const MAX_HTTP_CONNS: usize = 128;
 pub const MAX_QUEUE_DEPTH: usize = 128;
@@ -440,6 +440,8 @@ pub fn repack_fq4_slice(
 #[derive(Clone)]
 pub struct MusePrefixEntry {
     pub tokens: Vec<i32>,
+    /// True SWA ring high-water mark when snapshot was captured (`>= tokens.len()`).
+    pub kv_written_end: usize,
     /// `(image_start_token_pos, image_hash)` pairs strictly inside `tokens` to prevent cross-image cache collisions.
     pub vis_spans: Vec<(usize, u64)>,
     pub has_dflash: bool,
@@ -528,6 +530,10 @@ impl MusePrefixCache {
         true
     }
     pub fn insert(&mut self, tokens: Vec<i32>, vis_spans: Vec<(usize, u64)>, has_df: bool, rank_blobs: Vec<Vec<u8>>) {
+        let written_end = tokens.len();
+        self.insert_with_written_end(tokens, written_end, vis_spans, has_df, rank_blobs);
+    }
+    pub fn insert_with_written_end(&mut self, tokens: Vec<i32>, kv_written_end: usize, vis_spans: Vec<(usize, u64)>, has_df: bool, rank_blobs: Vec<Vec<u8>>) {
         if self.cap_bytes == 0 || tokens.len() < 16 {
             return;
         }
@@ -535,6 +541,7 @@ impl MusePrefixCache {
         if total_bytes == 0 || total_bytes > self.cap_bytes {
             return;
         }
+        let eff_written_end = kv_written_end.max(tokens.len());
         let prefix_vis: Vec<(usize, u64)> = vis_spans.into_iter().filter(|&(p, _)| p < tokens.len()).collect();
         if let Some(pos) = self.entries.iter().position(|e| e.tokens == tokens && e.vis_spans == prefix_vis) {
             if let Some(old) = self.entries.remove(pos) {
@@ -552,12 +559,123 @@ impl MusePrefixCache {
         self.used_bytes += total_bytes;
         self.entries.push_back(Arc::new(MusePrefixEntry {
             tokens,
+            kv_written_end: eff_written_end,
             vis_spans: prefix_vis,
             has_dflash: has_df,
             rank_blobs,
             total_bytes,
         }));
     }
+    pub fn peek_longest_len(&self, prompt_ids: &[i32], vis_spans: &[(usize, u64)], need_df: bool) -> usize {
+        if self.cap_bytes == 0 || prompt_ids.len() < 16 {
+            return 0;
+        }
+        let mut best_len: usize = 0;
+        for e in &self.entries {
+            if need_df && !e.has_dflash {
+                continue;
+            }
+            let elen = e.tokens.len();
+            if elen >= prompt_ids.len() || elen < 16 || elen <= best_len {
+                continue;
+            }
+            if prompt_ids[..elen] == e.tokens[..] {
+                let vis_ok = vis_spans.iter().copied().filter(|&(p, _)| p < elen).eq(e.vis_spans.iter().copied());
+                if vis_ok {
+                    best_len = elen;
+                }
+            }
+        }
+        best_len
+    }
+    pub fn record_l1_hit(&mut self, saved_tokens: usize) {
+        self.hits += 1;
+        self.saved_tokens += saved_tokens as u64;
+    }
+}
+
+/// L1 VRAM Warm Prefix metadata for an idle or active KV slot.
+/// Invariant: SWA-2048 ring buffer (`MG_SWA_RING_CAP = 2304`, slack = 256) retains
+/// all positions `[lcp - MG_SWA_WIN .. lcp)` without wrap-around overwrite iff
+/// `kv_written_end - lcp <= MG_SWA_SLACK` (128), where `kv_written_end` includes
+/// any speculative DFlash-2 draft tokens written beyond committed positions.
+pub const MG_SWA_SLACK: usize = MG_SWA_RING_CAP - MG_SWA_WIN;
+
+#[derive(Clone, Debug)]
+pub struct VramSlotMeta {
+    pub valid_tokens: Vec<i32>,
+    pub kv_written_end: usize,
+    pub vis_spans: Vec<(usize, u64)>,
+    pub has_df: bool,
+}
+
+pub fn select_l1_warm_slot(
+    vram_slots: &[Option<VramSlotMeta>],
+    active_mask: &[bool],
+    preferred_slot: usize,
+    prompt_ids: &[i32],
+    vis_spans: &[(usize, u64)],
+    want_df: bool,
+    max_seq: usize,
+) -> Option<(usize, usize)> {
+    if prompt_ids.len() < 17 {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for (sidx, meta_opt) in vram_slots.iter().enumerate() {
+        if active_mask.get(sidx).copied().unwrap_or(true) {
+            continue;
+        }
+        let meta = match meta_opt {
+            Some(m) => m,
+            None => continue,
+        };
+        // DFlash-2 context KV ring is slot-0 exclusive.
+        if want_df && (!meta.has_df || sidx != 0 || preferred_slot != 0) {
+            continue;
+        }
+        let max_common = meta
+            .valid_tokens
+            .len()
+            .min(prompt_ids.len().saturating_sub(1))
+            .min(max_seq.saturating_sub(1));
+        let mut lcp = 0usize;
+        while lcp < max_common && meta.valid_tokens[lcp] == prompt_ids[lcp] {
+            lcp += 1;
+        }
+        // Never split inside a contiguous image patch run (also rewind preceding MG_IMAGE_START_ID).
+        if lcp > 0 && (prompt_ids[lcp] == MG_IMAGE_PATCH_ID || meta.valid_tokens.get(lcp).copied() == Some(MG_IMAGE_PATCH_ID)) {
+            while lcp > 0 && prompt_ids[lcp - 1] == MG_IMAGE_PATCH_ID {
+                lcp -= 1;
+            }
+            if lcp > 0 && prompt_ids[lcp - 1] == MG_IMAGE_START_ID {
+                lcp -= 1;
+            }
+        }
+        if lcp < 16 {
+            continue;
+        }
+        if meta.kv_written_end.saturating_sub(lcp) > MG_SWA_SLACK {
+            continue;
+        }
+        let vis_ok = vis_spans
+            .iter()
+            .copied()
+            .filter(|&(p, _)| p < lcp)
+            .eq(meta.vis_spans.iter().copied().filter(|&(p, _)| p < lcp));
+        if !vis_ok {
+            continue;
+        }
+        match best {
+            None => best = Some((sidx, lcp)),
+            Some((bs, bl)) => {
+                if lcp > bl || (lcp == bl && sidx == preferred_slot && bs != preferred_slot) {
+                    best = Some((sidx, lcp));
+                }
+            }
+        }
+    }
+    best
 }
 
 // ---- ATEM 채팅 포매터 + 채널 분리 파서 (to=self -> reasoning_content, to=user -> content) ----
@@ -1639,6 +1757,9 @@ mod cuda_rt {
         d_p2p_bar: DevBuf,
         d_p2p_bar_ptrs: DevBuf,
         d_p2p_base_seq: DevBuf,
+        // Track 1 Split-K attention workspace (partial O[128] + M + L per split)
+        mg_split_ws: DevBuf,
+        mg_split_ws_bytes: usize,
     }
 
     impl RankScratch {
@@ -1656,7 +1777,9 @@ mod cuda_rt {
             low_vram: bool,
             st: *mut c_void,
         ) -> Result<Self, String> {
-            let max_m = MAX_PREFILL_CHUNK;
+            let max_m = if low_vram { 128 } else { MAX_PREFILL_CHUNK };
+            let full_split_ws = (16 * 16 * qh_rank).max(64 * qh_rank) * 130 * 4;
+            let mg_split_ws_bytes = if low_vram { (2 * 1024 * 1024usize).min(full_split_ws) } else { full_split_ws };
             let inbox_bytes = if tp > 1 { LL8B_M1_INBOX_BYTES } else { 64 };
             let d_ll8b_inbox = DevBuf::alloc_zero(dev, inbox_bytes, st)?;
             let deq_ws_bytes = if low_vram {
@@ -1721,6 +1844,8 @@ mod cuda_rt {
                 d_p2p_bar: DevBuf::alloc_zero(dev, 4 * 4, st)?,
                 d_p2p_bar_ptrs: DevBuf::alloc(dev, 4 * 8)?,
                 d_p2p_base_seq: DevBuf::alloc_zero(dev, 16, st)?,
+                mg_split_ws: DevBuf::alloc(dev, mg_split_ws_bytes)?,
+                mg_split_ws_bytes,
             })
         }
     }
@@ -1740,6 +1865,8 @@ mod cuda_rt {
         df_inter_rank: usize,
         max_seq: usize,
         max_slots: usize,
+        prefill_chunk: usize,
+        prefix_stage: Option<PinnedBuf>,
         graph_m1: Option<GraphSlot>,
         graph_m16: Option<GraphSlot>,
         embed: EmbedStore,
@@ -1966,6 +2093,8 @@ mod cuda_rt {
                 df_inter_rank,
                 max_seq,
                 max_slots,
+                prefill_chunk: if low_vram { 128 } else { MAX_PREFILL_CHUNK },
+                prefix_stage: PinnedBuf::alloc(if low_vram { 8 * 1024 * 1024 } else { 32 * 1024 * 1024 }),
                 graph_m1: None,
                 graph_m16: None,
                 embed,
@@ -2030,40 +2159,122 @@ mod cuda_rt {
             swa_b + glb_b + df_b
         }
 
-        fn capture_prefix_blob(&self, slot: usize, prefix_len: usize, include_df: bool) -> Result<Vec<u8>, String> {
+        fn clone_prefix_slot(&self, src_slot: usize, dst_slot: usize, prefix_len: usize) -> Result<(), String> {
+            if src_slot == dst_slot {
+                return Ok(());
+            }
             let st = self.stream.raw;
-            let total = self.est_prefix_rank_bytes(prefix_len, include_df);
-            let mut out = vec![0u8; total];
-            let mut off = 0usize;
             let mut guard = StreamSyncOnDrop::new(self.dev_id, st);
             unsafe {
-                ck(v100_sm70_set_device(self.dev_id), "pf_cap_dev")?;
+                ck(v100_sm70_set_device(self.dev_id), "pf_cln_dev")?;
                 for lyr in &self.layers {
-                    let slot_off = slot * lyr.kv_cap * self.kvh_rank * MG_HD * 2;
+                    let stride = lyr.kv_cap * self.kvh_rank * MG_HD * 2;
                     let b = if lyr.is_global {
                         prefix_len * self.kvh_rank * MG_HD * 2
                     } else {
                         MG_SWA_RING_CAP * self.kvh_rank * MG_HD * 2
                     };
-                    let kptr = (lyr.k_cache.ptr as *const u8).add(slot_off) as *const c_void;
-                    let vptr = (lyr.v_cache.ptr as *const u8).add(slot_off) as *const c_void;
-                    ck(v100_sm70_memcpy_d2h(out[off..].as_mut_ptr() as *mut c_void, kptr, b, st), "pf_cap_k")?;
-                    off += b;
-                    ck(v100_sm70_memcpy_d2h(out[off..].as_mut_ptr() as *mut c_void, vptr, b, st), "pf_cap_v")?;
-                    off += b;
+                    if b == 0 {
+                        continue;
+                    }
+                    let k_src = (lyr.k_cache.ptr as *const u8).add(src_slot * stride) as *const c_void;
+                    let k_dst = (lyr.k_cache.ptr as *mut u8).add(dst_slot * stride) as *mut c_void;
+                    let v_src = (lyr.v_cache.ptr as *const u8).add(src_slot * stride) as *const c_void;
+                    let v_dst = (lyr.v_cache.ptr as *mut u8).add(dst_slot * stride) as *mut c_void;
+                    ck(v100_sm70_ml5_memcpy_d2d(k_dst, k_src, b, st), "pf_cln_k")?;
+                    ck(v100_sm70_ml5_memcpy_d2d(v_dst, v_src, b, st), "pf_cln_v")?;
                 }
-                if include_df {
-                    if let Some(ref df) = self.dflash {
-                        let b = MG_SWA_RING_CAP * self.df_kvh_rank * MG_HD * 2;
-                        for dl in &df.layers {
-                            ck(v100_sm70_memcpy_d2h(out[off..].as_mut_ptr() as *mut c_void, dl.k_ring.ptr, b, st), "pf_cap_dfk")?;
-                            off += b;
-                            ck(v100_sm70_memcpy_d2h(out[off..].as_mut_ptr() as *mut c_void, dl.v_ring.ptr, b, st), "pf_cap_dfv")?;
-                            off += b;
+                ck(v100_sm70_stream_sync(st), "pf_cln_sync")?;
+            }
+            guard.disarm();
+            Ok(())
+        }
+
+        fn capture_prefix_blob(&self, slot: usize, prefix_len: usize, include_df: bool) -> Result<Vec<u8>, String> {
+            let st = self.stream.raw;
+            let total = self.est_prefix_rank_bytes(prefix_len, include_df);
+            let mut out = vec![0u8; total];
+            let mut off = 0usize;
+            let mut staged = 0usize;
+            let mut flush_off = 0usize;
+            let mut guard = StreamSyncOnDrop::new(self.dev_id, st);
+            let pb_opt = self.prefix_stage.as_ref();
+            let flush_stage = |out: &mut [u8], staged: &mut usize, flush_off: &mut usize| -> Result<(), String> {
+                if let Some(pb) = pb_opt {
+                    if *staged > 0 {
+                        unsafe {
+                            ck(v100_sm70_stream_sync(st), "pf_cap_stage_sync")?;
+                            let src_slice = std::slice::from_raw_parts(pb.ptr as *const u8, *staged);
+                            out[*flush_off..*flush_off + *staged].copy_from_slice(src_slice);
                         }
+                        *flush_off += *staged;
+                        *staged = 0;
                     }
                 }
-                ck(v100_sm70_stream_sync(st), "pf_cap_sync")?;
+                Ok(())
+            };
+            let mut push_d2h = |src_dev: *const c_void, bytes: usize, tag: &str| -> Result<(), String> {
+                if bytes == 0 {
+                    return Ok(());
+                }
+                if let Some(pb) = pb_opt {
+                    let mut rem = bytes;
+                    let mut dev_off = 0usize;
+                    while rem > 0 {
+                        if staged == pb.bytes {
+                            flush_stage(&mut out, &mut staged, &mut flush_off)?;
+                        }
+                        let take = rem.min(pb.bytes - staged);
+                        unsafe {
+                            ck(
+                                v100_sm70_memcpy_d2h(
+                                    (pb.ptr as *mut u8).add(staged) as *mut c_void,
+                                    (src_dev as *const u8).add(dev_off) as *const c_void,
+                                    take,
+                                    st,
+                                ),
+                                tag,
+                            )?;
+                        }
+                        staged += take;
+                        dev_off += take;
+                        rem -= take;
+                    }
+                    off += bytes;
+                } else {
+                    unsafe {
+                        ck(v100_sm70_memcpy_d2h(out[off..].as_mut_ptr() as *mut c_void, src_dev, bytes, st), tag)?;
+                    }
+                    off += bytes;
+                }
+                Ok(())
+            };
+            unsafe { ck(v100_sm70_set_device(self.dev_id), "pf_cap_dev")?; }
+            for lyr in &self.layers {
+                let slot_off = slot * lyr.kv_cap * self.kvh_rank * MG_HD * 2;
+                let b = if lyr.is_global {
+                    prefix_len * self.kvh_rank * MG_HD * 2
+                } else {
+                    MG_SWA_RING_CAP * self.kvh_rank * MG_HD * 2
+                };
+                let kptr = unsafe { (lyr.k_cache.ptr as *const u8).add(slot_off) as *const c_void };
+                let vptr = unsafe { (lyr.v_cache.ptr as *const u8).add(slot_off) as *const c_void };
+                push_d2h(kptr, b, "pf_cap_k")?;
+                push_d2h(vptr, b, "pf_cap_v")?;
+            }
+            if include_df {
+                if let Some(ref df) = self.dflash {
+                    let b = MG_SWA_RING_CAP * self.df_kvh_rank * MG_HD * 2;
+                    for dl in &df.layers {
+                        push_d2h(dl.k_ring.ptr, b, "pf_cap_dfk")?;
+                        push_d2h(dl.v_ring.ptr, b, "pf_cap_dfv")?;
+                    }
+                }
+            }
+            if pb_opt.is_some() {
+                flush_stage(&mut out, &mut staged, &mut flush_off)?;
+            } else {
+                unsafe { ck(v100_sm70_stream_sync(st), "pf_cap_sync")?; }
             }
             guard.disarm();
             Ok(out)
@@ -2076,36 +2287,71 @@ mod cuda_rt {
                 return Err(format!("prefix blob size mismatch: {} < {}", blob.len(), expect));
             }
             let mut off = 0usize;
+            let mut staged = 0usize;
             let mut guard = StreamSyncOnDrop::new(self.dev_id, st);
-            unsafe {
-                ck(v100_sm70_set_device(self.dev_id), "pf_res_dev")?;
-                for lyr in &self.layers {
-                    let slot_off = slot * lyr.kv_cap * self.kvh_rank * MG_HD * 2;
-                    let b = if lyr.is_global {
-                        prefix_len * self.kvh_rank * MG_HD * 2
-                    } else {
-                        MG_SWA_RING_CAP * self.kvh_rank * MG_HD * 2
-                    };
-                    let kptr = (lyr.k_cache.ptr as *mut u8).add(slot_off) as *mut c_void;
-                    let vptr = (lyr.v_cache.ptr as *mut u8).add(slot_off) as *mut c_void;
-                    ck(v100_sm70_memcpy_h2d(kptr, blob[off..].as_ptr() as *const c_void, b, st), "pf_res_k")?;
-                    off += b;
-                    ck(v100_sm70_memcpy_h2d(vptr, blob[off..].as_ptr() as *const c_void, b, st), "pf_res_v")?;
-                    off += b;
+            let pb_opt = self.prefix_stage.as_ref();
+            let mut push_h2d = |dst_dev: *mut c_void, bytes: usize, tag: &str| -> Result<(), String> {
+                if bytes == 0 {
+                    return Ok(());
                 }
-                if include_df {
-                    if let Some(ref df) = self.dflash {
-                        let b = MG_SWA_RING_CAP * self.df_kvh_rank * MG_HD * 2;
-                        for dl in &df.layers {
-                            ck(v100_sm70_memcpy_h2d(dl.k_ring.ptr, blob[off..].as_ptr() as *const c_void, b, st), "pf_res_dfk")?;
-                            off += b;
-                            ck(v100_sm70_memcpy_h2d(dl.v_ring.ptr, blob[off..].as_ptr() as *const c_void, b, st), "pf_res_dfv")?;
-                            off += b;
+                if let Some(pb) = pb_opt {
+                    let mut rem = bytes;
+                    let mut dev_off = 0usize;
+                    while rem > 0 {
+                        if staged == pb.bytes {
+                            unsafe { ck(v100_sm70_stream_sync(st), "pf_res_stage_sync")?; }
+                            staged = 0;
                         }
+                        let take = rem.min(pb.bytes - staged);
+                        unsafe {
+                            let dst_slice = std::slice::from_raw_parts_mut((pb.ptr as *mut u8).add(staged), take);
+                            dst_slice.copy_from_slice(&blob[off..off + take]);
+                            ck(
+                                v100_sm70_memcpy_h2d(
+                                    (dst_dev as *mut u8).add(dev_off) as *mut c_void,
+                                    (pb.ptr as *const u8).add(staged) as *const c_void,
+                                    take,
+                                    st,
+                                ),
+                                tag,
+                            )?;
+                        }
+                        staged += take;
+                        dev_off += take;
+                        off += take;
+                        rem -= take;
+                    }
+                } else {
+                    unsafe {
+                        ck(v100_sm70_memcpy_h2d(dst_dev, blob[off..].as_ptr() as *const c_void, bytes, st), tag)?;
+                    }
+                    off += bytes;
+                }
+                Ok(())
+            };
+            unsafe { ck(v100_sm70_set_device(self.dev_id), "pf_res_dev")?; }
+            for lyr in &self.layers {
+                let slot_off = slot * lyr.kv_cap * self.kvh_rank * MG_HD * 2;
+                let b = if lyr.is_global {
+                    prefix_len * self.kvh_rank * MG_HD * 2
+                } else {
+                    MG_SWA_RING_CAP * self.kvh_rank * MG_HD * 2
+                };
+                let kptr = unsafe { (lyr.k_cache.ptr as *mut u8).add(slot_off) as *mut c_void };
+                let vptr = unsafe { (lyr.v_cache.ptr as *mut u8).add(slot_off) as *mut c_void };
+                push_h2d(kptr, b, "pf_res_k")?;
+                push_h2d(vptr, b, "pf_res_v")?;
+            }
+            if include_df {
+                if let Some(ref df) = self.dflash {
+                    let b = MG_SWA_RING_CAP * self.df_kvh_rank * MG_HD * 2;
+                    for dl in &df.layers {
+                        push_h2d(dl.k_ring.ptr, b, "pf_res_dfk")?;
+                        push_h2d(dl.v_ring.ptr, b, "pf_res_dfv")?;
                     }
                 }
-                ck(v100_sm70_stream_sync(st), "pf_res_sync")?;
             }
+            unsafe { ck(v100_sm70_stream_sync(st), "pf_res_sync")?; }
             guard.disarm();
             Ok(())
         }
@@ -2113,7 +2359,7 @@ mod cuda_rt {
 
     struct PinnedBuf {
         ptr: *mut c_void,
-        _bytes: usize,
+        bytes: usize,
     }
     unsafe impl Send for PinnedBuf {}
     unsafe impl Sync for PinnedBuf {}
@@ -2122,7 +2368,7 @@ mod cuda_rt {
             let mut p: *mut c_void = std::ptr::null_mut();
             let rc = unsafe { v100_sm70_mg_host_alloc_pinned(&mut p, bytes) };
             if rc == 0 && !p.is_null() {
-                Some(Self { ptr: p, _bytes: bytes })
+                Some(Self { ptr: p, bytes })
             } else {
                 None
             }
@@ -2172,6 +2418,11 @@ mod cuda_rt {
             slot: usize,
             entry: Arc<MusePrefixEntry>,
             include_df: bool,
+        },
+        ClonePrefixSlot {
+            src_slot: usize,
+            dst_slot: usize,
+            prefix_len: usize,
         },
         PrefillChunk {
             slot: usize,
@@ -2548,16 +2799,28 @@ mod cuda_rt {
             ck(v100_sm70_dflash2_f16_to_f32(sc.d_emb_norm.ptr, sc.h_f32.as_f32_mut(), m * (MG_H as i32), st), "mg_emb_f32")?;
         }
         let n_ar = (m as usize) * MG_H;
+        if rm.layers.is_empty() {
+            unsafe {
+                ck(v100_sm70_mg_rmsnorm_f32_to_f16(
+                    sc.h_f32.as_f32(), rm.final_norm.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st,
+                ), "final_norm")?;
+            }
+            return Ok(());
+        }
+        unsafe {
+            if capture_taps {
+                if let Some(tslot) = mg_dflash_tap_slot(0) {
+                    ck(v100_sm70_mg_f32_to_f16_tap(
+                        sc.h_f32.as_f32(), sc.d_tap.ptr, m, MG_H as i32, 5, tslot as i32, st,
+                    ), "tap_cap")?;
+                }
+            }
+            ck(v100_sm70_mg_rmsnorm_f32_to_f16(
+                sc.h_f32.as_f32(), rm.layers[0].in_ln.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st,
+            ), "in_ln_0")?;
+        }
         for (il, lyr) in rm.layers.iter().enumerate() {
             unsafe {
-                if capture_taps {
-                    if let Some(tslot) = mg_dflash_tap_slot(il) {
-                        ck(v100_sm70_mg_f32_to_f16_tap(
-                            sc.h_f32.as_f32(), sc.d_tap.ptr, m, MG_H as i32, 5, tslot as i32, st,
-                        ), "tap_cap")?;
-                    }
-                }
-                ck(v100_sm70_mg_rmsnorm_f32_to_f16(sc.h_f32.as_f32(), lyr.in_ln.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st), "in_ln")?;
                 fq4_lin(sc.x_norm.ptr, &lyr.qkvg_proj, sc.qkvg_buf.ptr, sc, m, st, "qkvg_proj")?;
                 let (q_ptr, k_ptr, v_ptr, g_ptr) = if m == 1 {
                     let base = sc.qkvg_buf.ptr as *mut u8;
@@ -2588,38 +2851,56 @@ mod cuda_rt {
                     d_pos, pos_fallback, m, rm.qh_rank as i32, rm.kvh_rank as i32, MG_HD as i32,
                     ring_cap, use_rope, MG_ROPE_THETA, MG_QK_SCALE, MG_RMS_EPS, st,
                 ), "qk_rope_kv")?;
-                ck(v100_sm70_mg_mqa_attn_gated_gqa_f16(
-                    q_ptr, g_ptr,
-                    k_slot as *const c_void, v_slot as *const c_void, sc.att_out.ptr,
-                    d_pos, pos_fallback, m, rm.qh_rank as i32, rm.kvh_rank as i32, MG_HD as i32,
-                    swa_win, ring_cap, st,
-                ), "mqa_gated")?;
+                if d_pos_opt.is_none() && m >= 64 {
+                    ck(v100_sm70_mg_flash_prefill_gated_wmma_f16(
+                        q_ptr, g_ptr,
+                        k_slot as *const c_void, v_slot as *const c_void, sc.att_out.ptr,
+                        pos_fallback, m, rm.qh_rank as i32, rm.kvh_rank as i32, MG_HD as i32,
+                        swa_win, ring_cap, st,
+                    ), "mqa_flash_prefill")?;
+                } else {
+                    ck(v100_sm70_mg_mqa_attn_gated_gqa_splitk_f16(
+                        q_ptr, g_ptr,
+                        k_slot as *const c_void, v_slot as *const c_void, sc.att_out.ptr,
+                        sc.mg_split_ws.as_f32_mut(), sc.mg_split_ws_bytes,
+                        d_pos, pos_fallback, m, rm.qh_rank as i32, rm.kvh_rank as i32, MG_HD as i32,
+                        swa_win, ring_cap, 0, st,
+                    ), "mqa_splitk")?;
+                }
                 fq4_lin(sc.att_out.ptr, &lyr.o_proj, sc.branch_out.ptr, sc, m, st, "o_proj")?;
             }
             let att_red = do_allreduce_f16(bus, sc, rm.rank, 0, sc.branch_out.ptr, n_ar, st, ar)?;
             let mlp_send = if matches!(ar, ArMode::P2pGpu { .. }) { sc.branch_out_b.ptr } else { sc.branch_out.ptr };
             unsafe {
-                ck(v100_sm70_mg_post_norm_add_f16_to_f32(
-                    att_red, lyr.post_att_ln.ptr, sc.h_f32.as_f32_mut(), m, MG_H as i32, MG_POST_NORM_EPS, st,
-                ), "post_att_ln")?;
-                ck(v100_sm70_mg_rmsnorm_f32_to_f16(
-                    sc.h_f32.as_f32(), lyr.pre_ffn_ln.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st,
-                ), "pre_ffn_ln")?;
+                ck(v100_sm70_mg_fused_post_norm_add_rmsnorm_f16(
+                    att_red, lyr.post_att_ln.ptr, sc.h_f32.as_f32_mut(),
+                    lyr.pre_ffn_ln.ptr, sc.x_norm.ptr,
+                    m, MG_H as i32, MG_POST_NORM_EPS, MG_RMS_EPS, st,
+                ), "fused_post_att_pre_ffn")?;
                 fq4_lin(sc.x_norm.ptr, &lyr.mlp_gu, sc.mlp_gu_buf.ptr, sc, m, st, "mlp_gu")?;
                 ck(v100_sm70_mg_fused_gu_swiglu_f16(sc.mlp_gu_buf.ptr, sc.mlp_mid.ptr, m, rm.inter_rank as i32, st), "gu_swiglu")?;
                 fq4_lin(sc.mlp_mid.ptr, &lyr.mlp_down, mlp_send, sc, m, st, "mlp_down")?;
             }
             let mlp_red = do_allreduce_f16(bus, sc, rm.rank, 1, mlp_send, n_ar, st, ar)?;
+            let next_norm_w = if il + 1 < rm.layers.len() {
+                rm.layers[il + 1].in_ln.ptr
+            } else {
+                rm.final_norm.ptr
+            };
             unsafe {
-                ck(v100_sm70_mg_post_norm_add_f16_to_f32(
-                    mlp_red, lyr.post_ffn_ln.ptr, sc.h_f32.as_f32_mut(), m, MG_H as i32, MG_POST_NORM_EPS, st,
-                ), "post_ffn_ln")?;
+                ck(v100_sm70_mg_fused_post_norm_add_rmsnorm_f16(
+                    mlp_red, lyr.post_ffn_ln.ptr, sc.h_f32.as_f32_mut(),
+                    next_norm_w, sc.x_norm.ptr,
+                    m, MG_H as i32, MG_POST_NORM_EPS, MG_RMS_EPS, st,
+                ), "fused_post_ffn_next_in")?;
+                if capture_taps && il + 1 < rm.layers.len() {
+                    if let Some(tslot) = mg_dflash_tap_slot(il + 1) {
+                        ck(v100_sm70_mg_f32_to_f16_tap(
+                            sc.h_f32.as_f32(), sc.d_tap.ptr, m, MG_H as i32, 5, tslot as i32, st,
+                        ), "tap_cap")?;
+                    }
+                }
             }
-        }
-        unsafe {
-            ck(v100_sm70_mg_rmsnorm_f32_to_f16(
-                sc.h_f32.as_f32(), rm.final_norm.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st,
-            ), "final_norm")?;
         }
         Ok(())
     }
@@ -2644,9 +2925,21 @@ mod cuda_rt {
             ck(v100_sm70_dflash2_f16_to_f32(sc.d_emb_norm.ptr, sc.h_f32.as_f32_mut(), m * (MG_H as i32), st), "mg_b_emb_f32")?;
         }
         let n_ar = (m as usize) * MG_H;
-        for lyr in &rm.layers {
+        if rm.layers.is_empty() {
             unsafe {
-                ck(v100_sm70_mg_rmsnorm_f32_to_f16(sc.h_f32.as_f32(), lyr.in_ln.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st), "b_in_ln")?;
+                ck(v100_sm70_mg_rmsnorm_f32_to_f16(
+                    sc.h_f32.as_f32(), rm.final_norm.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st,
+                ), "b_final_norm")?;
+            }
+            return Ok(());
+        }
+        unsafe {
+            ck(v100_sm70_mg_rmsnorm_f32_to_f16(
+                sc.h_f32.as_f32(), rm.layers[0].in_ln.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st,
+            ), "b_in_ln_0")?;
+        }
+        for (il, lyr) in rm.layers.iter().enumerate() {
+            unsafe {
                 fq4_lin(sc.x_norm.ptr, &lyr.qkvg_proj, sc.qkvg_buf.ptr, sc, m, st, "b_qkvg")?;
                 let (q_ptr, k_ptr, v_ptr, g_ptr) = if m == 1 {
                     let base = sc.qkvg_buf.ptr as *mut u8;
@@ -2675,39 +2968,41 @@ mod cuda_rt {
                     m, rm.qh_rank as i32, rm.kvh_rank as i32, MG_HD as i32,
                     lyr.kv_cap as i32, ring_cap, use_rope, MG_ROPE_THETA, MG_QK_SCALE, MG_RMS_EPS, st,
                 ), "b_qk_rope_kv")?;
-                ck(v100_sm70_mg_mqa_attn_gated_gqa_batch_f16(
+                ck(v100_sm70_mg_mqa_attn_gated_gqa_batch_splitk_f16(
                     q_ptr, g_ptr,
                     lyr.k_cache.ptr, lyr.v_cache.ptr, sc.att_out.ptr,
+                    sc.mg_split_ws.as_f32_mut(), sc.mg_split_ws_bytes,
                     sc.d_slot_ids.as_i32(), sc.d_pos_arr.as_i32(),
                     m, rm.qh_rank as i32, rm.kvh_rank as i32, MG_HD as i32,
                     lyr.kv_cap as i32, swa_win, ring_cap, st,
-                ), "b_mqa_gated")?;
+                ), "b_mqa_splitk")?;
                 fq4_lin(sc.att_out.ptr, &lyr.o_proj, sc.branch_out.ptr, sc, m, st, "b_o_proj")?;
             }
             let att_red = do_allreduce_f16(bus, sc, rm.rank, 0, sc.branch_out.ptr, n_ar, st, ar)?;
             let mlp_send = if matches!(ar, ArMode::P2pGpu { .. }) { sc.branch_out_b.ptr } else { sc.branch_out.ptr };
             unsafe {
-                ck(v100_sm70_mg_post_norm_add_f16_to_f32(
-                    att_red, lyr.post_att_ln.ptr, sc.h_f32.as_f32_mut(), m, MG_H as i32, MG_POST_NORM_EPS, st,
-                ), "b_post_att_ln")?;
-                ck(v100_sm70_mg_rmsnorm_f32_to_f16(
-                    sc.h_f32.as_f32(), lyr.pre_ffn_ln.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st,
-                ), "b_pre_ffn_ln")?;
+                ck(v100_sm70_mg_fused_post_norm_add_rmsnorm_f16(
+                    att_red, lyr.post_att_ln.ptr, sc.h_f32.as_f32_mut(),
+                    lyr.pre_ffn_ln.ptr, sc.x_norm.ptr,
+                    m, MG_H as i32, MG_POST_NORM_EPS, MG_RMS_EPS, st,
+                ), "b_fused_post_att_pre_ffn")?;
                 fq4_lin(sc.x_norm.ptr, &lyr.mlp_gu, sc.mlp_gu_buf.ptr, sc, m, st, "b_mlp_gu")?;
                 ck(v100_sm70_mg_fused_gu_swiglu_f16(sc.mlp_gu_buf.ptr, sc.mlp_mid.ptr, m, rm.inter_rank as i32, st), "b_gu_swiglu")?;
                 fq4_lin(sc.mlp_mid.ptr, &lyr.mlp_down, mlp_send, sc, m, st, "b_mlp_down")?;
             }
             let mlp_red = do_allreduce_f16(bus, sc, rm.rank, 1, mlp_send, n_ar, st, ar)?;
+            let next_norm_w = if il + 1 < rm.layers.len() {
+                rm.layers[il + 1].in_ln.ptr
+            } else {
+                rm.final_norm.ptr
+            };
             unsafe {
-                ck(v100_sm70_mg_post_norm_add_f16_to_f32(
-                    mlp_red, lyr.post_ffn_ln.ptr, sc.h_f32.as_f32_mut(), m, MG_H as i32, MG_POST_NORM_EPS, st,
-                ), "b_post_ffn_ln")?;
+                ck(v100_sm70_mg_fused_post_norm_add_rmsnorm_f16(
+                    mlp_red, lyr.post_ffn_ln.ptr, sc.h_f32.as_f32_mut(),
+                    next_norm_w, sc.x_norm.ptr,
+                    m, MG_H as i32, MG_POST_NORM_EPS, MG_RMS_EPS, st,
+                ), "b_fused_post_ffn_next_in")?;
             }
-        }
-        unsafe {
-            ck(v100_sm70_mg_rmsnorm_f32_to_f16(
-                sc.h_f32.as_f32(), rm.final_norm.ptr, sc.x_norm.ptr, m, MG_H as i32, MG_RMS_EPS, st,
-            ), "b_final_norm")?;
         }
         Ok(())
     }
@@ -3698,6 +3993,7 @@ mod cuda_rt {
 
     struct SchedulerState {
         slots: Vec<Option<ActiveSlot>>,
+        vram_slots: Vec<Option<VramSlotMeta>>,
         rngs: Vec<u64>,
         pending: VecDeque<Arc<GenJob>>,
         next_job_id: u64,
@@ -3708,9 +4004,14 @@ mod cuda_rt {
     impl SchedulerState {
         fn new(max_slots: usize) -> Self {
             let mut slots = Vec::with_capacity(max_slots);
-            for _ in 0..max_slots { slots.push(None); }
+            let mut vram_slots = Vec::with_capacity(max_slots);
+            for _ in 0..max_slots {
+                slots.push(None);
+                vram_slots.push(None);
+            }
             Self {
                 slots,
+                vram_slots,
                 rngs: vec![0x5555_AAAA_1234_5678u64; max_slots],
                 pending: VecDeque::new(),
                 next_job_id: 1,
@@ -3778,6 +4079,9 @@ mod cuda_rt {
             while let Some(j) = self.pending.pop_front() {
                 let _ = j.tx.send(StreamEv::Error(err.to_string()));
             }
+            for vs in &mut self.vram_slots {
+                *vs = None;
+            }
             self.df_owner_job_id = 0;
         }
     }
@@ -3827,9 +4131,28 @@ mod cuda_rt {
                             st.finish_slot(idx);
                         }
                     }
-                    // 3) Admit pending jobs into free slots (preferring slot 0)
+                    // 3) Admit pending jobs into free slots (preferring slot 0 for solo DFlash, else L1 Warm Prefix affinity, else empty VRAM slot)
                     while !st.pending.is_empty() {
-                        let free_idx = st.slots.iter().position(|s| s.is_none());
+                        let free_idx = if st.slots.iter().all(|s| s.is_some()) {
+                            None
+                        } else if st.active_count() == 0 && st.pending.len() == 1 && rm.dflash.is_some() && df_env_on && st.slots[0].is_none() {
+                            Some(0)
+                        } else {
+                            let job_ref = st.pending.front().unwrap();
+                            let active_mask: Vec<bool> = st.slots.iter().map(|s| s.is_some()).collect();
+                            if let Some((warm_s, _)) = select_l1_warm_slot(
+                                &st.vram_slots, &active_mask, 0, &job_ref.prompt_ids, &job_ref.vis_spans, false, rm.max_seq,
+                            ) {
+                                Some(warm_s)
+                            } else {
+                                st.slots
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(i, s)| s.is_none() && st.vram_slots[*i].is_none())
+                                    .map(|(i, _)| i)
+                                    .or_else(|| st.slots.iter().position(|s| s.is_none()))
+                            }
+                        };
                         let idx = match free_idx {
                             Some(i) => i,
                             None => break,
@@ -3884,7 +4207,7 @@ mod cuda_rt {
                         st.df_owner_job_id = 0;
                     }
 
-                    // 4) CheckPrefix transition for any newly admitted slot
+                    // 4) CheckPrefix transition for any newly admitted slot (L1 VRAM Warm Prefix -> L2 Host RAM Prefix)
                     let mut restore_step: Option<BatchStep> = None;
                     for idx in 0..st.slots.len() {
                         let is_chk = matches!(st.slots[idx].as_ref().map(|s| &s.phase), Some(SlotPhase::CheckPrefix));
@@ -3894,12 +4217,53 @@ mod cuda_rt {
                                 (sl.job_id, sl.use_df, sl.job.prompt_ids.clone(), sl.job.vis_spans.clone())
                             };
                             let want_df = idx == 0 && active_n == 1 && st.pending.is_empty() && use_df;
+                            let other_active: Vec<bool> = st
+                                .slots
+                                .iter()
+                                .enumerate()
+                                .map(|(k, s)| k != idx && s.is_some())
+                                .collect();
+                            let l1_hit = select_l1_warm_slot(
+                                &st.vram_slots, &other_active, idx, &pids, &vspans, want_df, rm.max_seq,
+                            );
+                            let l2_peek = bus
+                                .prefix_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .peek_longest_len(&pids, &vspans, want_df);
+                            if let Some((src_slot, l1_len)) = l1_hit {
+                                if l1_len >= l2_peek {
+                                    bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).record_l1_hit(l1_len);
+                                    if want_df {
+                                        st.df_owner_job_id = jid;
+                                    }
+                                    st.slots[idx].as_mut().unwrap().phase = SlotPhase::Prefilling { next_pos: l1_len };
+                                    if src_slot == idx {
+                                        // Same-slot zero-copy L1 reuse (0.00ms): trim metadata to matched prefix.
+                                        if let Some(ref mut meta) = st.vram_slots[idx] {
+                                            meta.valid_tokens.truncate(l1_len);
+                                            meta.vis_spans.retain(|&(p, _)| p < l1_len);
+                                            meta.has_df = want_df && idx == 0 && meta.has_df;
+                                        }
+                                        continue;
+                                    } else {
+                                        st.vram_slots[idx] = None;
+                                        restore_step = Some(BatchStep::ClonePrefixSlot {
+                                            src_slot,
+                                            dst_slot: idx,
+                                            prefix_len: l1_len,
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
                             let hit = bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).lookup_longest(&pids, &vspans, want_df);
                             if let Some(entry) = hit {
                                 let plen = entry.tokens.len();
                                 if want_df {
                                     st.df_owner_job_id = jid;
                                 }
+                                st.vram_slots[idx] = None;
                                 st.slots[idx].as_mut().unwrap().phase = SlotPhase::Prefilling { next_pos: plen };
                                 restore_step = Some(BatchStep::RestorePrefix { slot: idx, entry, include_df: want_df });
                                 break;
@@ -3907,6 +4271,7 @@ mod cuda_rt {
                                 if want_df {
                                     st.df_owner_job_id = jid;
                                 }
+                                st.vram_slots[idx] = None;
                                 st.slots[idx].as_mut().unwrap().phase = SlotPhase::Prefilling { next_pos: 0 };
                             }
                         }
@@ -3928,14 +4293,14 @@ mod cuda_rt {
                                 0
                             }
                         };
-                        if !has_decoding || st.consec_prefill < 8 || rem_pf <= MAX_PREFILL_CHUNK {
+                        if !has_decoding || st.consec_prefill < 8 || rem_pf <= rm.prefill_chunk {
                             let sl = st.slots[idx].as_ref().unwrap();
                             let next_pos = match sl.phase { SlotPhase::Prefilling { next_pos } => next_pos, _ => 0 };
                             let prompt_len = sl.job.prompt_ids.len();
                             let save_len = prompt_len.saturating_sub(1);
                             let capture_taps = idx == 0 && active_n == 1 && st.df_owner_job_id == sl.job_id;
                             let can_single_shot = !capture_taps
-                                && (prompt_len - next_pos) <= MAX_PREFILL_CHUNK
+                                && (prompt_len - next_pos) <= rm.prefill_chunk
                                 && prompt_len <= MG_SWA_WIN;
                             let mk_vis = |p0: usize, p1: usize| -> (Vec<i32>, Option<(Arc<Vec<u16>>, usize)>) {
                                 if sl.job.vis_embeds.is_empty() {
@@ -3975,7 +4340,7 @@ mod cuda_rt {
                                     sample_after: Some((sl.job.sampling.clone(), sl.job.min_p)),
                                 };
                             } else if next_pos < save_len {
-                                let chunk = (save_len - next_pos).min(MAX_PREFILL_CHUNK);
+                                let chunk = (save_len - next_pos).min(rm.prefill_chunk);
                                 let end_pos = next_pos + chunk;
                                 let want_save = if end_pos == save_len && save_len >= 16 {
                                     let est = rm.est_prefix_rank_bytes(save_len, capture_taps) * rm.tp;
@@ -4081,6 +4446,26 @@ mod cuda_rt {
                     BatchStep::RestorePrefix { slot, entry, include_df } => {
                         let plen = entry.tokens.len();
                         rm.restore_prefix_blob(slot, &entry.rank_blobs[rm.rank], plen, include_df)?;
+                        if let Some(ref mut st) = sched {
+                            st.vram_slots[slot] = Some(VramSlotMeta {
+                                valid_tokens: entry.tokens.clone(),
+                                kv_written_end: entry.kv_written_end.max(plen),
+                                vis_spans: entry.vis_spans.clone(),
+                                has_df: include_df && slot == 0 && entry.has_dflash,
+                            });
+                        }
+                        Ok(())
+                    }
+                    BatchStep::ClonePrefixSlot { src_slot, dst_slot, prefix_len } => {
+                        rm.clone_prefix_slot(src_slot, dst_slot, prefix_len)?;
+                        if let Some(ref mut st) = sched {
+                            st.vram_slots[dst_slot] = st.vram_slots[src_slot].as_ref().map(|sm| VramSlotMeta {
+                                valid_tokens: sm.valid_tokens[..prefix_len].to_vec(),
+                                kv_written_end: sm.kv_written_end,
+                                vis_spans: sm.vis_spans.iter().copied().filter(|&(p, _)| p < prefix_len).collect(),
+                                has_df: false,
+                            });
+                        }
                         Ok(())
                     }
                     BatchStep::PrefillChunk { slot, tok_ids, vis_rows, vis_embeds, pos_start, capture_taps, save_prefix_len, save_prefix_df, sample_after } => {
@@ -4122,6 +4507,28 @@ mod cuda_rt {
                         if use_p2p && sample_after.is_none() {
                             check_p2p_timeouts_and_sync(rm, bus)?;
                         }
+                        if let Some(ref mut st) = sched {
+                            let end_pos = pos_start + chunk;
+                            if let Some(ref sl) = st.slots[slot] {
+                                if pos_start == 0 {
+                                    st.vram_slots[slot] = Some(VramSlotMeta {
+                                        valid_tokens: tok_ids.clone(),
+                                        kv_written_end: end_pos,
+                                        vis_spans: sl.job.vis_spans.iter().copied().filter(|&(p, _)| p < end_pos).collect(),
+                                        has_df: capture_taps && slot == 0,
+                                    });
+                                } else if let Some(ref mut meta) = st.vram_slots[slot] {
+                                    if meta.valid_tokens.len() == pos_start {
+                                        meta.valid_tokens.extend_from_slice(&tok_ids);
+                                        meta.kv_written_end = meta.kv_written_end.max(end_pos);
+                                        meta.vis_spans = sl.job.vis_spans.iter().copied().filter(|&(p, _)| p < end_pos).collect();
+                                        meta.has_df = meta.has_df && capture_taps && slot == 0;
+                                    } else {
+                                        st.vram_slots[slot] = None;
+                                    }
+                                }
+                            }
+                        }
                         if let Some(save_len) = save_prefix_len {
                             let blob = rm.capture_prefix_blob(slot, save_len, save_prefix_df)?;
                             { bus.prefix_save_blobs.lock().unwrap_or_else(|e| e.into_inner())[rm.rank] = blob; }
@@ -4130,10 +4537,18 @@ mod cuda_rt {
                                 let mut guard = bus.prefix_save_blobs.lock().unwrap_or_else(|e| e.into_inner());
                                 let blobs = std::mem::replace(&mut *guard, vec![Vec::new(); rm.tp]);
                                 drop(guard);
-                                let sl_ref = sched.as_ref().unwrap().slots[slot].as_ref().unwrap();
+                                let sched_ref = sched.as_ref().unwrap();
+                                let sl_ref = sched_ref.slots[slot].as_ref().unwrap();
                                 let ptoks = sl_ref.job.prompt_ids[..save_len].to_vec();
                                 let vspans = sl_ref.job.vis_spans.clone();
-                                bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(ptoks, vspans, save_prefix_df, blobs);
+                                let true_written_end = sched_ref.vram_slots[slot]
+                                    .as_ref()
+                                    .map(|m| m.kv_written_end)
+                                    .unwrap_or(save_len)
+                                    .max(save_len);
+                                bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).insert_with_written_end(
+                                    ptoks, true_written_end, vspans, save_prefix_df, blobs,
+                                );
                             }
                             bus.sync.step_barrier()?;
                         }
@@ -4188,6 +4603,15 @@ mod cuda_rt {
                             bus.total_draft_accepted.fetch_add(n_acc as u64, Ordering::Relaxed);
                             bus.total_draft_steps.fetch_add(1, Ordering::Relaxed);
                             let st = sched.as_mut().unwrap();
+                            if let Some(ref mut meta) = st.vram_slots[0] {
+                                if meta.valid_tokens.len() == cur_pos {
+                                    meta.valid_tokens.push(cur_tok);
+                                    meta.valid_tokens.extend_from_slice(&drafts[..n_acc]);
+                                    meta.kv_written_end = meta.kv_written_end.max(cur_pos + DF_BLOCK_SIZE);
+                                } else {
+                                    st.vram_slots[0] = None;
+                                }
+                            }
                             if let Some(ref mut sl) = st.slots[0] {
                                 sl.draft_proposed += DF_DRAFT_K;
                                 sl.draft_accepted += n_acc;
@@ -4216,6 +4640,15 @@ mod cuda_rt {
                     BatchStep::SingleM1Graph { cur_tok, cur_pos } => {
                         let next_tok = launch_target_graph(rm, bus, &[cur_tok], cur_pos)?[0];
                         if let Some(ref mut st) = sched {
+                            if let Some(ref mut meta) = st.vram_slots[0] {
+                                if meta.valid_tokens.len() == cur_pos {
+                                    meta.valid_tokens.push(cur_tok);
+                                    meta.kv_written_end = meta.kv_written_end.max(cur_pos + 1);
+                                    meta.has_df = false;
+                                } else {
+                                    st.vram_slots[0] = None;
+                                }
+                            }
                             let new_pos = cur_pos + 1;
                             let stopped = SchedulerState::emit_token_for_slot(&mut st.slots[0], next_tok, new_pos, rm.max_seq, tok);
                             if stopped {
@@ -4263,6 +4696,15 @@ mod cuda_rt {
                         let next_toks = sample_batch_tokens(rm, bus, &items, rngs_slice)?;
                         if let Some(ref mut st) = sched {
                             for (i, it) in items.iter().enumerate() {
+                                if let Some(ref mut meta) = st.vram_slots[it.slot] {
+                                    if meta.valid_tokens.len() == it.pos {
+                                        meta.valid_tokens.push(it.tok_id);
+                                        meta.kv_written_end = meta.kv_written_end.max(it.pos + 1);
+                                        meta.has_df = false;
+                                    } else {
+                                        st.vram_slots[it.slot] = None;
+                                    }
+                                }
                                 let ntok = next_toks[i];
                                 let new_pos = it.pos + 1;
                                 let stopped = SchedulerState::emit_token_for_slot(&mut st.slots[it.slot], ntok, new_pos, rm.max_seq, tok);
@@ -5111,5 +5553,114 @@ mod tests {
         q.push(99);
         assert!(pc.lookup_longest(&q, &[(5, 0x1111)], true).is_some());
         assert!(pc.lookup_longest(&q, &[(5, 0x2222)], true).is_none());
+    }
+
+    #[test]
+    fn test_l1_warm_prefix_swa_slack_and_isolation() {
+        let base: Vec<i32> = (0..3000).collect();
+        let mut query = base[..2500].to_vec();
+        query.push(999_999);
+
+        // Exact SWA slack boundary: kv_written_end - lcp == 128 -> PASS; == 129 -> REJECT
+        let m_ok = VramSlotMeta {
+            valid_tokens: base[..2500].to_vec(),
+            kv_written_end: 2500 + MG_SWA_SLACK,
+            vis_spans: vec![],
+            has_df: true,
+        };
+        let m_bad = VramSlotMeta {
+            valid_tokens: base[..2500].to_vec(),
+            kv_written_end: 2500 + MG_SWA_SLACK + 1,
+            vis_spans: vec![],
+            has_df: true,
+        };
+        assert_eq!(
+            select_l1_warm_slot(&[Some(m_ok.clone()), None], &[false, false], 0, &query, &[], true, 16384),
+            Some((0, 2500))
+        );
+        assert_eq!(
+            select_l1_warm_slot(&[Some(m_bad), None], &[false, false], 0, &query, &[], true, 16384),
+            None
+        );
+        // Active slot must never be cloned
+        assert_eq!(
+            select_l1_warm_slot(&[Some(m_ok.clone()), None], &[true, false], 1, &query, &[], false, 16384),
+            None
+        );
+        // DFlash requires slot 0 -> slot 1 with has_df=true must be rejected when want_df=true, allowed when want_df=false
+        assert_eq!(
+            select_l1_warm_slot(&[None, Some(m_ok.clone())], &[false, false], 0, &query, &[], true, 16384),
+            None
+        );
+        assert_eq!(
+            select_l1_warm_slot(&[None, Some(m_ok)], &[false, false], 0, &query, &[], false, 16384),
+            Some((1, 2500))
+        );
+        // Verify SWA ring capacity safely covers MAX_PREFILL_CHUNK=256 without self-overwrite
+        assert!(MG_SWA_RING_CAP >= MG_SWA_WIN + MAX_PREFILL_CHUNK);
+        assert_eq!(MG_SWA_SLACK, 256);
+        // Multimodal encoder layout: MG_IMAGE_START_ID at 20, MG_IMAGE_PATCH_ID at 21..30
+        let mut mm_base: Vec<i32> = (0..64).collect();
+        mm_base[20] = MG_IMAGE_START_ID;
+        for k in 21..30 { mm_base[k] = MG_IMAGE_PATCH_ID; }
+        let mut mm_q = mm_base.clone();
+        mm_q[25] = 777; // diverges inside image run -> lcp rewinds past MG_IMAGE_START_ID to 20
+        let m_mm = VramSlotMeta {
+            valid_tokens: mm_base,
+            kv_written_end: 64,
+            vis_spans: vec![(20, 0xABCD), (50, 0x9999)],
+            has_df: false,
+        };
+        assert_eq!(
+            select_l1_warm_slot(&[Some(m_mm.clone())], &[false], 0, &mm_q, &[(20, 0x9999)], false, 16384),
+            Some((0, 20))
+        );
+        let mut mm_q2: Vec<i32> = (0..65).collect();
+        mm_q2[20] = MG_IMAGE_START_ID;
+        for k in 21..30 { mm_q2[k] = MG_IMAGE_PATCH_ID; }
+        mm_q2[45] = 888;
+        // Matches up to 45 (image at 20 matches, image at 50 is >= 45 so ignored)
+        assert_eq!(
+            select_l1_warm_slot(&[Some(m_mm.clone())], &[false], 0, &mm_q2, &[(20, 0xABCD)], false, 16384),
+            Some((0, 45))
+        );
+        // Different image hash at 20 -> rejected
+        assert_eq!(
+            select_l1_warm_slot(&[Some(m_mm)], &[false], 0, &mm_q2, &[(20, 0xDEAD)], false, 16384),
+            None
+        );
+        // L1 -> L2 -> L1 round-trip kv_written_end preservation (prevents second fallback ring corruption)
+        let mut pc = MusePrefixCache::new(1024 * 1024);
+        let p3001: Vec<i32> = (0..3001).collect();
+        pc.insert_with_written_end(p3001.clone(), 3000 + MG_SWA_SLACK, vec![], false, vec![vec![1u8; 64]]);
+        let mut q3002 = p3001.clone();
+        q3002.push(3001);
+        assert_eq!(pc.peek_longest_len(&q3002, &[], false), 3001);
+        assert_eq!(pc.metrics().hits, 0);
+        let restored = pc.lookup_longest(&q3002, &[], false).unwrap();
+        assert_eq!(restored.kv_written_end, 3000 + MG_SWA_SLACK);
+        let restored_meta = VramSlotMeta {
+            valid_tokens: q3002.clone(),
+            kv_written_end: restored.kv_written_end.max(q3002.len()),
+            vis_spans: restored.vis_spans.clone(),
+            has_df: false,
+        };
+        // Second fallback to lcp=2999 exceeds slack (3000+256 - 2999 = 257 > 256) -> MUST reject!
+        let mut q_bad: Vec<i32> = (0..2999).collect();
+        q_bad.push(999_999);
+        assert_eq!(
+            select_l1_warm_slot(&[Some(restored_meta.clone())], &[false], 0, &q_bad, &[], false, 16384),
+            None
+        );
+        // Fallback to lcp=3000 is exact slack boundary (3000+256 - 3000 = 256 <= 256) -> MUST accept!
+        let mut q_ok: Vec<i32> = (0..3000).collect();
+        q_ok.push(999_999);
+        assert_eq!(
+            select_l1_warm_slot(&[Some(restored_meta)], &[false], 0, &q_ok, &[], false, 16384),
+            Some((0, 3000))
+        );
+        pc.record_l1_hit(3000);
+        assert_eq!(pc.metrics().hits, 2);
+        assert_eq!(pc.metrics().saved_tokens, 6001);
     }
 }

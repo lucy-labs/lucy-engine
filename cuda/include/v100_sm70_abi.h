@@ -521,6 +521,26 @@ v100_status_t v100_sm70_mg_host_alloc_pinned(void** out_ptr, size_t bytes);
 v100_status_t v100_sm70_mg_host_free_pinned(void* ptr);
 v100_status_t v100_sm70_mg_mem_info(int32_t dev_id, size_t* free_bytes, size_t* total_bytes);
 v100_status_t v100_sm70_mg_p2p_nvlink_ok(int32_t dev_a, int32_t dev_b);
+v100_status_t v100_sm70_mg_mqa_attn_gated_gqa_splitk_f16(
+    const void* q_f16, const void* gate_f16, const void* k_cache, const void* v_cache,
+    void* out_f16, float* split_ws, size_t split_ws_bytes,
+    const int32_t* d_pos, int32_t pos_fallback,
+    int32_t M, int32_t n_qh, int32_t n_kv, int32_t hd,
+    int32_t sliding_window, int32_t ring_cap, int32_t force_split_k, void* st);
+v100_status_t v100_sm70_mg_mqa_attn_gated_gqa_batch_splitk_f16(
+    const void* q_f16, const void* gate_f16, const void* k_cache, const void* v_cache,
+    void* out_f16, float* split_ws, size_t split_ws_bytes,
+    const int32_t* d_slot_ids, const int32_t* d_pos_arr,
+    int32_t M, int32_t n_qh, int32_t n_kv, int32_t hd,
+    int32_t kv_cap, int32_t sliding_window, int32_t ring_cap, void* st);
+v100_status_t v100_sm70_mg_flash_prefill_gated_wmma_f16(
+    const void* q_f16, const void* gate_f16, const void* k_cache, const void* v_cache,
+    void* out_f16, int32_t pos_start, int32_t M, int32_t n_qh, int32_t n_kv,
+    int32_t hd, int32_t sliding_window, int32_t ring_cap, void* st);
+v100_status_t v100_sm70_mg_fused_post_norm_add_rmsnorm_f16(
+    const void* branch_f16, const void* post_w_f16, float* res_f32,
+    const void* next_w_f16, void* out_f16,
+    int32_t M, int32_t H, float post_eps, float next_eps, void* st);
 
 v100_status_t v100_sm70_ml5_gdp_conv3_silu_batch_f16(
     const void* proj_f16,

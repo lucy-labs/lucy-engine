@@ -863,17 +863,19 @@ mod cuda_impl {
 
     struct PinnedBuf {
         ptr: *mut c_void,
+        bytes: usize,
     }
     unsafe impl Send for PinnedBuf {}
     unsafe impl Sync for PinnedBuf {}
     impl PinnedBuf {
         fn alloc(bytes: usize) -> Result<Self, String> {
+            let alloc_b = bytes.max(64);
             let mut ptr: *mut c_void = std::ptr::null_mut();
-            let rc = unsafe { v100_sm70_mg_host_alloc_pinned(&mut ptr, bytes.max(64)) };
+            let rc = unsafe { v100_sm70_mg_host_alloc_pinned(&mut ptr, alloc_b) };
             if rc != 0 || ptr.is_null() {
                 return Err(format!("pinned host alloc failed rc={}", rc));
             }
-            Ok(Self { ptr })
+            Ok(Self { ptr, bytes: alloc_b })
         }
         #[inline]
         fn as_u16_slice(&self, n: usize) -> &[u16] {
@@ -1300,6 +1302,7 @@ mod cuda_impl {
         ll8b_seq: std::cell::Cell<u32>,
         p2p_bar_seq: std::cell::Cell<u32>,
         graphs: std::cell::RefCell<NemoGraphCache>,
+        prefix_stage: Option<PinnedBuf>,
         sc: RankScratch,
     }
 
@@ -1563,6 +1566,7 @@ mod cuda_impl {
                 ll8b_seq: std::cell::Cell::new(1u32),
                 p2p_bar_seq: std::cell::Cell::new(1u32),
                 graphs: std::cell::RefCell::new(NemoGraphCache::new(dev_id)),
+                prefix_stage: PinnedBuf::alloc(32 * 1024 * 1024).ok(),
                 sc,
             })
         }
@@ -1700,27 +1704,98 @@ mod cuda_impl {
         }
 
         fn capture_prefix_rank_state(&self, slot: usize, prefix_len: usize, save_dsa: bool, include_mtp: bool) -> Result<(Vec<u8>, Vec<u8>), String> {
-            unsafe { ck(v100_sm70_set_device(self.dev_id), "pf_cap_set_dev")?; }
+            struct SyncGuard { dev: i32, st: *mut c_void, armed: bool }
+            impl Drop for SyncGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        unsafe {
+                            let _ = v100_sm70_set_device(self.dev);
+                            let _ = v100_sm70_stream_sync(self.st);
+                        }
+                    }
+                }
+            }
             let st = self.stream.raw;
+            unsafe { ck(v100_sm70_set_device(self.dev_id), "pf_cap_set_dev")?; }
             let qb = 768 * 3 * 2;
             let kb = 2304 * 3 * 2;
             let vb = 1152 * 3 * 2;
             let sb = 6 * 64 * 128 * 4;
             let gdp_layer_bytes = qb + kb + vb + sb;
             let n_gdp = self.layers.iter().filter(|l| matches!(l, LayerDev::GdpOnly(_) | LayerDev::GdpMoe(_, _))).count();
+            // Declare output Vecs BEFORE SyncGuard so SyncGuard drops first (syncing GPU DMA before heap free on error).
             let mut gdp_buf = vec![0u8; n_gdp * gdp_layer_bytes];
-            let mut goff = 0usize;
+            let mut dsa_buf = Vec::new();
+            let mut guard = SyncGuard { dev: self.dev_id, st, armed: true };
+            let pb_opt = self.prefix_stage.as_ref();
+            let run_d2h_list = |dst: &mut [u8], items: &[(*const c_void, usize, &str)]| -> Result<(), String> {
+                let mut off = 0usize;
+                let mut staged = 0usize;
+                let mut flush_off = 0usize;
+                for &(src_dev, bytes, tag) in items {
+                    if bytes == 0 { continue; }
+                    if let Some(pb) = pb_opt {
+                        let mut rem = bytes;
+                        let mut dev_off = 0usize;
+                        while rem > 0 {
+                            if staged == pb.bytes {
+                                unsafe {
+                                    ck(v100_sm70_stream_sync(st), "pf_cap_stage_sync")?;
+                                    let src_s = std::slice::from_raw_parts(pb.ptr as *const u8, staged);
+                                    dst[flush_off..flush_off + staged].copy_from_slice(src_s);
+                                }
+                                flush_off += staged;
+                                staged = 0;
+                            }
+                            let take = rem.min(pb.bytes - staged);
+                            unsafe {
+                                ck(
+                                    v100_sm70_memcpy_d2h(
+                                        (pb.ptr as *mut u8).add(staged) as *mut c_void,
+                                        (src_dev as *const u8).add(dev_off) as *const c_void,
+                                        take,
+                                        st,
+                                    ),
+                                    tag,
+                                )?;
+                            }
+                            staged += take;
+                            dev_off += take;
+                            rem -= take;
+                        }
+                    } else {
+                        if off + bytes > dst.len() {
+                            return Err(format!("prefix d2h OOB: {} + {} > {}", off, bytes, dst.len()));
+                        }
+                        unsafe {
+                            ck(v100_sm70_memcpy_d2h(dst[off..].as_mut_ptr() as *mut c_void, src_dev, bytes, st), tag)?;
+                        }
+                        off += bytes;
+                    }
+                }
+                if let Some(pb) = pb_opt {
+                    if staged > 0 {
+                        unsafe {
+                            ck(v100_sm70_stream_sync(st), "pf_cap_stage_sync")?;
+                            let src_s = std::slice::from_raw_parts(pb.ptr as *const u8, staged);
+                            dst[flush_off..flush_off + staged].copy_from_slice(src_s);
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let mut gdp_items: Vec<(*const c_void, usize, &str)> = Vec::with_capacity(n_gdp * 4);
             for l in &self.layers {
                 if let LayerDev::GdpOnly(g) | LayerDev::GdpMoe(g, _) = l {
                     unsafe {
-                        ck(v100_sm70_memcpy_d2h(gdp_buf.as_mut_ptr().add(goff) as *mut c_void, (g.q_conv_st.ptr as *const u8).add(slot * qb) as *const c_void, qb, st), "pf_cap_qc")?; goff += qb;
-                        ck(v100_sm70_memcpy_d2h(gdp_buf.as_mut_ptr().add(goff) as *mut c_void, (g.k_conv_st.ptr as *const u8).add(slot * kb) as *const c_void, kb, st), "pf_cap_kc")?; goff += kb;
-                        ck(v100_sm70_memcpy_d2h(gdp_buf.as_mut_ptr().add(goff) as *mut c_void, (g.v_conv_st.ptr as *const u8).add(slot * vb) as *const c_void, vb, st), "pf_cap_vc")?; goff += vb;
-                        ck(v100_sm70_memcpy_d2h(gdp_buf.as_mut_ptr().add(goff) as *mut c_void, (g.gdp_state.ptr as *const u8).add(slot * sb) as *const c_void, sb, st), "pf_cap_gs")?; goff += sb;
+                        gdp_items.push(((g.q_conv_st.ptr as *const u8).add(slot * qb) as *const c_void, qb, "pf_cap_qc"));
+                        gdp_items.push(((g.k_conv_st.ptr as *const u8).add(slot * kb) as *const c_void, kb, "pf_cap_kc"));
+                        gdp_items.push(((g.v_conv_st.ptr as *const u8).add(slot * vb) as *const c_void, vb, "pf_cap_vc"));
+                        gdp_items.push(((g.gdp_state.ptr as *const u8).add(slot * sb) as *const c_void, sb, "pf_cap_gs"));
                     }
                 }
             }
-            let mut dsa_buf = Vec::new();
+            run_d2h_list(&mut gdp_buf, &gdp_items)?;
             if save_dsa {
                 let n_dsa = self.layers.iter().filter(|l| matches!(l, LayerDev::DsaMoe(_, _))).count();
                 let k_b = prefix_len * 256 * 2;
@@ -1734,17 +1809,17 @@ mod cuda_impl {
                     0
                 };
                 dsa_buf.resize(n_dsa * (k_b + v_b + f_b + s_b) + mtp_extra, 0u8);
-                let mut doff = 0usize;
+                let mut dsa_items: Vec<(*const c_void, usize, &str)> = Vec::with_capacity(n_dsa * 4 + 5);
                 for l in &self.layers {
                     if let LayerDev::DsaMoe(d, _) = l {
                         unsafe {
                             let sl_kv = slot * self.max_seq * 256 * 2;
                             let sl_fp = slot * self.max_seq * (DSA_IDX_DIM / 2);
                             let sl_sc = slot * self.max_seq * (DSA_IDX_DIM / 32);
-                            ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, (d.core.k_cache.ptr as *const u8).add(sl_kv) as *const c_void, k_b, st), "pf_cap_dk")?; doff += k_b;
-                            ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, (d.core.v_cache.ptr as *const u8).add(sl_kv) as *const c_void, v_b, st), "pf_cap_dv")?; doff += v_b;
-                            ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, (d.core.ik_fp4.ptr as *const u8).add(sl_fp) as *const c_void, f_b, st), "pf_cap_df")?; doff += f_b;
-                            ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, (d.core.ik_sc.ptr as *const u8).add(sl_sc) as *const c_void, s_b, st), "pf_cap_ds")?; doff += s_b;
+                            dsa_items.push(((d.core.k_cache.ptr as *const u8).add(sl_kv) as *const c_void, k_b, "pf_cap_dk"));
+                            dsa_items.push(((d.core.v_cache.ptr as *const u8).add(sl_kv) as *const c_void, v_b, "pf_cap_dv"));
+                            dsa_items.push(((d.core.ik_fp4.ptr as *const u8).add(sl_fp) as *const c_void, f_b, "pf_cap_df"));
+                            dsa_items.push(((d.core.ik_sc.ptr as *const u8).add(sl_sc) as *const c_void, s_b, "pf_cap_ds"));
                         }
                     }
                 }
@@ -1754,25 +1829,78 @@ mod cuda_impl {
                         let mv_b = mtp_n * 256 * 2;
                         let mf_b = mtp_n * (DSA_IDX_DIM / 2);
                         let ms_b = mtp_n * (DSA_IDX_DIM / 32);
-                        unsafe {
-                            if mtp_n > 0 {
-                                ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, mtp.attn.k_cache.ptr, mk_b, st), "pf_cap_mk")?; doff += mk_b;
-                                ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, mtp.attn.v_cache.ptr, mv_b, st), "pf_cap_mv")?; doff += mv_b;
-                                ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, mtp.attn.ik_fp4.ptr, mf_b, st), "pf_cap_mf")?; doff += mf_b;
-                                ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, mtp.attn.ik_sc.ptr, ms_b, st), "pf_cap_ms")?; doff += ms_b;
-                            }
-                            ck(v100_sm70_memcpy_d2h(dsa_buf.as_mut_ptr().add(doff) as *mut c_void, self.sc.mtp_prev_h.ptr, 3072 * 2, st), "pf_cap_mph")?;
+                        if mtp_n > 0 {
+                            dsa_items.push((mtp.attn.k_cache.ptr as *const c_void, mk_b, "pf_cap_mk"));
+                            dsa_items.push((mtp.attn.v_cache.ptr as *const c_void, mv_b, "pf_cap_mv"));
+                            dsa_items.push((mtp.attn.ik_fp4.ptr as *const c_void, mf_b, "pf_cap_mf"));
+                            dsa_items.push((mtp.attn.ik_sc.ptr as *const c_void, ms_b, "pf_cap_ms"));
                         }
+                        dsa_items.push((self.sc.mtp_prev_h.ptr as *const c_void, 3072 * 2, "pf_cap_mph"));
                     }
                 }
+                run_d2h_list(&mut dsa_buf, &dsa_items)?;
             }
-            unsafe { ck(v100_sm70_stream_sync(st), "pf_cap_sync")?; }
+            if pb_opt.is_none() {
+                unsafe { ck(v100_sm70_stream_sync(st), "pf_cap_sync")?; }
+            }
+            guard.armed = false;
             Ok((gdp_buf, dsa_buf))
         }
 
         fn restore_prefix_rank_state(&self, slot: usize, entry: &NemoPrefixEntry, restore_mtp: bool) -> Result<(), String> {
-            unsafe { ck(v100_sm70_set_device(self.dev_id), "pf_rst_set_dev")?; }
+            struct SyncGuard { dev: i32, st: *mut c_void, armed: bool }
+            impl Drop for SyncGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        unsafe {
+                            let _ = v100_sm70_set_device(self.dev);
+                            let _ = v100_sm70_stream_sync(self.st);
+                        }
+                    }
+                }
+            }
             let st = self.stream.raw;
+            let mut guard = SyncGuard { dev: self.dev_id, st, armed: true };
+            unsafe { ck(v100_sm70_set_device(self.dev_id), "pf_rst_set_dev")?; }
+            let pb_opt = self.prefix_stage.as_ref();
+            let mut staged = 0usize;
+            let mut push_h2d = |src: &[u8], off: &mut usize, dst_dev: *mut c_void, bytes: usize, tag: &str| -> Result<(), String> {
+                if bytes == 0 { return Ok(()); }
+                if let Some(pb) = pb_opt {
+                    let mut rem = bytes;
+                    let mut dev_off = 0usize;
+                    while rem > 0 {
+                        if staged == pb.bytes {
+                            unsafe { ck(v100_sm70_stream_sync(st), "pf_rst_stage_sync")?; }
+                            staged = 0;
+                        }
+                        let take = rem.min(pb.bytes - staged);
+                        unsafe {
+                            let dst_s = std::slice::from_raw_parts_mut((pb.ptr as *mut u8).add(staged), take);
+                            dst_s.copy_from_slice(&src[*off..*off + take]);
+                            ck(
+                                v100_sm70_memcpy_h2d(
+                                    (dst_dev as *mut u8).add(dev_off) as *mut c_void,
+                                    (pb.ptr as *const u8).add(staged) as *const c_void,
+                                    take,
+                                    st,
+                                ),
+                                tag,
+                            )?;
+                        }
+                        staged += take;
+                        dev_off += take;
+                        *off += take;
+                        rem -= take;
+                    }
+                } else {
+                    unsafe {
+                        ck(v100_sm70_memcpy_h2d(dst_dev, src.as_ptr().add(*off) as *const c_void, bytes, st), tag)?;
+                    }
+                    *off += bytes;
+                }
+                Ok(())
+            };
             let qb = 768 * 3 * 2;
             let kb = 2304 * 3 * 2;
             let vb = 1152 * 3 * 2;
@@ -1785,10 +1913,10 @@ mod cuda_impl {
                         return Err("prefix cache gdp snapshot truncated".to_string());
                     }
                     unsafe {
-                        ck(v100_sm70_memcpy_h2d((g.q_conv_st.ptr as *mut u8).add(slot * qb) as *mut c_void, gdp_buf.as_ptr().add(goff) as *const c_void, qb, st), "pf_rst_qc")?; goff += qb;
-                        ck(v100_sm70_memcpy_h2d((g.k_conv_st.ptr as *mut u8).add(slot * kb) as *mut c_void, gdp_buf.as_ptr().add(goff) as *const c_void, kb, st), "pf_rst_kc")?; goff += kb;
-                        ck(v100_sm70_memcpy_h2d((g.v_conv_st.ptr as *mut u8).add(slot * vb) as *mut c_void, gdp_buf.as_ptr().add(goff) as *const c_void, vb, st), "pf_rst_vc")?; goff += vb;
-                        ck(v100_sm70_memcpy_h2d((g.gdp_state.ptr as *mut u8).add(slot * sb) as *mut c_void, gdp_buf.as_ptr().add(goff) as *const c_void, sb, st), "pf_rst_gs")?; goff += sb;
+                        push_h2d(gdp_buf, &mut goff, (g.q_conv_st.ptr as *mut u8).add(slot * qb) as *mut c_void, qb, "pf_rst_qc")?;
+                        push_h2d(gdp_buf, &mut goff, (g.k_conv_st.ptr as *mut u8).add(slot * kb) as *mut c_void, kb, "pf_rst_kc")?;
+                        push_h2d(gdp_buf, &mut goff, (g.v_conv_st.ptr as *mut u8).add(slot * vb) as *mut c_void, vb, "pf_rst_vc")?;
+                        push_h2d(gdp_buf, &mut goff, (g.gdp_state.ptr as *mut u8).add(slot * sb) as *mut c_void, sb, "pf_rst_gs")?;
                     }
                 }
             }
@@ -1808,10 +1936,10 @@ mod cuda_impl {
                         let sl_kv = slot * self.max_seq * 256 * 2;
                         let sl_fp = slot * self.max_seq * (DSA_IDX_DIM / 2);
                         let sl_sc = slot * self.max_seq * (DSA_IDX_DIM / 32);
-                        ck(v100_sm70_memcpy_h2d((d.core.k_cache.ptr as *mut u8).add(sl_kv) as *mut c_void, dsa_buf.as_ptr().add(doff) as *const c_void, k_b, st), "pf_rst_dk")?; doff += k_b;
-                        ck(v100_sm70_memcpy_h2d((d.core.v_cache.ptr as *mut u8).add(sl_kv) as *mut c_void, dsa_buf.as_ptr().add(doff) as *const c_void, v_b, st), "pf_rst_dv")?; doff += v_b;
-                        ck(v100_sm70_memcpy_h2d((d.core.ik_fp4.ptr as *mut u8).add(sl_fp) as *mut c_void, dsa_buf.as_ptr().add(doff) as *const c_void, f_b, st), "pf_rst_df")?; doff += f_b;
-                        ck(v100_sm70_memcpy_h2d((d.core.ik_sc.ptr as *mut u8).add(sl_sc) as *mut c_void, dsa_buf.as_ptr().add(doff) as *const c_void, s_b, st), "pf_rst_ds")?; doff += s_b;
+                        push_h2d(dsa_buf, &mut doff, (d.core.k_cache.ptr as *mut u8).add(sl_kv) as *mut c_void, k_b, "pf_rst_dk")?;
+                        push_h2d(dsa_buf, &mut doff, (d.core.v_cache.ptr as *mut u8).add(sl_kv) as *mut c_void, v_b, "pf_rst_dv")?;
+                        push_h2d(dsa_buf, &mut doff, (d.core.ik_fp4.ptr as *mut u8).add(sl_fp) as *mut c_void, f_b, "pf_rst_df")?;
+                        push_h2d(dsa_buf, &mut doff, (d.core.ik_sc.ptr as *mut u8).add(sl_sc) as *mut c_void, s_b, "pf_rst_ds")?;
                     }
                 }
             }
@@ -1825,18 +1953,18 @@ mod cuda_impl {
                     if doff + mk_b + mv_b + mf_b + ms_b + 3072 * 2 > dsa_buf.len() {
                         return Err("prefix cache mtp snapshot truncated".to_string());
                     }
-                    unsafe {
-                        if mtp_n > 0 {
-                            ck(v100_sm70_memcpy_h2d(mtp.attn.k_cache.ptr, dsa_buf.as_ptr().add(doff) as *const c_void, mk_b, st), "pf_rst_mk")?; doff += mk_b;
-                            ck(v100_sm70_memcpy_h2d(mtp.attn.v_cache.ptr, dsa_buf.as_ptr().add(doff) as *const c_void, mv_b, st), "pf_rst_mv")?; doff += mv_b;
-                            ck(v100_sm70_memcpy_h2d(mtp.attn.ik_fp4.ptr, dsa_buf.as_ptr().add(doff) as *const c_void, mf_b, st), "pf_rst_mf")?; doff += mf_b;
-                            ck(v100_sm70_memcpy_h2d(mtp.attn.ik_sc.ptr, dsa_buf.as_ptr().add(doff) as *const c_void, ms_b, st), "pf_rst_ms")?; doff += ms_b;
-                        }
-                        ck(v100_sm70_memcpy_h2d(self.sc.mtp_prev_h.ptr, dsa_buf.as_ptr().add(doff) as *const c_void, 3072 * 2, st), "pf_rst_mph")?;
+                    if mtp_n > 0 {
+                        push_h2d(dsa_buf, &mut doff, mtp.attn.k_cache.ptr, mk_b, "pf_rst_mk")?;
+                        push_h2d(dsa_buf, &mut doff, mtp.attn.v_cache.ptr, mv_b, "pf_rst_mv")?;
+                        push_h2d(dsa_buf, &mut doff, mtp.attn.ik_fp4.ptr, mf_b, "pf_rst_mf")?;
+                        push_h2d(dsa_buf, &mut doff, mtp.attn.ik_sc.ptr, ms_b, "pf_rst_ms")?;
                     }
+                    push_h2d(dsa_buf, &mut doff, self.sc.mtp_prev_h.ptr, 3072 * 2, "pf_rst_mph")?;
                 }
             }
-            unsafe { ck(v100_sm70_stream_sync(st), "pf_rst_sync") }
+            unsafe { ck(v100_sm70_stream_sync(st), "pf_rst_sync")?; }
+            guard.armed = false;
+            Ok(())
         }
 
         fn upload_ll8b_peer_ptrs(&self, bus: &SharedPeerBus) -> Result<(), String> {
