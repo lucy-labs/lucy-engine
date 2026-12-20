@@ -211,148 +211,10 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SamplingParams {
-    pub temperature: f32,
-    pub top_p: f32,
-    pub top_k: usize,
-    pub seed: u64,
-}
-
-impl Default for SamplingParams {
-    fn default() -> Self { Self { temperature: 0.0, top_p: 1.0, top_k: 64, seed: 0 } }
-}
-
-impl SamplingParams {
-    pub fn is_greedy(&self) -> bool { self.temperature <= 1e-6 || self.top_k == 1 }
-}
-
-#[inline]
-pub fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-#[inline]
-fn rand_f32_unit(rng_state: &mut u64) -> f32 {
-    (((splitmix64(rng_state) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))) as f32
-}
-
-pub fn build_candidate_dist(cands: &[(i32, f32)], params: &SamplingParams) -> Vec<(i32, f32)> {
-    if cands.is_empty() { return vec![(0, 1.0)]; }
-    let mut list: Vec<(i32, f32)> = cands.iter().copied().filter(|(_, v)| v.is_finite()).collect();
-    if list.is_empty() { return vec![(cands[0].0, 1.0)]; }
-    list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
-    if params.is_greedy() { return vec![(list[0].0, 1.0)]; }
-    let k = if params.top_k == 0 { list.len() } else { params.top_k.min(list.len()) };
-    list.truncate(k);
-
-    let temp = params.temperature.max(1e-5);
-    let max_l = list[0].1;
-    let mut probs: Vec<(i32, f32)> = Vec::with_capacity(list.len());
-    let mut sum_p = 0.0f32;
-    for (id, l) in list {
-        let p = ((l - max_l) / temp).exp();
-        probs.push((id, p));
-        sum_p += p;
-    }
-    if sum_p <= 0.0 || !sum_p.is_finite() { return vec![(probs[0].0, 1.0)]; }
-    for (_, p) in &mut probs { *p /= sum_p; }
-
-    let top_p = params.top_p.clamp(0.0, 1.0);
-    let mut kept = probs.len();
-    if top_p < 1.0 {
-        let mut cum = 0.0f32;
-        kept = 0;
-        for (_, p) in &probs {
-            cum += *p;
-            kept += 1;
-            if cum >= top_p { break; }
-        }
-        kept = kept.max(1);
-    }
-    probs.truncate(kept);
-    let total: f32 = probs.iter().map(|(_, p)| *p).sum();
-    if total > 0.0 && total.is_finite() {
-        for (_, p) in &mut probs { *p /= total; }
-    } else {
-        return vec![(probs[0].0, 1.0)];
-    }
-    probs
-}
-
-pub fn sample_from_dist(dist: &[(i32, f32)], rng_state: &mut u64) -> i32 {
-    if dist.is_empty() { return 0; }
-    if dist.len() == 1 { return dist[0].0; }
-    let total: f32 = dist.iter().map(|(_, p)| *p).sum();
-    let mut target = rand_f32_unit(rng_state) * total;
-    for &(id, p) in dist {
-        if target <= p { return id; }
-        target -= p;
-    }
-    dist.last().map(|x| x.0).unwrap_or(0)
-}
-
-pub fn sample_from_candidates(cands: &[(i32, f32)], params: &SamplingParams, rng_state: &mut u64) -> i32 {
-    let dist = build_candidate_dist(cands, params);
-    sample_from_dist(&dist, rng_state)
-}
-
-#[inline]
-fn dist_prob(dist: &[(i32, f32)], id: i32) -> f32 {
-    for &(tid, p) in dist {
-        if tid == id { return p; }
-    }
-    0.0
-}
-
-pub fn verify_speculative_sampling(
-    drafts: &[i64],
-    draft_dists: &[Vec<(i32, f32)>],
-    target_dists: &[Vec<(i32, f32)>],
-    rng_state: &mut u64,
-) -> (usize, i32) {
-    let k = drafts.len().min(draft_dists.len()).min(target_dists.len().saturating_sub(1));
-    for j in 0..k {
-        let x = drafts[j] as i32;
-        let px = dist_prob(&target_dists[j], x);
-        let qx = dist_prob(&draft_dists[j], x);
-        let accept = if px > 0.0 && qx > 0.0 {
-            if px >= qx {
-                true
-            } else {
-                let u = rand_f32_unit(rng_state);
-                u * qx <= px
-            }
-        } else {
-            false
-        };
-        if !accept {
-            let mut res: Vec<(i32, f32)> = Vec::with_capacity(target_dists[j].len());
-            let mut sum_r = 0.0f32;
-            for &(v, pv) in &target_dists[j] {
-                let qv = dist_prob(&draft_dists[j], v);
-                let rv = (pv - qv).max(0.0);
-                if rv > 0.0 {
-                    res.push((v, rv));
-                    sum_r += rv;
-                }
-            }
-            let tok = if sum_r > 0.0 && sum_r.is_finite() {
-                for (_, rv) in &mut res { *rv /= sum_r; }
-                sample_from_dist(&res, rng_state)
-            } else {
-                sample_from_dist(&target_dists[j], rng_state)
-            };
-            return (j, tok);
-        }
-    }
-    let bonus = sample_from_dist(&target_dists[k], rng_state);
-    (k, bonus)
-}
+pub use crate::sampling::{
+    build_candidate_dist, sample_from_candidates, sample_from_dist, splitmix64,
+    verify_speculative_sampling, SamplingParams,
+};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpecStats {
@@ -1740,4 +1602,1022 @@ pub fn validate_transfer_encoding(has_te: bool, has_cl: bool) -> Result<(), (&'s
         return Err(("501 Not Implemented", "transfer-encoding not supported"));
     }
     Ok(())
+}
+
+// ============================================================================
+// Unified HTTP Serving Layer (`UnifiedHttpBackend` + `serve_unified_http`)
+// Single implementation for OpenAI, Anthropic, Ollama, Built-in Web UI & CORS
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamRecvErr {
+    Timeout,
+    Disconnected,
+}
+
+#[derive(Debug, Clone)]
+pub enum UnifiedStreamDelta {
+    Reasoning(String),
+    Content(String),
+    Done {
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        finish_reason: &'static str,
+        spec_steps: usize,
+        spec_emitted_tokens: usize,
+    },
+    Error(String),
+}
+
+pub trait UnifiedTokenStream: Send {
+    /// Wait up to `timeout` for the next batch of stream events.
+    /// On completion, any pending splitter / stop buffers must be emitted before `Done`.
+    fn next_events(&mut self, timeout: std::time::Duration) -> Result<Vec<UnifiedStreamDelta>, StreamRecvErr>;
+}
+
+pub struct UnifiedGenStart {
+    pub model: String,
+    pub stream: bool,
+    pub prompt_tokens: usize,
+    pub rx: Box<dyn UnifiedTokenStream>,
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub trait UnifiedHttpBackend: Send + Sync + 'static {
+    fn model_name(&self) -> &str;
+    fn max_seq(&self) -> usize;
+    fn has_vision(&self) -> bool;
+    fn id_prefix(&self) -> &'static str;
+    fn thread_name(&self) -> &'static str {
+        "lucy-http"
+    }
+    fn is_healthy(&self) -> bool;
+    fn health_json(&self) -> String;
+    fn startup_banner(&self, bind_addr: &str) -> String {
+        format!(
+            "[Lucy HTTP] http://{} 대기 중 (model={}, max_seq={}, vision={})",
+            bind_addr,
+            self.model_name(),
+            self.max_seq(),
+            self.has_vision()
+        )
+    }
+    /// Parse an OpenAI-formatted JSON body (Anthropic/Ollama bodies are already translated),
+    /// encode images, tokenize, validate context length, and enqueue generation.
+    fn start_chat_request(&self, openai_body: &str) -> Result<UnifiedGenStart, (&'static str, String)>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnifiedApiStyle {
+    OpenAi,
+    Anthropic,
+    OllamaChat,
+    OllamaGenerate,
+}
+
+fn write_unified_json(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status,
+        body.len(),
+        body
+    );
+    stream.write_all(resp.as_bytes())
+}
+
+fn write_unified_api_error(
+    stream: &mut TcpStream,
+    style: UnifiedApiStyle,
+    status: &str,
+    msg: &str,
+) -> std::io::Result<()> {
+    let esc = json_escape(msg);
+    let body = match style {
+        UnifiedApiStyle::Anthropic => {
+            let etype = if status.starts_with('5') {
+                "api_error"
+            } else {
+                "invalid_request_error"
+            };
+            format!(
+                "{{\"type\":\"error\",\"error\":{{\"type\":\"{}\",\"message\":\"{}\"}}}}",
+                etype, esc
+            )
+        }
+        UnifiedApiStyle::OllamaChat | UnifiedApiStyle::OllamaGenerate => {
+            crate::compat_api::format_ollama_error(msg).trim_end().to_string()
+        }
+        UnifiedApiStyle::OpenAi => format!("{{\"error\":{{\"message\":\"{}\"}}}}", esc),
+    };
+    write_unified_json(stream, status, &body)
+}
+
+struct CancelOnDrop {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn build_unified_usage_json(pt: usize, ct: usize, s_steps: usize, s_emit: usize) -> String {
+    if s_steps > 0 {
+        format!(
+            "{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"spec_steps\":{},\"spec_emitted_tokens\":{},\"spec_mean_accept\":{:.4}}}",
+            pt,
+            ct,
+            pt + ct,
+            s_steps,
+            s_emit,
+            (s_emit as f64) / (s_steps as f64)
+        )
+    } else {
+        format!(
+            "{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}",
+            pt,
+            ct,
+            pt + ct
+        )
+    }
+}
+
+struct UnifiedConnGuard(Arc<AtomicUsize>);
+impl Drop for UnifiedConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Handle a single HTTP/1.1 connection using any `UnifiedHttpBackend`.
+pub fn handle_unified_http_conn(
+    mut stream: TcpStream,
+    backend: &dyn UnifiedHttpBackend,
+    req_seq: &AtomicU64,
+) -> std::io::Result<()> {
+    use std::time::{Duration, Instant};
+    const MAX_HDR_BYTES: usize = 256 * 1024;
+    const MAX_HEADERS: usize = 128;
+    const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(60))).ok();
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 4096];
+    let mut header_end = None;
+    let hdr_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = Instant::now();
+        if now >= hdr_deadline {
+            return write_unified_json(&mut stream, "408 Request Timeout", "{\"error\":\"header read timeout\"}");
+        }
+        let rem_dur = hdr_deadline.saturating_duration_since(now).max(Duration::from_millis(1));
+        stream.set_read_timeout(Some(rem_dur)).ok();
+        let n = match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return write_unified_json(&mut stream, "408 Request Timeout", "{\"error\":\"header read timeout\"}");
+            }
+            Err(_) => return Ok(()),
+        };
+        let scan_from = buf.len().saturating_sub(3);
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(rel) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let pos = scan_from + rel;
+            if pos > MAX_HDR_BYTES {
+                return write_unified_json(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    "{\"error\":\"header too large\"}",
+                );
+            }
+            header_end = Some(pos + 4);
+            break;
+        }
+        if buf.len() > MAX_HDR_BYTES {
+            return write_unified_json(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "{\"error\":\"header too large\"}",
+            );
+        }
+    }
+    let hend = match header_end {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    let hdr = String::from_utf8_lossy(&buf[..hend - 4]).to_string();
+    let mut lines = hdr.split("\r\n");
+    let first = lines.next().unwrap_or("");
+    if first.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+        return write_unified_json(
+            &mut stream,
+            "400 Bad Request",
+            "{\"error\":\"invalid bare CR/LF in request line\"}",
+        );
+    }
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = match parts.next() {
+        Some(p) if !p.is_empty() => p.split('?').next().unwrap_or(p),
+        _ => return write_unified_json(&mut stream, "400 Bad Request", "{\"error\":\"missing request path\"}"),
+    };
+    let mut content_len: Option<usize> = None;
+    let mut has_te = false;
+    let mut accept_hdr: Option<String> = None;
+    let mut hdr_count = 0usize;
+    for l in lines {
+        if l.is_empty() {
+            continue;
+        }
+        if l.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+            return write_unified_json(
+                &mut stream,
+                "400 Bad Request",
+                "{\"error\":\"invalid bare CR/LF in header\"}",
+            );
+        }
+        hdr_count += 1;
+        if hdr_count > MAX_HEADERS {
+            return write_unified_json(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "{\"error\":\"too many headers\"}",
+            );
+        }
+        let (k, v) = match l.split_once(':') {
+            Some(kv) => kv,
+            None => return write_unified_json(&mut stream, "400 Bad Request", "{\"error\":\"malformed header line\"}"),
+        };
+        let kt = k.trim();
+        if kt.is_empty() {
+            return write_unified_json(&mut stream, "400 Bad Request", "{\"error\":\"empty header name\"}");
+        }
+        if kt.eq_ignore_ascii_case("content-length") {
+            match parse_strict_content_length_header(content_len, v) {
+                Ok(parsed) => content_len = Some(parsed),
+                Err(msg) => {
+                    let body = format!("{{\"error\":\"{}\"}}", json_escape(msg));
+                    return write_unified_json(&mut stream, "400 Bad Request", &body);
+                }
+            }
+        } else if kt.eq_ignore_ascii_case("transfer-encoding") {
+            has_te = true;
+        } else if kt.eq_ignore_ascii_case("accept") {
+            accept_hdr = Some(v.trim().to_string());
+        }
+    }
+    if let Err((st, msg)) = validate_transfer_encoding(has_te, content_len.is_some()) {
+        let body = format!("{{\"error\":\"{}\"}}", json_escape(msg));
+        return write_unified_json(&mut stream, st, &body);
+    }
+    let clen = content_len.unwrap_or(0);
+    if clen > MAX_BODY_BYTES {
+        return write_unified_json(&mut stream, "413 Payload Too Large", "{\"error\":\"body too large\"}");
+    }
+    let total_need = match hend.checked_add(clen) {
+        Some(t) => t,
+        None => {
+            return write_unified_json(
+                &mut stream,
+                "413 Payload Too Large",
+                "{\"error\":\"content-length overflow\"}",
+            );
+        }
+    };
+    let body_deadline = Instant::now() + Duration::from_secs(60);
+    while buf.len() < total_need {
+        let now = Instant::now();
+        if now >= body_deadline {
+            return write_unified_json(&mut stream, "408 Request Timeout", "{\"error\":\"body read timeout\"}");
+        }
+        let rem_dur = body_deadline.saturating_duration_since(now).max(Duration::from_millis(1));
+        stream.set_read_timeout(Some(rem_dur)).ok();
+        let take = (total_need - buf.len()).min(tmp.len());
+        let n = match stream.read(&mut tmp[..take]) {
+            Ok(0) => {
+                return write_unified_json(
+                    &mut stream,
+                    "408 Request Timeout",
+                    "{\"error\":\"incomplete request body\"}",
+                );
+            }
+            Ok(n) => n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return write_unified_json(&mut stream, "408 Request Timeout", "{\"error\":\"body read timeout\"}");
+            }
+            Err(_) => return Ok(()),
+        };
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = String::from_utf8_lossy(&buf[hend..total_need]).to_string();
+
+    let model_name = backend.model_name();
+    let has_vision = backend.has_vision();
+    let max_seq = backend.max_seq();
+
+    if method == "OPTIONS" {
+        return crate::compat_api::write_cors_preflight(&mut stream);
+    }
+    if method == "GET"
+        && (path == "/ui"
+            || (path == "/" && crate::compat_api::wants_html(accept_hdr.as_deref())))
+    {
+        return crate::compat_api::write_html_resp(&mut stream, crate::compat_api::PLAYGROUND_HTML);
+    }
+    if method == "GET" && (path == "/health" || path == "/") {
+        if !backend.is_healthy() {
+            return write_unified_json(
+                &mut stream,
+                "503 Service Unavailable",
+                "{\"status\":\"unhealthy\"}",
+            );
+        }
+        let js = backend.health_json();
+        return write_unified_json(&mut stream, "200 OK", &js);
+    }
+    if method == "GET" && path == "/v1/models" {
+        let js = format!(
+            "{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"lucy-engine\",\"capabilities\":{{\"vision\":{}}}}}]}}",
+            json_escape(model_name),
+            has_vision
+        );
+        return write_unified_json(&mut stream, "200 OK", &js);
+    }
+    if method == "GET" && path == "/api/version" {
+        return crate::compat_api::write_json_ok(&mut stream, crate::compat_api::ollama_version_json());
+    }
+    if method == "GET" && path == "/api/tags" {
+        return crate::compat_api::write_json_ok(
+            &mut stream,
+            &crate::compat_api::ollama_tags_json(model_name, has_vision),
+        );
+    }
+    if method == "POST" && path == "/api/show" {
+        return crate::compat_api::write_json_ok(
+            &mut stream,
+            &crate::compat_api::ollama_show_json(model_name, max_seq, has_vision),
+        );
+    }
+
+    let api_style = if method == "POST" && path == "/v1/chat/completions" {
+        Some(UnifiedApiStyle::OpenAi)
+    } else if method == "POST" && path == "/v1/messages" {
+        Some(UnifiedApiStyle::Anthropic)
+    } else if method == "POST" && path == "/api/chat" {
+        Some(UnifiedApiStyle::OllamaChat)
+    } else if method == "POST" && path == "/api/generate" {
+        Some(UnifiedApiStyle::OllamaGenerate)
+    } else {
+        None
+    };
+    let style = match api_style {
+        Some(s) => s,
+        None => return write_unified_json(&mut stream, "404 Not Found", "{\"error\":\"not found\"}"),
+    };
+
+    let eff_body = match style {
+        UnifiedApiStyle::OpenAi => body,
+        UnifiedApiStyle::Anthropic => match crate::compat_api::anthropic_to_openai_json(&body, model_name) {
+            Ok((oai, _, _)) => oai,
+            Err(e) => return write_unified_api_error(&mut stream, style, "400 Bad Request", &e),
+        },
+        UnifiedApiStyle::OllamaChat => match crate::compat_api::ollama_to_openai_json(&body, model_name, false) {
+            Ok((oai, _, _)) => oai,
+            Err(e) => return write_unified_api_error(&mut stream, style, "400 Bad Request", &e),
+        },
+        UnifiedApiStyle::OllamaGenerate => match crate::compat_api::ollama_to_openai_json(&body, model_name, true) {
+            Ok((oai, _, _)) => oai,
+            Err(e) => return write_unified_api_error(&mut stream, style, "400 Bad Request", &e),
+        },
+    };
+
+    let gen = match backend.start_chat_request(&eff_body) {
+        Ok(g) => g,
+        Err((status, msg)) => return write_unified_api_error(&mut stream, style, status, &msg),
+    };
+    let UnifiedGenStart {
+        model: req_model,
+        stream: do_stream,
+        prompt_tokens: prompt_len_in,
+        mut rx,
+        cancel,
+    } = gen;
+    let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel));
+
+    let seq_id = req_seq.fetch_add(1, Ordering::Relaxed);
+    let prefix = backend.id_prefix();
+    let cid = if style == UnifiedApiStyle::Anthropic {
+        format!("msg_{}_{}", prefix, seq_id)
+    } else {
+        format!("chatcmpl-{}-{}", prefix, seq_id)
+    };
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let token_timeout = Duration::from_secs(120);
+    let model_esc = json_escape(&req_model);
+
+    if do_stream {
+        match style {
+            UnifiedApiStyle::OpenAi => {
+                stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                )?;
+                let init_ev = format!(
+                    "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n",
+                    cid, created, model_esc
+                );
+                if stream.write_all(init_ev.as_bytes()).is_err() {
+                    cancel.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                let _ = stream.flush();
+                loop {
+                    match rx.next_events(token_timeout) {
+                        Ok(events) => {
+                            for ev in events {
+                                match ev {
+                                    UnifiedStreamDelta::Reasoning(s) => {
+                                        if s.is_empty() {
+                                            continue;
+                                        }
+                                        let line = format!(
+                                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                                            cid, created, model_esc, json_escape(&s)
+                                        );
+                                        if stream.write_all(line.as_bytes()).is_err() {
+                                            cancel.store(true, Ordering::Release);
+                                            return Ok(());
+                                        }
+                                        let _ = stream.flush();
+                                    }
+                                    UnifiedStreamDelta::Content(s) => {
+                                        if s.is_empty() {
+                                            continue;
+                                        }
+                                        let line = format!(
+                                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                                            cid, created, model_esc, json_escape(&s)
+                                        );
+                                        if stream.write_all(line.as_bytes()).is_err() {
+                                            cancel.store(true, Ordering::Release);
+                                            return Ok(());
+                                        }
+                                        let _ = stream.flush();
+                                    }
+                                    UnifiedStreamDelta::Done {
+                                        prompt_tokens,
+                                        completion_tokens,
+                                        finish_reason,
+                                        spec_steps,
+                                        spec_emitted_tokens,
+                                    } => {
+                                        cancel_guard.disarm();
+                                        let usage_js = build_unified_usage_json(
+                                            prompt_tokens,
+                                            completion_tokens,
+                                            spec_steps,
+                                            spec_emitted_tokens,
+                                        );
+                                        let fin = format!(
+                                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}],\"usage\":{}}}\n\ndata: [DONE]\n\n",
+                                            cid, created, model_esc, finish_reason, usage_js
+                                        );
+                                        let _ = stream.write_all(fin.as_bytes());
+                                        let _ = stream.flush();
+                                        return Ok(());
+                                    }
+                                    UnifiedStreamDelta::Error(err) => {
+                                        let eev = format!(
+                                            "data: {{\"error\":{{\"message\":\"{}\"}}}}\n\ndata: [DONE]\n\n",
+                                            json_escape(&err)
+                                        );
+                                        let _ = stream.write_all(eev.as_bytes());
+                                        let _ = stream.flush();
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                        Err(StreamRecvErr::Timeout) => {
+                            cancel.store(true, Ordering::Release);
+                            let _ = stream.write_all(
+                                b"data: {\"error\":{\"message\":\"inference timeout\"}}\n\ndata: [DONE]\n\n",
+                            );
+                            let _ = stream.flush();
+                            return Ok(());
+                        }
+                        Err(StreamRecvErr::Disconnected) => {
+                            let _ = stream.write_all(
+                                b"data: {\"error\":{\"message\":\"worker stream terminated without completion\"}}\n\ndata: [DONE]\n\n",
+                            );
+                            let _ = stream.flush();
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            UnifiedApiStyle::Anthropic => {
+                let mut aw = crate::compat_api::AnthropicSseWriter::new();
+                if aw.write_headers_and_start(&mut stream, &cid, &req_model, prompt_len_in).is_err() {
+                    cancel.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                loop {
+                    match rx.next_events(token_timeout) {
+                        Ok(events) => {
+                            for ev in events {
+                                match ev {
+                                    UnifiedStreamDelta::Reasoning(s) => {
+                                        if !s.is_empty() && aw.write_thinking(&mut stream, &s).is_err() {
+                                            cancel.store(true, Ordering::Release);
+                                            return Ok(());
+                                        }
+                                    }
+                                    UnifiedStreamDelta::Content(s) => {
+                                        if !s.is_empty() && aw.write_text(&mut stream, &s).is_err() {
+                                            cancel.store(true, Ordering::Release);
+                                            return Ok(());
+                                        }
+                                    }
+                                    UnifiedStreamDelta::Done {
+                                        completion_tokens,
+                                        finish_reason,
+                                        ..
+                                    } => {
+                                        cancel_guard.disarm();
+                                        let _ = aw.finish(&mut stream, finish_reason, completion_tokens);
+                                        return Ok(());
+                                    }
+                                    UnifiedStreamDelta::Error(err) => {
+                                        cancel.store(true, Ordering::Release);
+                                        let _ = aw.write_error(&mut stream, &err);
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                        Err(StreamRecvErr::Timeout) => {
+                            cancel.store(true, Ordering::Release);
+                            let _ = aw.write_error(&mut stream, "inference timeout");
+                            return Ok(());
+                        }
+                        Err(StreamRecvErr::Disconnected) => {
+                            let _ = aw.write_error(&mut stream, "worker stream terminated without completion");
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            UnifiedApiStyle::OllamaChat | UnifiedApiStyle::OllamaGenerate => {
+                let is_gen = style == UnifiedApiStyle::OllamaGenerate;
+                if crate::compat_api::write_ollama_ndjson_headers(&mut stream).is_err() {
+                    cancel.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                loop {
+                    match rx.next_events(token_timeout) {
+                        Ok(events) => {
+                            for ev in events {
+                                match ev {
+                                    UnifiedStreamDelta::Reasoning(s) => {
+                                        if s.is_empty() {
+                                            continue;
+                                        }
+                                        let line = crate::compat_api::format_ollama_chunk(
+                                            &req_model, is_gen, "", &s, false, 0, 0,
+                                        );
+                                        if stream.write_all(line.as_bytes()).is_err() {
+                                            cancel.store(true, Ordering::Release);
+                                            return Ok(());
+                                        }
+                                        let _ = stream.flush();
+                                    }
+                                    UnifiedStreamDelta::Content(s) => {
+                                        if s.is_empty() {
+                                            continue;
+                                        }
+                                        let line = crate::compat_api::format_ollama_chunk(
+                                            &req_model, is_gen, &s, "", false, 0, 0,
+                                        );
+                                        if stream.write_all(line.as_bytes()).is_err() {
+                                            cancel.store(true, Ordering::Release);
+                                            return Ok(());
+                                        }
+                                        let _ = stream.flush();
+                                    }
+                                    UnifiedStreamDelta::Done {
+                                        prompt_tokens,
+                                        completion_tokens,
+                                        finish_reason,
+                                        ..
+                                    } => {
+                                        cancel_guard.disarm();
+                                        let fin = crate::compat_api::format_ollama_chunk_with_reason(
+                                            &req_model,
+                                            is_gen,
+                                            "",
+                                            "",
+                                            true,
+                                            finish_reason,
+                                            prompt_tokens,
+                                            completion_tokens,
+                                        );
+                                        let _ = stream.write_all(fin.as_bytes());
+                                        let _ = stream.flush();
+                                        return Ok(());
+                                    }
+                                    UnifiedStreamDelta::Error(err) => {
+                                        cancel.store(true, Ordering::Release);
+                                        let eline = crate::compat_api::format_ollama_error(&err);
+                                        let _ = stream.write_all(eline.as_bytes());
+                                        let _ = stream.flush();
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                        Err(StreamRecvErr::Timeout) => {
+                            cancel.store(true, Ordering::Release);
+                            let eline = crate::compat_api::format_ollama_error("inference timeout");
+                            let _ = stream.write_all(eline.as_bytes());
+                            let _ = stream.flush();
+                            return Ok(());
+                        }
+                        Err(StreamRecvErr::Disconnected) => {
+                            let eline = crate::compat_api::format_ollama_error(
+                                "worker stream terminated without completion",
+                            );
+                            let _ = stream.write_all(eline.as_bytes());
+                            let _ = stream.flush();
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Non-streaming response path
+    let mut full_reason = String::new();
+    let mut full_content = String::new();
+    let mut ptoks = 0usize;
+    let mut ctoks = 0usize;
+    let mut s_steps = 0usize;
+    let mut s_emit = 0usize;
+    let mut freason = "stop";
+    let mut saw_done = false;
+    'ns: loop {
+        match rx.next_events(token_timeout) {
+            Ok(events) => {
+                for ev in events {
+                    match ev {
+                        UnifiedStreamDelta::Reasoning(s) => full_reason.push_str(&s),
+                        UnifiedStreamDelta::Content(s) => full_content.push_str(&s),
+                        UnifiedStreamDelta::Done {
+                            prompt_tokens,
+                            completion_tokens,
+                            finish_reason,
+                            spec_steps,
+                            spec_emitted_tokens,
+                        } => {
+                            ptoks = prompt_tokens;
+                            ctoks = completion_tokens;
+                            freason = finish_reason;
+                            s_steps = spec_steps;
+                            s_emit = spec_emitted_tokens;
+                            cancel_guard.disarm();
+                            saw_done = true;
+                            break 'ns;
+                        }
+                        UnifiedStreamDelta::Error(err) => {
+                            return write_unified_api_error(
+                                &mut stream,
+                                style,
+                                "500 Internal Server Error",
+                                &err,
+                            );
+                        }
+                    }
+                }
+            }
+            Err(StreamRecvErr::Timeout) => {
+                cancel.store(true, Ordering::Release);
+                return write_unified_api_error(
+                    &mut stream,
+                    style,
+                    "504 Gateway Timeout",
+                    "inference timeout",
+                );
+            }
+            Err(StreamRecvErr::Disconnected) => break 'ns,
+        }
+    }
+    if !saw_done {
+        return write_unified_api_error(
+            &mut stream,
+            style,
+            "500 Internal Server Error",
+            "worker stream terminated without completion",
+        );
+    }
+    match style {
+        UnifiedApiStyle::OpenAi => {
+            let rfield = if full_reason.is_empty() {
+                String::new()
+            } else {
+                format!(",\"reasoning_content\":\"{}\"", json_escape(&full_reason))
+            };
+            let usage_js = build_unified_usage_json(ptoks, ctoks, s_steps, s_emit);
+            let js = format!(
+                "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{}}},\"finish_reason\":\"{}\"}}],\"usage\":{}}}",
+                cid,
+                created,
+                model_esc,
+                json_escape(&full_content),
+                rfield,
+                freason,
+                usage_js
+            );
+            write_unified_json(&mut stream, "200 OK", &js)
+        }
+        UnifiedApiStyle::Anthropic => {
+            let js = crate::compat_api::format_anthropic_nonstream(
+                &cid,
+                &req_model,
+                &full_reason,
+                &full_content,
+                freason,
+                ptoks,
+                ctoks,
+            );
+            write_unified_json(&mut stream, "200 OK", &js)
+        }
+        UnifiedApiStyle::OllamaChat | UnifiedApiStyle::OllamaGenerate => {
+            let js = crate::compat_api::format_ollama_chunk_with_reason(
+                &req_model,
+                style == UnifiedApiStyle::OllamaGenerate,
+                &full_content,
+                &full_reason,
+                true,
+                freason,
+                ptoks,
+                ctoks,
+            );
+            write_unified_json(&mut stream, "200 OK", js.trim_end())
+        }
+    }
+}
+
+/// Bind `bind_addr` and serve requests for any `UnifiedHttpBackend` with connection limiting.
+pub fn serve_unified_http(
+    bind_addr: &str,
+    backend: Arc<dyn UnifiedHttpBackend>,
+    max_conns: usize,
+) -> Result<(), String> {
+    let listener = std::net::TcpListener::bind(bind_addr)
+        .map_err(|e| format!("바인드 실패 ({}): {}", bind_addr, e))?;
+    let req_seq = Arc::new(AtomicU64::new(1));
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    eprintln!("{}", backend.startup_banner(bind_addr));
+    let limit = max_conns.max(1);
+    for conn in listener.incoming() {
+        let mut stream = match conn {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let _ = stream.set_nodelay(true);
+        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+        if prev >= limit {
+            active_conns.fetch_sub(1, Ordering::AcqRel);
+            let _ = write_unified_json(
+                &mut stream,
+                "503 Service Unavailable",
+                "{\"error\":\"too many concurrent connections\"}",
+            );
+            continue;
+        }
+        let guard = UnifiedConnGuard(Arc::clone(&active_conns));
+        let backend_c = Arc::clone(&backend);
+        let seq_c = Arc::clone(&req_seq);
+        let tname = backend.thread_name().to_string();
+        if let Err(e) = std::thread::Builder::new().name(tname).spawn(move || {
+            let _g = guard;
+            let _ = handle_unified_http_conn(stream, backend_c.as_ref(), &seq_c);
+        }) {
+            eprintln!("[WARN][Lucy HTTP] worker thread spawn failed: {}", e);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod unified_http_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+
+    struct MockStream {
+        batches: VecDeque<Result<Vec<UnifiedStreamDelta>, StreamRecvErr>>,
+    }
+
+    impl UnifiedTokenStream for MockStream {
+        fn next_events(
+            &mut self,
+            _timeout: std::time::Duration,
+        ) -> Result<Vec<UnifiedStreamDelta>, StreamRecvErr> {
+            self.batches.pop_front().unwrap_or(Err(StreamRecvErr::Disconnected))
+        }
+    }
+
+    struct MockBackend {
+        healthy: AtomicBool,
+        last_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    }
+
+    impl UnifiedHttpBackend for MockBackend {
+        fn model_name(&self) -> &str {
+            "mock-vlm-95b"
+        }
+        fn max_seq(&self) -> usize {
+            131072
+        }
+        fn has_vision(&self) -> bool {
+            true
+        }
+        fn id_prefix(&self) -> &'static str {
+            "mock"
+        }
+        fn is_healthy(&self) -> bool {
+            self.healthy.load(Ordering::Relaxed)
+        }
+        fn health_json(&self) -> String {
+            "{\"status\":\"ok\",\"engine\":\"mock-unified\"}".to_string()
+        }
+        fn start_chat_request(&self, openai_body: &str) -> Result<UnifiedGenStart, (&'static str, String)> {
+            let mut p = JsonParser { s: openai_body.as_bytes(), i: 0 };
+            let root = p.parse_val().map_err(|e| ("400 Bad Request", e))?;
+            let stream = root.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+            let model = root
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mock-vlm-95b")
+                .to_string();
+            let prompt_txt = openai_body.to_string();
+            let mut batches = VecDeque::new();
+            if prompt_txt.contains("TRIGGER_ERR") {
+                batches.push_back(Ok(vec![UnifiedStreamDelta::Content("partial".into())]));
+                batches.push_back(Ok(vec![UnifiedStreamDelta::Error("cuda oom".into())]));
+            } else if prompt_txt.contains("TRIGGER_DROP") {
+                batches.push_back(Ok(vec![UnifiedStreamDelta::Content("half".into())]));
+            } else if prompt_txt.contains("TRIGGER_LEN") {
+                batches.push_back(Ok(vec![UnifiedStreamDelta::Content("truncated".into())]));
+                batches.push_back(Ok(vec![UnifiedStreamDelta::Done {
+                    prompt_tokens: 12,
+                    completion_tokens: 4,
+                    finish_reason: "length",
+                    spec_steps: 0,
+                    spec_emitted_tokens: 0,
+                }]));
+            } else {
+                batches.push_back(Ok(vec![UnifiedStreamDelta::Reasoning("thinking...".into())]));
+                batches.push_back(Ok(vec![UnifiedStreamDelta::Content("Hello Lucy!".into())]));
+                batches.push_back(Ok(vec![UnifiedStreamDelta::Done {
+                    prompt_tokens: 12,
+                    completion_tokens: 4,
+                    finish_reason: "stop",
+                    spec_steps: 2,
+                    spec_emitted_tokens: 4,
+                }]));
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            *self.last_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
+            Ok(UnifiedGenStart {
+                model,
+                stream,
+                prompt_tokens: 12,
+                rx: Box::new(MockStream { batches }),
+                cancel,
+            })
+        }
+    }
+
+    fn send_one(backend: &Arc<MockBackend>, raw_req: &str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let b = Arc::clone(backend);
+        let seq = Arc::new(AtomicU64::new(1));
+        let th = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let _ = handle_unified_http_conn(s, b.as_ref(), &seq);
+        });
+        let mut cli = TcpStream::connect(addr).unwrap();
+        cli.write_all(raw_req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        cli.read_to_string(&mut resp).unwrap();
+        th.join().unwrap();
+        resp
+    }
+
+    #[test]
+    fn test_unified_http_routes_protocols_and_error_isolation() {
+        let backend = Arc::new(MockBackend { healthy: AtomicBool::new(true), last_cancel: Mutex::new(None) });
+
+        // Health 200 & unhealthy 503
+        let r = send_one(&backend, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(r.starts_with("HTTP/1.1 200 OK") && r.contains("mock-unified"));
+        backend.healthy.store(false, Ordering::Relaxed);
+        let r503 = send_one(&backend, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(r503.starts_with("HTTP/1.1 503 Service Unavailable"));
+        backend.healthy.store(true, Ordering::Relaxed);
+
+        // Web UI, Models, Ollama metadata, CORS
+        let ui = send_one(&backend, "GET /ui HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(ui.starts_with("HTTP/1.1 200 OK") && ui.contains("text/html"));
+        let models = send_one(&backend, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(models.contains("mock-vlm-95b") && models.contains("\"vision\":true"));
+        let tags = send_one(&backend, "GET /api/tags HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(tags.starts_with("HTTP/1.1 200 OK") && tags.contains("mock-vlm-95b"));
+        let opt = send_one(&backend, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(opt.starts_with("HTTP/1.1 204") && opt.contains("Access-Control-Allow-Origin"));
+
+        // OpenAI non-stream & stream
+        let oai_body = r#"{"model":"mock-vlm-95b","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+        let oai_req = format!("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}", oai_body.len(), oai_body);
+        let oai = send_one(&backend, &oai_req);
+        assert!(oai.starts_with("HTTP/1.1 200 OK") && oai.contains("Hello Lucy!") && oai.contains("thinking...") && oai.contains("spec_mean_accept"));
+
+        let oai_s_body = r#"{"model":"mock-vlm-95b","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+        let oai_s_req = format!("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}", oai_s_body.len(), oai_s_body);
+        let oai_s = send_one(&backend, &oai_s_req);
+        assert!(oai_s.contains("text/event-stream") && oai_s.contains("Hello Lucy!") && oai_s.contains("data: [DONE]"));
+
+        // Anthropic non-stream & mid-stream error isolation (must NOT emit message_stop)
+        let ant_body = r#"{"model":"mock-vlm-95b","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#;
+        let ant_req = format!("POST /v1/messages HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}", ant_body.len(), ant_body);
+        let ant = send_one(&backend, &ant_req);
+        assert!(ant.starts_with("HTTP/1.1 200 OK") && ant.contains("Hello Lucy!"));
+
+        let ant_err_body = r#"{"model":"mock-vlm-95b","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"TRIGGER_ERR"}]}"#;
+        let ant_err_req = format!("POST /v1/messages HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}", ant_err_body.len(), ant_err_body);
+        let ant_err = send_one(&backend, &ant_err_req);
+        assert!(ant_err.contains("event: error") && ant_err.contains("cuda oom") && !ant_err.contains("message_stop"));
+
+        // Ollama stream & mid-stream error isolation (must NOT emit done:true)
+        let oll_err_body = r#"{"model":"mock-vlm-95b","stream":true,"messages":[{"role":"user","content":"TRIGGER_DROP"}]}"#;
+        let oll_err_req = format!("POST /api/chat HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}", oll_err_body.len(), oll_err_body);
+        let oll_err = send_one(&backend, &oll_err_req);
+        assert!(oll_err.contains("\"error\"") && !oll_err.contains("\"done\":true"));
+
+        assert!(backend.last_cancel.lock().unwrap().as_ref().unwrap().load(Ordering::Acquire));
+
+        // Ollama length finish_reason propagation (non-stream & stream)
+        let oll_len_body = r#"{"model":"mock-vlm-95b","stream":false,"messages":[{"role":"user","content":"TRIGGER_LEN"}]}"#;
+        let oll_len_req = format!("POST /api/chat HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}", oll_len_body.len(), oll_len_body);
+        let oll_len = send_one(&backend, &oll_len_req);
+        assert!(oll_len.contains(r#""done_reason":"length""#));
+        assert!(!backend.last_cancel.lock().unwrap().as_ref().unwrap().load(Ordering::Acquire));
+
+        let oll_lens_body = r#"{"model":"mock-vlm-95b","stream":true,"messages":[{"role":"user","content":"TRIGGER_LEN"}]}"#;
+        let oll_lens_req = format!("POST /api/chat HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}", oll_lens_body.len(), oll_lens_body);
+        let oll_lens = send_one(&backend, &oll_lens_req);
+        assert!(oll_lens.contains(r#""done_reason":"length""#));
+
+        // Ollama non-stream HTTP error uses flat string format {"error":"..."}
+        let oll_ns_err_body = r#"{"model":"mock-vlm-95b","stream":false,"messages":[{"role":"user","content":"TRIGGER_ERR"}]}"#;
+        let oll_ns_err_req = format!("POST /api/chat HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}", oll_ns_err_body.len(), oll_ns_err_body);
+        let oll_ns_err = send_one(&backend, &oll_ns_err_req);
+        assert!(oll_ns_err.starts_with("HTTP/1.1 500") && oll_ns_err.contains(r#"{"error":"cuda oom"}"#));
+        assert!(backend.last_cancel.lock().unwrap().as_ref().unwrap().load(Ordering::Acquire));
+
+        // Strict framing guards: conflicting Content-Length -> 400, Transfer-Encoding -> 501
+        let bad_cl = send_one(&backend, "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\nhello");
+        assert!(bad_cl.starts_with("HTTP/1.1 400 Bad Request"));
+        let bad_te = send_one(&backend, "POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+        assert!(bad_te.starts_with("HTTP/1.1 501 Not Implemented"));
+    }
 }

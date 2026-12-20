@@ -718,13 +718,23 @@ pub fn write_ollama_ndjson_headers(stream: &mut TcpStream) -> std::io::Result<()
     stream.flush()
 }
 
-pub fn format_ollama_chunk(model: &str, is_generate: bool, content: &str, thinking: &str, done: bool, prompt_tokens: usize, completion_tokens: usize) -> String {
+pub fn format_ollama_chunk_with_reason(
+    model: &str,
+    is_generate: bool,
+    content: &str,
+    thinking: &str,
+    done: bool,
+    done_reason: &str,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+) -> String {
     let ts = iso_now_utc();
     let m = json_escape(model);
+    let reason = json_escape(if done_reason.is_empty() { "stop" } else { done_reason });
     if is_generate {
         if done {
             format!(
-                "{{\"model\":\"{m}\",\"created_at\":\"{ts}\",\"response\":\"{}\",\"thinking\":\"{}\",\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":{},\"eval_count\":{}}}\n",
+                "{{\"model\":\"{m}\",\"created_at\":\"{ts}\",\"response\":\"{}\",\"thinking\":\"{}\",\"done\":true,\"done_reason\":\"{reason}\",\"prompt_eval_count\":{},\"eval_count\":{}}}\n",
                 json_escape(content), json_escape(thinking), prompt_tokens, completion_tokens
             )
         } else {
@@ -735,7 +745,7 @@ pub fn format_ollama_chunk(model: &str, is_generate: bool, content: &str, thinki
         }
     } else if done {
         format!(
-            "{{\"model\":\"{m}\",\"created_at\":\"{ts}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"thinking\":\"{}\"}},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":{},\"eval_count\":{}}}\n",
+            "{{\"model\":\"{m}\",\"created_at\":\"{ts}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"thinking\":\"{}\"}},\"done\":true,\"done_reason\":\"{reason}\",\"prompt_eval_count\":{},\"eval_count\":{}}}\n",
             json_escape(content), json_escape(thinking), prompt_tokens, completion_tokens
         )
     } else {
@@ -744,6 +754,10 @@ pub fn format_ollama_chunk(model: &str, is_generate: bool, content: &str, thinki
             json_escape(content), json_escape(thinking)
         )
     }
+}
+
+pub fn format_ollama_chunk(model: &str, is_generate: bool, content: &str, thinking: &str, done: bool, prompt_tokens: usize, completion_tokens: usize) -> String {
+    format_ollama_chunk_with_reason(model, is_generate, content, thinking, done, "stop", prompt_tokens, completion_tokens)
 }
 
 #[cfg(test)]

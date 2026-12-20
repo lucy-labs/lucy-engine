@@ -33,26 +33,10 @@ pub const NC_IMG_END_TOKEN_ID: i32 = 13;   // [IMG_END]
 const DATASET_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
 const DATASET_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NemoVisionMode {
-    Auto,
-    Vram,
-    Stream,
-    Off,
-}
+pub type NemoVisionMode = crate::vision_runtime::VisionTierMode;
 
 pub fn nemo_vision_mode_from_env() -> NemoVisionMode {
-    match std::env::var("LUCY_NEMO_VISION_MODE")
-        .unwrap_or_else(|_| "auto".to_string())
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "vram" | "gpu" | "full" => NemoVisionMode::Vram,
-        "stream" | "host" | "cpu" | "pinned" => NemoVisionMode::Stream,
-        "off" | "0" | "false" | "none" => NemoVisionMode::Off,
-        _ => NemoVisionMode::Auto,
-    }
+    crate::vision_runtime::parse_vision_tier_env("LUCY_NEMO_VISION_MODE")
 }
 
 pub fn nemo_vision_max_size_from_env() -> usize {
@@ -180,15 +164,9 @@ fn resize_rgb_bicubic(rgb: &[u8], in_h: usize, in_w: usize, out_h: usize, out_w:
     out
 }
 
-#[inline]
-fn f32_to_f16_bits(val: f32) -> u16 {
-    crate::vision_decode::f32_to_f16_bits(val)
-}
-
-#[inline]
-fn bf16_to_f16_bits(b: u16) -> u16 {
-    f32_to_f16_bits(f32::from_bits((b as u32) << 16))
-}
+use crate::vision_runtime::{
+    f32_to_f16_bits, validate_rgb_dims,
+};
 
 #[derive(Clone)]
 pub struct NcPreprocessedImage {
@@ -202,13 +180,7 @@ pub struct NcPreprocessedImage {
 }
 
 pub fn nc_preprocess_rgb(h: usize, w: usize, rgb: &[u8], max_image_size: usize) -> Result<NcPreprocessedImage, String> {
-    let expected_rgb = h
-        .checked_mul(w)
-        .filter(|&px| px > 0 && px <= 16_000_000)
-        .and_then(|px| px.checked_mul(3));
-    if h == 0 || w == 0 || h > 8192 || w > 8192 || expected_rgb.map_or(true, |n| rgb.len() < n) {
-        return Err(format!("잘못된 RGB 버퍼 또는 치수 초과: {}x{}, len={}", w, h, rgb.len()));
-    }
+    validate_rgb_dims(h, w, rgb.len())?;
     let (h_tok, w_tok) = nc_image_to_num_tokens(h, w, max_image_size);
     let rh = h_tok * NC_VIS_PATCH * NC_VIS_MERGE;
     let rw = w_tok * NC_VIS_PATCH * NC_VIS_MERGE;
@@ -304,138 +276,15 @@ mod cuda_impl {
     use super::*;
     use std::ffi::c_void;
 
-    extern "C" {
-        fn v100_sm70_set_device(dev: i32) -> i32;
-        fn v100_sm70_stream_create(st: *mut *mut c_void) -> i32;
-        fn v100_sm70_stream_destroy(st: *mut c_void) -> i32;
-        fn v100_sm70_stream_sync(st: *mut c_void) -> i32;
-        fn v100_sm70_malloc(ptr: *mut *mut c_void, bytes: usize) -> i32;
-        fn v100_sm70_free(ptr: *mut c_void) -> i32;
-        fn v100_sm70_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize, st: *mut c_void) -> i32;
-        fn v100_sm70_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize, st: *mut c_void) -> i32;
-        fn v100_sm70_mg_host_alloc_pinned(out_ptr: *mut *mut c_void, bytes: usize) -> i32;
-        fn v100_sm70_mg_host_free_pinned(ptr: *mut c_void) -> i32;
-        fn v100_sm70_mg_mem_info(dev_id: i32, free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
-
-        fn v100_sm70_vis_gemm_f16(a: *const c_void, b: *const c_void, c: *mut c_void, m: i32, n: i32, k: i32, acc: i32, st: *mut c_void) -> i32;
-        fn v100_sm70_vis_gemm_f16_to_f32(a: *const c_void, b: *const c_void, c: *mut f32, m: i32, n: i32, k: i32, acc: i32, st: *mut c_void) -> i32;
-        fn v100_sm70_vis_rmsnorm_f32_to_f16(x: *const f32, w: *const c_void, y: *mut c_void, m: i32, d: i32, eps: f32, st: *mut c_void) -> i32;
-        fn v100_sm70_vis_f16_to_f32(src: *const c_void, dst: *mut f32, n: i64, st: *mut c_void) -> i32;
-        fn v100_sm70_vis_gelu_f16(x: *mut c_void, n: i64, tanh_approx: i32, st: *mut c_void) -> i32;
-        fn v100_sm70_vis_swiglu_f16(gate: *const c_void, up: *const c_void, out: *mut c_void, n: i64, st: *mut c_void) -> i32;
-        fn v100_sm70_vis_rope2d_f16(q: *mut c_void, k: *mut c_void, cos: *const f32, sin: *const f32, s: i32, nh: i32, hd: i32, mode: i32, st: *mut c_void) -> i32;
-        fn v100_sm70_vis_varlen_attn_f16(q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, cu: *const i32, n_segs: i32, s: i32, nh: i32, hd: i32, scale: f32, st: *mut c_void) -> i32;
-        fn v100_sm70_vis_patch_merge_2x2_f16(src: *const c_void, dst: *mut c_void, gh: i32, gw: i32, d: i32, st: *mut c_void) -> i32;
-    }
+    #[allow(unused_imports)]
+    use crate::cuda_ffi::*;
 
     fn ck(rc: i32, ctx: &str) -> Result<(), String> {
         if rc == 0 { Ok(()) } else { Err(format!("Nemo Vision CUDA error rc={} at {}", rc, ctx)) }
     }
 
-    struct DevBuf { ptr: *mut c_void, bytes: usize, dev: i32 }
-    unsafe impl Send for DevBuf {}
-    unsafe impl Sync for DevBuf {}
-    impl DevBuf {
-        fn alloc(dev: i32, bytes: usize) -> Result<Self, String> {
-            let b = bytes.max(64);
-            let mut ptr = std::ptr::null_mut();
-            unsafe {
-                ck(v100_sm70_set_device(dev), "nc_vis_dev")?;
-                ck(v100_sm70_malloc(&mut ptr, b), "nc_vis_malloc")?;
-            }
-            Ok(Self { ptr, bytes: b, dev })
-        }
-        fn upload(dev: i32, data: &[u8], st: *mut c_void) -> Result<Self, String> {
-            let buf = Self::alloc(dev, data.len())?;
-            unsafe {
-                ck(v100_sm70_memcpy_h2d(buf.ptr, data.as_ptr() as *const c_void, data.len(), st), "nc_vis_h2d")?;
-                ck(v100_sm70_stream_sync(st), "nc_vis_h2d_sync")?;
-            }
-            Ok(buf)
-        }
-    }
-    impl Drop for DevBuf {
-        fn drop(&mut self) {
-            if !self.ptr.is_null() {
-                unsafe {
-                    let _ = v100_sm70_set_device(self.dev);
-                    let _ = v100_sm70_free(self.ptr);
-                }
-                self.ptr = std::ptr::null_mut();
-            }
-        }
-    }
-
-    struct PinnedBuf { ptr: *mut c_void, bytes: usize }
-    unsafe impl Send for PinnedBuf {}
-    unsafe impl Sync for PinnedBuf {}
-    impl PinnedBuf {
-        fn from_bytes(data: &[u8]) -> Result<Self, String> {
-            let b = data.len().max(64);
-            let mut ptr = std::ptr::null_mut();
-            unsafe {
-                ck(v100_sm70_mg_host_alloc_pinned(&mut ptr, b), "nc_vis_pinned")?;
-                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
-            }
-            Ok(Self { ptr, bytes: data.len() })
-        }
-    }
-    impl Drop for PinnedBuf {
-        fn drop(&mut self) {
-            if !self.ptr.is_null() {
-                unsafe { let _ = v100_sm70_mg_host_free_pinned(self.ptr); }
-                self.ptr = std::ptr::null_mut();
-            }
-        }
-    }
-
-    enum BufStore {
-        Gpu(DevBuf),
-        Host(PinnedBuf),
-    }
-    impl BufStore {
-        fn create(dev: i32, data: &[u8], stream_mode: bool, st: *mut c_void) -> Result<Self, String> {
-            if stream_mode {
-                Ok(BufStore::Host(PinnedBuf::from_bytes(data)?))
-            } else {
-                Ok(BufStore::Gpu(DevBuf::upload(dev, data, st)?))
-            }
-        }
-        fn bytes(&self) -> usize {
-            match self {
-                BufStore::Gpu(d) => d.bytes,
-                BufStore::Host(h) => h.bytes,
-            }
-        }
-        fn ptr_on_gpu(&self, stage: &DevBuf, st: *mut c_void) -> Result<*const c_void, String> {
-            match self {
-                BufStore::Gpu(d) => Ok(d.ptr as *const c_void),
-                BufStore::Host(h) => {
-                    if h.bytes > stage.bytes {
-                        return Err(format!("nc vision stage overflow: {} > {}", h.bytes, stage.bytes));
-                    }
-                    unsafe {
-                        ck(v100_sm70_memcpy_h2d(stage.ptr, h.ptr as *const c_void, h.bytes, st), "nc_stage_h2d")?;
-                    }
-                    Ok(stage.ptr as *const c_void)
-                }
-            }
-        }
-    }
-
-    struct StreamWrap { raw: *mut c_void, dev: i32 }
-    unsafe impl Send for StreamWrap {}
-    unsafe impl Sync for StreamWrap {}
-    impl Drop for StreamWrap {
-        fn drop(&mut self) {
-            if !self.raw.is_null() {
-                unsafe {
-                    let _ = v100_sm70_set_device(self.dev);
-                    let _ = v100_sm70_stream_destroy(self.raw);
-                }
-            }
-        }
-    }
+    use crate::vision_runtime::convert_tensor_bytes_to_f16;
+    use crate::vision_runtime::cuda_buf::{BufStore, DevBuf, StreamWrap};
 
     struct NcVisLayer {
         attn_norm: BufStore,
@@ -454,42 +303,8 @@ mod cuda_impl {
     ) -> Result<BufStore, String> {
         let info = idx.get(name)?;
         let raw = idx.read_raw_u8(name)?;
-        let expected_bytes = expected_elems.checked_mul(2).ok_or_else(|| format!("nc vision size overflow for {}", name))?;
-        let dt = format!("{:?}", info.dtype).to_ascii_uppercase();
-        let bytes = match dt.as_str() {
-            "BF16" => {
-                if raw.len() % 2 != 0 {
-                    return Err(format!("unaligned BF16 bytes {} for {}", raw.len(), name));
-                }
-                let mut out = Vec::with_capacity(raw.len());
-                for c in raw.chunks_exact(2) {
-                    let b = u16::from_le_bytes([c[0], c[1]]);
-                    out.extend_from_slice(&bf16_to_f16_bits(b).to_le_bytes());
-                }
-                out
-            }
-            "F16" => {
-                if raw.len() % 2 != 0 {
-                    return Err(format!("unaligned F16 bytes {} for {}", raw.len(), name));
-                }
-                raw
-            }
-            "F32" => {
-                if raw.len() % 4 != 0 {
-                    return Err(format!("unaligned F32 bytes {} for {}", raw.len(), name));
-                }
-                let mut out = Vec::with_capacity(raw.len() / 2);
-                for c in raw.chunks_exact(4) {
-                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
-                }
-                out
-            }
-            other => return Err(format!("unsupported nc vision dtype {} for {}", other, name)),
-        };
-        if bytes.len() != expected_bytes {
-            return Err(format!("nc vision tensor {} byte mismatch: got {}, expected {} ({} elems)", name, bytes.len(), expected_bytes, expected_elems));
-        }
+        let dt = format!("{:?}", info.dtype);
+        let bytes = convert_tensor_bytes_to_f16(raw, &dt, expected_elems, name)?;
         BufStore::create(dev, &bytes, stream_mode, st)
     }
 
@@ -534,13 +349,8 @@ mod cuda_impl {
                 NemoVisionMode::Auto => free_b < 5_500 * 1024 * 1024,
                 NemoVisionMode::Off => return Ok(None),
             };
-            let mut raw_st = std::ptr::null_mut();
-            unsafe {
-                ck(v100_sm70_set_device(dev_id), "nc_vis_set_dev")?;
-                ck(v100_sm70_stream_create(&mut raw_st), "nc_vis_stream")?;
-            }
-            let stream = StreamWrap { raw: raw_st, dev: dev_id };
-            let st = stream.raw;
+            let stream = StreamWrap::create(dev_id)?;
+            let st = stream.raw();
 
             let patch_conv = load_bf16_as_f16_store(idx, dev_id, "vision_encoder.patch_conv.weight", NC_VIS_H * NC_VIS_PATCH_DIM, stream_mode, st)?;
             let ln_pre = load_bf16_as_f16_store(idx, dev_id, "vision_encoder.ln_pre.weight", NC_VIS_H, stream_mode, st)?;
@@ -635,7 +445,7 @@ mod cuda_impl {
 
         fn forward_locked(g: &NemoVisionInner, pre: &NcPreprocessedImage) -> Result<NemoEncodedImage, String> {
             let dev = g.dev_id;
-            let st = g.stream.raw;
+            let st = g.stream.raw();
             let gh = pre.grid_h;
             let gw = pre.grid_w;
             let s = gh * gw;
@@ -655,9 +465,9 @@ mod cuda_impl {
             let pc_w = g.patch_conv.ptr_on_gpu(&d_stage_w, st)?;
             let ln_w = g.ln_pre.ptr_on_gpu(&d_stage_n, st)?;
             unsafe {
-                ck(v100_sm70_vis_gemm_f16_to_f32(d_px.ptr, pc_w, d_h_f32.ptr as *mut f32, s as i32, NC_VIS_H as i32, NC_VIS_PATCH_DIM as i32, 0, st), "nc_patch_conv")?;
-                ck(v100_sm70_vis_rmsnorm_f32_to_f16(d_h_f32.ptr as *const f32, ln_w, d_h_f16.ptr, s as i32, NC_VIS_H as i32, NC_VIS_EPS, st), "nc_ln_pre")?;
-                ck(v100_sm70_vis_f16_to_f32(d_h_f16.ptr, d_h_f32.ptr as *mut f32, (s * NC_VIS_H) as i64, st), "nc_ln_f32")?;
+                ck(v100_sm70_vis_gemm_f16_to_f32(d_px.ptr(), pc_w, d_h_f32.ptr() as *mut f32, s as i32, NC_VIS_H as i32, NC_VIS_PATCH_DIM as i32, 0, st), "nc_patch_conv")?;
+                ck(v100_sm70_vis_rmsnorm_f32_to_f16(d_h_f32.ptr() as *const f32, ln_w, d_h_f16.ptr(), s as i32, NC_VIS_H as i32, NC_VIS_EPS, st), "nc_ln_pre")?;
+                ck(v100_sm70_vis_f16_to_f32(d_h_f16.ptr(), d_h_f32.ptr() as *mut f32, (s * NC_VIS_H) as i64, st), "nc_ln_f32")?;
             }
             drop(d_px);
 
@@ -679,29 +489,29 @@ mod cuda_impl {
 
             for lyr in &g.layers {
                 let nw = lyr.attn_norm.ptr_on_gpu(&d_stage_n, st)?;
-                unsafe { ck(v100_sm70_vis_rmsnorm_f32_to_f16(d_h_f32.ptr as *const f32, nw, d_h_f16.ptr, s as i32, NC_VIS_H as i32, NC_VIS_EPS, st), "nc_anorm")?; }
+                unsafe { ck(v100_sm70_vis_rmsnorm_f32_to_f16(d_h_f32.ptr() as *const f32, nw, d_h_f16.ptr(), s as i32, NC_VIS_H as i32, NC_VIS_EPS, st), "nc_anorm")?; }
                 let wq = lyr.wq.ptr_on_gpu(&d_stage_w, st)?;
-                unsafe { ck(v100_sm70_vis_gemm_f16(d_h_f16.ptr, wq, d_q.ptr, s as i32, NC_VIS_H as i32, NC_VIS_H as i32, 0, st), "nc_wq")?; }
+                unsafe { ck(v100_sm70_vis_gemm_f16(d_h_f16.ptr(), wq, d_q.ptr(), s as i32, NC_VIS_H as i32, NC_VIS_H as i32, 0, st), "nc_wq")?; }
                 let wk = lyr.wk.ptr_on_gpu(&d_stage_w, st)?;
-                unsafe { ck(v100_sm70_vis_gemm_f16(d_h_f16.ptr, wk, d_k.ptr, s as i32, NC_VIS_H as i32, NC_VIS_H as i32, 0, st), "nc_wk")?; }
+                unsafe { ck(v100_sm70_vis_gemm_f16(d_h_f16.ptr(), wk, d_k.ptr(), s as i32, NC_VIS_H as i32, NC_VIS_H as i32, 0, st), "nc_wk")?; }
                 let wv = lyr.wv.ptr_on_gpu(&d_stage_w, st)?;
-                unsafe { ck(v100_sm70_vis_gemm_f16(d_h_f16.ptr, wv, d_v.ptr, s as i32, NC_VIS_H as i32, NC_VIS_H as i32, 0, st), "nc_wv")?; }
+                unsafe { ck(v100_sm70_vis_gemm_f16(d_h_f16.ptr(), wv, d_v.ptr(), s as i32, NC_VIS_H as i32, NC_VIS_H as i32, 0, st), "nc_wv")?; }
                 unsafe {
-                    ck(v100_sm70_vis_rope2d_f16(d_q.ptr, d_k.ptr, d_cos.ptr as *const f32, d_sin.ptr as *const f32, s as i32, NC_VIS_HEADS as i32, NC_VIS_HD as i32, 1, st), "nc_rope")?;
-                    ck(v100_sm70_vis_varlen_attn_f16(d_q.ptr, d_k.ptr, d_v.ptr, d_ao.ptr, d_cu.ptr as *const i32, 1, s as i32, NC_VIS_HEADS as i32, NC_VIS_HD as i32, scale, st), "nc_attn")?;
+                    ck(v100_sm70_vis_rope2d_f16(d_q.ptr(), d_k.ptr(), d_cos.ptr() as *const f32, d_sin.ptr() as *const f32, s as i32, NC_VIS_HEADS as i32, NC_VIS_HD as i32, 1, st), "nc_rope")?;
+                    ck(v100_sm70_vis_varlen_attn_f16(d_q.ptr(), d_k.ptr(), d_v.ptr(), d_ao.ptr(), d_cu.ptr() as *const i32, 1, s as i32, NC_VIS_HEADS as i32, NC_VIS_HD as i32, scale, st), "nc_attn")?;
                 }
                 let wo = lyr.wo.ptr_on_gpu(&d_stage_w, st)?;
-                unsafe { ck(v100_sm70_vis_gemm_f16_to_f32(d_ao.ptr, wo, d_h_f32.ptr as *mut f32, s as i32, NC_VIS_H as i32, NC_VIS_H as i32, 1, st), "nc_wo")?; }
+                unsafe { ck(v100_sm70_vis_gemm_f16_to_f32(d_ao.ptr(), wo, d_h_f32.ptr() as *mut f32, s as i32, NC_VIS_H as i32, NC_VIS_H as i32, 1, st), "nc_wo")?; }
 
                 let fnw = lyr.ffn_norm.ptr_on_gpu(&d_stage_n, st)?;
-                unsafe { ck(v100_sm70_vis_rmsnorm_f32_to_f16(d_h_f32.ptr as *const f32, fnw, d_h_f16.ptr, s as i32, NC_VIS_H as i32, NC_VIS_EPS, st), "nc_fnorm")?; }
+                unsafe { ck(v100_sm70_vis_rmsnorm_f32_to_f16(d_h_f32.ptr() as *const f32, fnw, d_h_f16.ptr(), s as i32, NC_VIS_H as i32, NC_VIS_EPS, st), "nc_fnorm")?; }
                 let w1 = lyr.w1.ptr_on_gpu(&d_stage_w, st)?;
-                unsafe { ck(v100_sm70_vis_gemm_f16(d_h_f16.ptr, w1, d_g1.ptr, s as i32, NC_VIS_INTER as i32, NC_VIS_H as i32, 0, st), "nc_w1")?; }
+                unsafe { ck(v100_sm70_vis_gemm_f16(d_h_f16.ptr(), w1, d_g1.ptr(), s as i32, NC_VIS_INTER as i32, NC_VIS_H as i32, 0, st), "nc_w1")?; }
                 let w3 = lyr.w3.ptr_on_gpu(&d_stage_w, st)?;
-                unsafe { ck(v100_sm70_vis_gemm_f16(d_h_f16.ptr, w3, d_g3.ptr, s as i32, NC_VIS_INTER as i32, NC_VIS_H as i32, 0, st), "nc_w3")?; }
-                unsafe { ck(v100_sm70_vis_swiglu_f16(d_g1.ptr, d_g3.ptr, d_g1.ptr, (s * NC_VIS_INTER) as i64, st), "nc_swiglu")?; }
+                unsafe { ck(v100_sm70_vis_gemm_f16(d_h_f16.ptr(), w3, d_g3.ptr(), s as i32, NC_VIS_INTER as i32, NC_VIS_H as i32, 0, st), "nc_w3")?; }
+                unsafe { ck(v100_sm70_vis_swiglu_f16(d_g1.ptr(), d_g3.ptr(), d_g1.ptr(), (s * NC_VIS_INTER) as i64, st), "nc_swiglu")?; }
                 let w2 = lyr.w2.ptr_on_gpu(&d_stage_w, st)?;
-                unsafe { ck(v100_sm70_vis_gemm_f16_to_f32(d_g1.ptr, w2, d_h_f32.ptr as *mut f32, s as i32, NC_VIS_H as i32, NC_VIS_INTER as i32, 1, st), "nc_w2")?; }
+                unsafe { ck(v100_sm70_vis_gemm_f16_to_f32(d_g1.ptr(), w2, d_h_f32.ptr() as *mut f32, s as i32, NC_VIS_H as i32, NC_VIS_INTER as i32, 1, st), "nc_w2")?; }
             }
             drop(d_q); drop(d_k); drop(d_v); drop(d_ao); drop(d_g1); drop(d_g3);
 
@@ -712,22 +522,22 @@ mod cuda_impl {
             let d_ad1 = DevBuf::alloc(dev, m_tok * NC_VIS_TEXT_H * 2)?;
             let d_out = DevBuf::alloc(dev, m_tok * NC_VIS_TEXT_H * 2)?;
             unsafe {
-                ck(v100_sm70_vis_rmsnorm_f32_to_f16(d_h_f32.ptr as *const f32, pmn, d_h_f16.ptr, s as i32, NC_VIS_H as i32, NC_VIS_EPS, st), "nc_pmn")?;
-                ck(v100_sm70_vis_patch_merge_2x2_f16(d_h_f16.ptr, d_merged.ptr, gh as i32, gw as i32, NC_VIS_H as i32, st), "nc_pmerge")?;
+                ck(v100_sm70_vis_rmsnorm_f32_to_f16(d_h_f32.ptr() as *const f32, pmn, d_h_f16.ptr(), s as i32, NC_VIS_H as i32, NC_VIS_EPS, st), "nc_pmn")?;
+                ck(v100_sm70_vis_patch_merge_2x2_f16(d_h_f16.ptr(), d_merged.ptr(), gh as i32, gw as i32, NC_VIS_H as i32, st), "nc_pmerge")?;
             }
             let pmw = g.patch_merger.ptr_on_gpu(&d_stage_w, st)?;
-            unsafe { ck(v100_sm70_vis_gemm_f16(d_merged.ptr, pmw, d_mproj.ptr, m_tok as i32, NC_VIS_H as i32, NC_VIS_MERGED_IN as i32, 0, st), "nc_pm_gemm")?; }
+            unsafe { ck(v100_sm70_vis_gemm_f16(d_merged.ptr(), pmw, d_mproj.ptr(), m_tok as i32, NC_VIS_H as i32, NC_VIS_MERGED_IN as i32, 0, st), "nc_pm_gemm")?; }
             let win = g.adapter_w_in.ptr_on_gpu(&d_stage_w, st)?;
             unsafe {
-                ck(v100_sm70_vis_gemm_f16(d_mproj.ptr, win, d_ad1.ptr, m_tok as i32, NC_VIS_TEXT_H as i32, NC_VIS_H as i32, 0, st), "nc_win")?;
-                ck(v100_sm70_vis_gelu_f16(d_ad1.ptr, (m_tok * NC_VIS_TEXT_H) as i64, 1, st), "nc_gelu")?;
+                ck(v100_sm70_vis_gemm_f16(d_mproj.ptr(), win, d_ad1.ptr(), m_tok as i32, NC_VIS_TEXT_H as i32, NC_VIS_H as i32, 0, st), "nc_win")?;
+                ck(v100_sm70_vis_gelu_f16(d_ad1.ptr(), (m_tok * NC_VIS_TEXT_H) as i64, 1, st), "nc_gelu")?;
             }
             let wout = g.adapter_w_out.ptr_on_gpu(&d_stage_w, st)?;
-            unsafe { ck(v100_sm70_vis_gemm_f16(d_ad1.ptr, wout, d_out.ptr, m_tok as i32, NC_VIS_TEXT_H as i32, NC_VIS_TEXT_H as i32, 0, st), "nc_wout")?; }
+            unsafe { ck(v100_sm70_vis_gemm_f16(d_ad1.ptr(), wout, d_out.ptr(), m_tok as i32, NC_VIS_TEXT_H as i32, NC_VIS_TEXT_H as i32, 0, st), "nc_wout")?; }
 
             let mut embeds_f16 = vec![0u16; m_tok * NC_VIS_TEXT_H];
             unsafe {
-                ck(v100_sm70_memcpy_d2h(embeds_f16.as_mut_ptr() as *mut c_void, d_out.ptr, embeds_f16.len() * 2, st), "nc_vis_d2h")?;
+                ck(v100_sm70_memcpy_d2h(embeds_f16.as_mut_ptr() as *mut c_void, d_out.ptr(), embeds_f16.len() * 2, st), "nc_vis_d2h")?;
                 ck(v100_sm70_stream_sync(st), "nc_vis_sync")?;
             }
             Ok(NemoEncodedImage {

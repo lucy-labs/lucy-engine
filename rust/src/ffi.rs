@@ -40,70 +40,13 @@ pub struct V100RelaxCfg {
 }
 
 #[cfg(feature = "cuda")]
-#[link(name = "v100_sm70")]
-extern "C" {
-    pub fn v100_sm70_quant_linear_f16(
-        x_f16: *const c_void, w_packed: *const c_void, scales_f16: *const c_void,
-        zeros_packed: *const c_void, y_f16: *mut c_void,
-        m: i32, n: i32, k: i32, quant_type: V100Quant,
-        lut_override: *const V100GemmLutEntry, cuda_stream: *mut c_void,
-    ) -> V100Status;
-
-    pub fn v100_sm70_moe_grouped_linear_f16(
-        x_f16: *const c_void, w_experts_packed: *const c_void, scales_f16: *const c_void,
-        expert_ids: *const i32, expert_weights: *const f32, y_f16: *mut c_void,
-        num_tokens: i32, top_k: i32, n: i32, k: i32, quant_type: V100Quant,
-        cuda_stream: *mut c_void,
-    ) -> V100Status;
-
-    pub fn v100_sm70_fused_rmsnorm_rope_f16(
-        x_f16: *const c_void, norm_weight_f16: *const c_void, positions: *const i32,
-        out_f16: *mut c_void, num_tokens: i32, hidden_size: i32, head_dim: i32,
-        eps: f32, rope_theta: f32, cuda_stream: *mut c_void,
-    ) -> V100Status;
-
-    pub fn v100_sm70_attention_step_f16(
-        q_f16: *const c_void, k_cache: *const c_void, v_cache: *const c_void,
-        seq_lens: *const i32, out_f16: *mut c_void,
-        batch_size: i32, max_seq_len: i32, num_heads: i32, num_kv_heads: i32,
-        head_dim: i32, is_fp8_kv: i32, kv_scale: f32, cuda_stream: *mut c_void,
-    ) -> V100Status;
-
-    pub fn v100_sm70_gdn_linear_attn_step_f16(
-        q_f16: *const c_void, k_f16: *const c_void, v_f16: *const c_void,
-        decay_f32: *const f32, beta_f32: *const f32, state_f32: *mut f32, out_f16: *mut c_void,
-        batch_size: i32, num_heads: i32, head_dim: i32, cuda_stream: *mut c_void,
-    ) -> V100Status;
-
-    pub fn v100_sm70_nvlink_allreduce_f16(
-        local_buf_f16: *mut c_void, peer_bufs_f16: *mut *mut c_void,
-        peer_flags: *mut *mut u32, step_seq: u32, num_elems: i32,
-        rank: i32, world_size: i32, cuda_stream: *mut c_void,
-    ) -> V100Status;
-
-    pub fn v100_sm70_relaxed_verify_topk(
-        draft_tokens: *const i32, target_topk_ids: *const i32, target_topk_logits: *const f32,
-        accepted_tokens: *mut i32, accepted_counts: *mut i32,
-        batch_size: i32, k_spec: i32, cfg: V100RelaxCfg, cuda_stream: *mut c_void,
-    ) -> V100Status;
-
-    pub fn v100_sm70_dequant_fp16_block(
-        w_packed: *const c_void, scales_f16: *const c_void, zeros_packed: *const c_void,
-        w_f16_out: *mut c_void, n: i32, k: i32, quant_type: V100Quant, cuda_stream: *mut c_void,
-    ) -> V100Status;
-
-    pub fn v100_sm70_flash_prefill_causal_f16(
-        q_f16: *const c_void, k_f16: *const c_void, v_f16: *const c_void, out_f16: *mut c_void,
-        batch_size: i32, seq_len: i32, num_heads: i32, num_kv_heads: i32,
-        head_dim: i32, cuda_stream: *mut c_void,
-    ) -> V100Status;
-
-    pub fn v100_sm70_gdn_chunk_prefill_f16(
-        q_f16: *const c_void, k_f16: *const c_void, v_f16: *const c_void,
-        decay_f32: *const f32, beta_f32: *const f32, state_f32: *mut f32, out_f16: *mut c_void,
-        batch_size: i32, seq_len: i32, num_heads: i32, head_dim: i32, cuda_stream: *mut c_void,
-    ) -> V100Status;
-}
+pub use crate::cuda_ffi::{
+    v100_sm70_attention_step_f16, v100_sm70_dequant_fp16_block,
+    v100_sm70_flash_prefill_causal_f16, v100_sm70_fused_rmsnorm_rope_f16,
+    v100_sm70_gdn_chunk_prefill_f16, v100_sm70_gdn_linear_attn_step_f16,
+    v100_sm70_moe_grouped_linear_f16, v100_sm70_nvlink_allreduce_f16,
+    v100_sm70_quant_linear_f16, v100_sm70_relaxed_verify_topk,
+};
 
 
 pub struct CpuReferenceBackend;

@@ -19,55 +19,8 @@ pub fn run_q27_e2e_generate(_model_dir: &str, _max_new_tokens: usize) -> Result<
 }
 
 #[cfg(feature = "cuda")]
-extern "C" {
-    fn v100_sm70_set_device(device_id: i32) -> i32;
-    fn v100_sm70_malloc(dev_ptr: *mut *mut c_void, bytes: usize) -> i32;
-    fn v100_sm70_free(dev_ptr: *mut c_void) -> i32;
-    fn v100_sm70_memcpy_h2d(dst_dev: *mut c_void, src_host: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
-    fn v100_sm70_memcpy_d2h(dst_host: *mut c_void, src_dev: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
-    fn v100_sm70_stream_create(out_stream: *mut *mut c_void) -> i32;
-    fn v100_sm70_stream_sync(stream: *mut c_void) -> i32;
-    fn v100_sm70_stream_destroy(stream: *mut c_void) -> i32;
-    fn v100_sm70_fp8_linear_f16(
-        x: *const c_void, w_fp8: *const u8, w_scale: f32, y: *mut c_void,
-        m: i32, n: i32, k: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_nvfp4_f8scale_gemv_f16(
-        x: *const c_void, w_u8: *const u8, w_scale_f8: *const u8, w_scale_2: f32,
-        y: *mut c_void, m: i32, n: i32, k: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_swiglu_f16(
-        gate: *const c_void, up: *const c_void, out: *mut c_void, num_elems: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_fused_residual_rmsnorm_plus1_f16(
-        hidden: *mut c_void, delta: *const c_void, weight: *const c_void, out: *mut c_void,
-        num_tokens: i32, hidden_size: i32, eps: f32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_gdn_conv1d_silu_step_f16(
-        qkv_in: *const c_void, conv_state: *mut c_void, conv_w: *const c_void, qkv_out: *mut c_void,
-        channels: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_gdn_ab_step_f16(
-        x: *const c_void, w_a: *const c_void, w_b: *const c_void, a_log: *const f32, dt_bias: *const f32,
-        decay_exp_out: *mut f32, beta_out: *mut f32, num_v_heads: i32, hidden_size: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_gdn_delta_rule_gated_norm_step_f16(
-        qkv_out: *const c_void, z_buf: *const c_void, decay_exp_buf: *const f32, beta_buf: *const f32,
-        norm_w: *const c_void, state_f32: *mut f32, out_f16: *mut c_void,
-        num_k_heads: i32, num_v_heads: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_qwen35_gqa_prep_kv_step_f16(
-        q_proj_out: *const c_void, k_proj_out: *const c_void, v_proj_out: *const c_void,
-        q_norm_w: *const c_void, k_norm_w: *const c_void, q_out: *mut c_void, gate_out: *mut c_void,
-        k_cache: *mut c_void, v_cache: *mut c_void, pos: i32, num_q_heads: i32, num_kv_heads: i32,
-        head_dim: i32, rotary_dim: i32, rope_theta: f32, eps: f32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_qwen35_gqa_decode_gated_f16(
-        q_in: *const c_void, gate_in: *const c_void, k_cache: *const c_void, v_cache: *const c_void,
-        attn_out: *mut c_void, seq_len: i32, num_q_heads: i32, num_kv_heads: i32,
-        head_dim: i32, scale: f32, stream: *mut c_void,
-    ) -> i32;
-}
+#[allow(unused_imports)]
+use crate::cuda_ffi::*;
 
 #[cfg(feature = "cuda")]
 fn f32_to_f16_u16(f: f32) -> u16 {

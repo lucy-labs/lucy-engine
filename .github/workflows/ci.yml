@@ -20,8 +20,11 @@ jobs:
       - name: Check shell scripts syntax
         run: bash -n build.sh cuda/build_arch.sh
 
-      - name: Check Python benchmark tools syntax
-        run: python3 -m py_compile benchmarks/lucy_bench.py benchmarks/render_charts.py
+      - name: Check Python benchmark & ABI tools syntax
+        run: python3 -m py_compile benchmarks/lucy_bench.py benchmarks/render_charts.py tools/check_abi_parity.py
+
+      - name: Verify CUDA <-> Rust ABI parity (single FFI)
+        run: python3 tools/check_abi_parity.py --strict-single-ffi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

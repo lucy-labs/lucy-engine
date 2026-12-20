@@ -21,80 +21,8 @@ pub fn run_q27_tp4_batch_bench(_model_dir: &str, _dp2: bool) -> Result<(), Strin
 }
 
 #[cfg(feature = "cuda")]
-extern "C" {
-    fn v100_sm70_set_device(device_id: i32) -> i32;
-    fn v100_sm70_enable_peer_access(dev_a: i32, dev_b: i32) -> i32;
-    fn v100_sm70_malloc(dev_ptr: *mut *mut c_void, bytes: usize) -> i32;
-    fn v100_sm70_free(dev_ptr: *mut c_void) -> i32;
-    fn v100_sm70_memcpy_h2d(dst_dev: *mut c_void, src_host: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
-    fn v100_sm70_memcpy_d2h(dst_host: *mut c_void, src_dev: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
-    fn v100_sm70_stream_create(out_stream: *mut *mut c_void) -> i32;
-    fn v100_sm70_stream_sync(stream: *mut c_void) -> i32;
-    fn v100_sm70_stream_destroy(stream: *mut c_void) -> i32;
-    fn v100_sm70_fp8_batch_linear_f16(
-        x: *const c_void, w_fp8: *const u8, w_scale: f32, scratch: *mut c_void, y: *mut c_void,
-        m: i32, n: i32, k: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_nvfp4_f8scale_batch_linear_f16(
-        x: *const c_void, w_u8: *const u8, w_s8: *const u8, w_s2: f32, scratch: *mut c_void, y: *mut c_void,
-        m: i32, n: i32, k: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_swiglu_f16(
-        gate: *const c_void, up: *const c_void, out: *mut c_void, num_elems: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_fused_residual_rmsnorm_plus1_f16(
-        hidden: *mut c_void, delta: *const c_void, weight: *const c_void, out: *mut c_void,
-        num_tokens: i32, hidden_size: i32, eps: f32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_gdn_conv1d_silu_batch_f16(
-        qkv_in: *const c_void, conv_state: *mut c_void, conv_w: *const c_void, qkv_out: *mut c_void,
-        b: i32, c: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_gdn_ab_batch_f16(
-        x: *const c_void, w_a: *const c_void, w_b: *const c_void, a_log: *const f32, dt_bias: *const f32,
-        dec: *mut f32, beta: *mut f32, b: i32, nvh: i32, h: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_gdn_delta_rule_gated_norm_batch_f16(
-        qkv_out: *const c_void, z_buf: *const c_void, dec: *const f32, beta: *const f32,
-        norm_w: *const c_void, state_f32: *mut f32, out_f16: *mut c_void,
-        b: i32, nkh: i32, nvh: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_qwen35_gqa_prep_kv_batch_f16(
-        qp: *const c_void, kp: *const c_void, vp: *const c_void, qn: *const c_void, kn: *const c_void,
-        qo: *mut c_void, go: *mut c_void, kc: *mut c_void, vc: *mut c_void,
-        b: i32, max_seq: i32, pos: i32, nqh: i32, nkvh: i32, hd: i32, rdim: i32, theta: f32, eps: f32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_qwen35_gqa_decode_gated_batch_f16(
-        q: *const c_void, g: *const c_void, kc: *const c_void, vc: *const c_void, out: *mut c_void,
-        b: i32, max_seq: i32, seq_len: i32, nqh: i32, nkvh: i32, hd: i32, scale: f32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_nvlink_allreduce_ll8b_f16(
-        local_buf_f16: *mut c_void, local_inbox_ll8b: *mut u64, peer_inboxes_ll8b: *mut *mut u64,
-        step_seq: u32, num_elems: i32, rank: i32, world_size: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_gdn_conv1d_silu_prefill_f16(
-        qkv_in: *const c_void, conv_state: *mut c_void, conv_w: *const c_void, qkv_out: *mut c_void,
-        s: i32, c: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_gdn_delta_rule_prefill_smem64k_f16(
-        qkv_out: *const c_void, z_buf: *const c_void, dec: *const f32, beta: *const f32,
-        norm_w: *const c_void, state_f32: *mut f32, out_f16: *mut c_void,
-        s: i32, nkh: i32, nvh: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_qwen35_gqa_prefill_causal_gated_f16(
-        q: *const c_void, g: *const c_void, kc: *const c_void, vc: *const c_void, out: *mut c_void,
-        s: i32, pos_offset: i32, nqh: i32, nkvh: i32, hd: i32, scale: f32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_nvlink_allreduce_p2p128_f16(
-        local_src: *const c_void, local_dst: *mut c_void,
-        peer_s0: *const *mut c_void, peer_s1: *const *mut c_void,
-        local_flags: *mut u32, peer_flags: *const *mut u32, peer_done_flags: *const *mut u32,
-        step_seq: u32, num_elems: i32, rank: i32, world_size: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_argmax_batch_f16(
-        logits: *const c_void, b: i32, n: i32, out_ids: *mut i32, out_vals: *mut f32, stream: *mut c_void,
-    ) -> i32;
-}
+#[allow(unused_imports)]
+use crate::cuda_ffi::*;
 
 #[cfg(feature = "cuda")]
 fn f32_to_f16_u16(f: f32) -> u16 {

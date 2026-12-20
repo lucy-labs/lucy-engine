@@ -14,44 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[cfg(feature = "cuda")]
-extern "C" {
-    fn v100_sm70_set_device(device_id: i32) -> i32;
-    fn v100_sm70_device_sm_count(device_id: i32, out_sm_count: *mut i32) -> i32;
-    fn v100_sm70_malloc(dev_ptr: *mut *mut c_void, bytes: usize) -> i32;
-    fn v100_sm70_free(dev_ptr: *mut c_void) -> i32;
-    fn v100_sm70_memcpy_h2d(dst_dev: *mut c_void, src_host: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
-    fn v100_sm70_memcpy_d2h(dst_host: *mut c_void, src_dev: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
-    fn v100_sm70_stream_create(out_stream: *mut *mut c_void) -> i32;
-    fn v100_sm70_stream_sync(stream: *mut c_void) -> i32;
-    fn v100_sm70_stream_destroy(stream: *mut c_void) -> i32;
-    fn v100_sm70_fused_residual_rmsnorm_f16(
-        residual: *mut c_void, delta: *const c_void, norm_w: *const c_void, out: *mut c_void,
-        num_tokens: i32, hidden_size: i32, eps: f32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_fp8_linear_f16(
-        x: *const c_void, w_fp8: *const u8, w_scale: f32, y: *mut c_void,
-        m: i32, n: i32, k: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_nvfp4_f8scale_gemv_f16(
-        x: *const c_void, w_u8: *const u8, w_scale_f8: *const u8, w_scale_2: f32,
-        y: *mut c_void, m: i32, n: i32, k: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_fp8_batch_linear_f16(
-        x: *const c_void, w_fp8: *const u8, w_scale: f32, w_f16_scratch: *mut c_void,
-        y: *mut c_void, m: i32, n: i32, k: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_nvfp4_f8scale_batch_linear_f16(
-        x: *const c_void, w_u8: *const u8, w_scale_f8: *const u8, w_scale_2: f32,
-        w_f16_scratch: *mut c_void, y: *mut c_void, m: i32, n: i32, k: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_swiglu_f16(
-        gate: *const c_void, up: *const c_void, out: *mut c_void, num_elems: i32, stream: *mut c_void,
-    ) -> i32;
-    fn v100_sm70_graph_begin_capture(stream: *mut c_void) -> i32;
-    fn v100_sm70_graph_end_capture(stream: *mut c_void, out_graph: *mut *mut c_void) -> i32;
-    fn v100_sm70_graph_launch(graph: *mut c_void, stream: *mut c_void) -> i32;
-    fn v100_sm70_graph_destroy(graph: *mut c_void) -> i32;
-}
+#[allow(unused_imports)]
+use crate::cuda_ffi::*;
 
 #[cfg(not(feature = "cuda"))]
 pub fn run_q27_live_bench(_model_dir: &str) -> Result<(), String> {

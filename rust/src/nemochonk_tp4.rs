@@ -669,24 +669,10 @@ pub fn parse_gpu_ids4(spec: &str) -> Result<[i32; 4], String> {
     Ok([vals[0], vals[1], vals[2], vals[3]])
 }
 
-/// 공식 권장 `min_p` 필터: `p_i >= max_p * min_p`인 후보만 보존한다 (최소 1개 유지).
-pub fn apply_min_p_filter(cands: &[(i32, f32)], temperature: f32, min_p: f32) -> Vec<(i32, f32)> {
-    if cands.is_empty() || min_p <= 0.0 {
-        return cands.to_vec();
-    }
-    let t = if temperature > 1e-6 { temperature } else { 1.0 };
-    let max_l = cands.iter().filter(|x| !x.1.is_nan()).map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
-    if !max_l.is_finite() {
-        return cands.to_vec();
-    }
-    let thresh_delta = min_p.clamp(1e-9, 1.0).ln() * t;
-    let min_logit = max_l + thresh_delta;
-    let mut kept: Vec<(i32, f32)> = cands.iter().copied().filter(|x| !x.1.is_nan() && x.1 >= min_logit).collect();
-    if kept.is_empty() {
-        kept.push(cands[0]);
-    }
-    kept
-}
+pub use crate::sampling::{
+    apply_min_p_filter, min_p_top64_covers as nemochonk_min_p_top64_covers,
+    sample_from_top64_with_min_p,
+};
 
 /// 전체 어휘 FP32 로짓(`top_k == 0 || top_k > 64`)에 대해 `min_p` + `top_k` + `top_p`를 정확히 적용한다.
 pub fn sample_from_full_logits(
@@ -695,129 +681,13 @@ pub fn sample_from_full_logits(
     min_p: f32,
     rng_state: &mut u64,
 ) -> i32 {
-    use crate::serve_http::sample_from_candidates;
-    if full_logits.is_empty() {
-        return NEMOCHONK_EOS_ID;
-    }
-    let mut max_l = f32::NEG_INFINITY;
-    let mut best_id = 0i32;
-    for (i, &v) in full_logits.iter().enumerate() {
-        if !v.is_nan() && (v > max_l || (v == max_l && (i as i32) < best_id)) {
-            max_l = v;
-            best_id = i as i32;
-        }
-    }
-    if sampling.temperature <= 0.0 || !max_l.is_finite() {
-        return best_id;
-    }
-    let t = sampling.temperature.max(1e-6);
-    // min_p 컷오프를 먼저 적용해 불필요한 꼬리 토큰 정렬 비용을 절감 (수학적 동일)
-    let min_logit = if min_p > 0.0 {
-        max_l + min_p.clamp(1e-9, 1.0).ln() * t
-    } else {
-        f32::NEG_INFINITY
-    };
-    let mut cands: Vec<(i32, f32)> = Vec::new();
-    for (i, &v) in full_logits.iter().enumerate() {
-        if !v.is_nan() && v >= min_logit {
-            cands.push((i as i32, v));
-        }
-    }
-    if cands.is_empty() {
-        return best_id;
-    }
-    cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    if sampling.top_k > 0 && cands.len() > sampling.top_k {
-        cands.truncate(sampling.top_k);
-    }
-    sample_from_candidates(&cands, sampling, rng_state)
-}
-
-/// 각 랭크의 상위 64개 후보(`shards`)가 `min_p` 컷오프를 통과하는 전 어휘 토큰을 100% 누락 없이
-/// 포함하는지 결정론적으로 판정한다.
-/// - `Some(min_logit)`: 모든 랭크의 64번째(최소) 로짓이 엄격히 `< min_logit`이므로 전 어휘 D2H 생략 가능
-///   (`sample_from_full_logits`와 수학적·전 비트 동일 보장).
-/// - `None`: 극평탄 분포·동점 경계·`min_p <= 0` 등에서는 기존 전 어휘 D2H 경로로 안전 폴백.
-pub fn nemochonk_min_p_top64_covers(
-    shards: &[Vec<(i32, f32)>],
-    vocab_local: usize,
-    temperature: f32,
-    min_p: f32,
-) -> Option<f32> {
-    if shards.is_empty() || vocab_local == 0 {
-        return None;
-    }
-    if !(min_p > 0.0 && min_p.is_finite() && temperature > 0.0 && temperature.is_finite()) {
-        return None;
-    }
-    let mut max_l = f32::NEG_INFINITY;
-    for sh in shards {
-        for &(id, v) in sh {
-            if id < 0 || v.is_nan() {
-                return None;
-            }
-            if v > max_l {
-                max_l = v;
-            }
-        }
-    }
-    if !max_l.is_finite() {
-        return None;
-    }
-    let t = temperature.max(1e-6);
-    let min_logit = max_l + min_p.clamp(1e-9, 1.0).ln() * t;
-    if !min_logit.is_finite() {
-        return None;
-    }
-    let k_expected = vocab_local.min(64);
-    for sh in shards {
-        if sh.len() != k_expected {
-            return None;
-        }
-        if vocab_local > 64 {
-            let shard_min = sh.iter().map(|x| x.1).fold(f32::INFINITY, f32::min);
-            if !(shard_min < min_logit) {
-                return None;
-            }
-        }
-    }
-    Some(min_logit)
-}
-
-/// `nemochonk_min_p_top64_covers`가 `Some(min_logit)`을 반환한 256후보 집합에서
-/// `sample_from_full_logits`와 전 비트 동일한 후보 필터·정렬·샘플링을 수행한다.
-pub fn sample_from_top64_with_min_p(
-    shards: &[Vec<(i32, f32)>],
-    sampling: &SamplingParams,
-    min_logit: f32,
-    rng_state: &mut u64,
-) -> i32 {
-    use crate::serve_http::sample_from_candidates;
-    let mut best_id = 0i32;
-    let mut max_l = f32::NEG_INFINITY;
-    let mut cands: Vec<(i32, f32)> = Vec::with_capacity(64);
-    for sh in shards {
-        for &(id, v) in sh {
-            if id < 0 || v.is_nan() {
-                continue;
-            }
-            if v > max_l || (v == max_l && id < best_id) {
-                max_l = v;
-                best_id = id;
-            }
-            if v >= min_logit {
-                cands.push((id, v));
-            }
-        }
-    }
-    if cands.is_empty() {
-        return best_id;
-    }
-    cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    if sampling.top_k > 0 && cands.len() > sampling.top_k {
-        cands.truncate(sampling.top_k);
-    }
-    sample_from_candidates(&cands, sampling, rng_state)
+    crate::sampling::sample_from_full_logits_with_fallback(
+        full_logits,
+        sampling,
+        min_p,
+        NEMOCHONK_EOS_ID,
+        rng_state,
+    )
 }
 
 /// 취소 가능한 4-랭크 세대별 동기화 버스 (`Barrier` 대체 — 부분 실패·패닉 시 데드락 0% 보장).
@@ -965,104 +835,20 @@ impl CancellableSyncBus {
 mod cuda_impl {
     use super::*;
     use std::ffi::c_void;
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::io::Write;
     use std::thread::JoinHandle;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant};
     use crate::nemochonk_prep::ml5_ffi::*;
-    use crate::compat_api;
     use crate::nemochonk_prep::{NemoChonkConfig, NemoChonkWeightsIndex, NemoLayerKind};
     use crate::nemochonk_vision::{nemo_vision_mode_from_env, NemoVisionTower, NC_IMG_TOKEN_ID};
     use crate::serve_http::{json_escape, sample_from_candidates};
     use crate::tokenizer::TekkenTokenizer;
 
-    extern "C" {
-        fn v100_sm70_set_device(device_id: i32) -> i32;
-        fn v100_sm70_malloc(dev_ptr: *mut *mut c_void, bytes: usize) -> i32;
-        fn v100_sm70_free(dev_ptr: *mut c_void) -> i32;
-        fn v100_sm70_memcpy_h2d(dst_dev: *mut c_void, src_host: *const c_void, bytes: usize, st: *mut c_void) -> i32;
-        fn v100_sm70_memcpy_d2h(dst_host: *mut c_void, src_dev: *const c_void, bytes: usize, st: *mut c_void) -> i32;
-        fn v100_sm70_memset_zero(dst: *mut c_void, bytes: usize, st: *mut c_void) -> i32;
-        fn v100_sm70_enable_peer_access(dev_a: i32, dev_b: i32) -> i32;
-        fn v100_sm70_stream_create(out_stream: *mut *mut c_void) -> i32;
-        fn v100_sm70_stream_sync(st: *mut c_void) -> i32;
-        fn v100_sm70_stream_destroy(st: *mut c_void) -> i32;
-        fn v100_sm70_ds41_f16_gemm_tc_f16(x: *const c_void, w: *const c_void, y: *mut c_void, m: i32, n: i32, k: i32, st: *mut c_void) -> i32;
-        fn v100_sm70_ds41_f16_gemm_tc_f32out(x: *const c_void, w: *const c_void, y: *mut f32, m: i32, n: i32, k: i32, st: *mut c_void) -> i32;
-        fn v100_sm70_ds41_rmsnorm_f16(x: *const c_void, w_f16: *const c_void, out: *mut c_void, m: i32, d: i32, eps: f32, st: *mut c_void) -> i32;
-        fn v100_sm70_ds41_add_f16(a: *const c_void, b: *const c_void, out: *mut c_void, n: i64, st: *mut c_void) -> i32;
-        fn v100_sm70_ds41_memcpy_peer_async(dst_ptr: *mut c_void, dst_dev: i32, src_ptr: *const c_void, src_dev: i32, bytes: usize, st: *mut c_void) -> i32;
-        fn v100_sm70_ds41_fp4_pack_e8m0_f16(x: *const c_void, out_fp4: *mut u8, out_scale: *mut u8, m: i32, d: i32, st: *mut c_void) -> i32;
-        fn v100_sm70_ds41_csa2_indexer_score_f16(iq: *const c_void, iw: *const f32, ik_fp4: *const u8, ik_sc: *const u8, scores: *mut f32, m: i32, h_idx: i32, d_idx: i32, k_start: i32, k_count: i32, st: *mut c_void) -> i32;
-        fn v100_sm70_ds41_f16_gemv_f16(x: *const c_void, w_f16: *const c_void, y_f16: *mut c_void, m: i32, n: i32, k: i32, st: *mut c_void) -> i32;
-        fn v100_sm70_ds41_f16_gemv_f32out(x: *const c_void, w_f16: *const c_void, y_f32: *mut f32, m: i32, n: i32, k: i32, out_scale: f32, st: *mut c_void) -> i32;
-        fn v100_sm70_ds41_fp4_pack_e8m0_dynpos_f16(x: *const c_void, out_fp4_base: *mut u8, out_scale_base: *mut u8, d_pos: *const i32, m: i32, d: i32, max_seq: i32, st: *mut c_void) -> i32;
-        fn v100_sm70_ds41_nvlink_ll8b_ptx_allreduce_v2_dynseq_f16(
-            local_buf_f16: *mut c_void,
-            local_inbox_ll8b: *mut u64,
-            peer_inboxes_ll8b: *const *mut u64,
-            timeout_cnt: *mut u32,
-            d_base_seq: *const u32,
-            seq_offset: u32,
-            num_elems: i32,
-            max_h2_stride: i32,
-            rank: i32,
-            world_size: i32,
-            st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_q4_graph_begin_capture(st: *mut c_void) -> i32;
-        fn v100_sm70_q4_graph_end_instantiate(st: *mut c_void, out_exec: *mut *mut c_void) -> i32;
-        fn v100_sm70_q4_graph_launch(exec: *mut c_void, st: *mut c_void) -> i32;
-        fn v100_sm70_q4_graph_destroy(exec: *mut c_void) -> i32;
-        fn v100_sm70_mg_p2p_sys_barrier(
-            my_bar: *mut u32, peer_bars: *const *mut u32, timeout_cnt: *mut u32,
-            d_base_seq: *const u32, seq_off: u32, rank: i32, world_size: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_argmax_batch_f32(
-            logits_f32: *const f32, m: i32, n: i32,
-            out_ids: *mut i32, out_vals: *mut f32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_host_alloc_pinned(out_ptr: *mut *mut c_void, bytes: usize) -> i32;
-        fn v100_sm70_mg_host_free_pinned(ptr: *mut c_void) -> i32;
-        fn v100_sm70_mg_mem_info(dev_id: i32, free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
-        fn v100_sm70_mg_p2p_nvlink_ok(dev_a: i32, dev_b: i32) -> i32;
-        fn v100_sm70_ml5_gdp_conv3_silu_batch_f16(
-            proj_f16: *const c_void,
-            qw: *const c_void, qst_pool: *mut c_void, qout: *mut c_void,
-            kw: *const c_void, kst_pool: *mut c_void, kout: *mut c_void,
-            vw: *const c_void, vst_pool: *mut c_void, vout: *mut c_void,
-            beta_out: *mut c_void, decay_out: *mut c_void, gate_out: *mut c_void,
-            d_slot_ids: *const i32,
-            b: i32, n_heads: i32, max_slots: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_ml5_gdp_rank3_batch_f16(
-            q_f16: *const c_void, k_f16: *const c_void, v_f16: *const c_void,
-            beta_logits_f16: *const c_void, decay_f16: *const c_void,
-            a_log_f16: *const c_void, dt_bias_f16: *const c_void,
-            state_pool_f32: *mut f32, o_f16: *mut c_void,
-            d_slot_ids: *const i32,
-            b: i32, n_heads: i32, max_slots: i32, q_scale: f32, l2_eps: f32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_ml5_fp4_pack_e8m0_batch_f16(
-            x_f16: *const c_void, out_fp4_pool: *mut u8, out_scale_pool: *mut u8,
-            d_slot_ids: *const i32, d_positions: *const i32,
-            b: i32, d: i32, max_seq: i32, max_slots: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_ml5_mqa_nope_batch_f16(
-            q_f16: *const c_void, k_new_f16: *const c_void, v_new_f16: *const c_void,
-            k_cache_pool_f16: *mut c_void, v_cache_pool_f16: *mut c_void, out_f16: *mut c_void,
-            d_slot_ids: *const i32, d_positions: *const i32,
-            b: i32, max_seq: i32, max_slots: i32, n_q_heads: i32, head_dim: i32,
-            sm_scale: f32, skip_gt_kv: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_vis_scatter_rows_f16(
-            dst_f16: *mut c_void, src_f16: *const c_void, dst_rows: *const i32,
-            n_rows: i32, d: i32, st: *mut c_void,
-        ) -> i32;
-    }
+    #[allow(unused_imports)]
+    use crate::cuda_ffi::*;
 
     struct PinnedBuf {
         ptr: *mut c_void,
@@ -4253,7 +4039,7 @@ mod cuda_impl {
             bus.sync.step_barrier()?;
         }
         if rm.rank == 0 {
-            let (n_acc, bonus) = crate::muse_glimmer_tp4::verify_deterministic_draft_rejection(
+            let (n_acc, bonus) = crate::sampling::verify_deterministic_draft_rejection(
                 drafts, &cands_per_pos, sampling, min_p, NEMOCHONK_EOS_ID, rng,
             );
             *bus.mtp_verify_res.lock().unwrap_or_else(|e| e.into_inner()) = (n_acc, bonus);
@@ -5506,594 +5292,223 @@ mod cuda_impl {
         Ok(())
     }
 
-    struct ConnGuard(Arc<AtomicUsize>);
-    impl Drop for ConnGuard {
-        fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+    struct NemoTokenStream {
+        rx: std::sync::mpsc::Receiver<StreamEv>,
+        splitter: NemoThinkSplitter,
+    }
+
+    impl crate::serve_http::UnifiedTokenStream for NemoTokenStream {
+        fn next_events(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Vec<crate::serve_http::UnifiedStreamDelta>, crate::serve_http::StreamRecvErr> {
+            use crate::serve_http::{StreamRecvErr, UnifiedStreamDelta};
+            match self.rx.recv_timeout(timeout) {
+                Ok(StreamEv::Token { id, text }) => {
+                    let mut out = Vec::new();
+                    for ch in self.splitter.push_token(id, &text) {
+                        match ch {
+                            NemoSplitChunk::Reasoning(s) => {
+                                if !s.is_empty() {
+                                    out.push(UnifiedStreamDelta::Reasoning(s));
+                                }
+                            }
+                            NemoSplitChunk::Content(s) => {
+                                if !s.is_empty() {
+                                    out.push(UnifiedStreamDelta::Content(s));
+                                }
+                            }
+                        }
+                    }
+                    Ok(out)
+                }
+                Ok(StreamEv::Done {
+                    finish_reason,
+                    prompt_tokens,
+                    completion_tokens,
+                    spec_steps,
+                    spec_emitted_tokens,
+                    ..
+                }) => {
+                    let mut out = Vec::new();
+                    for ch in self.splitter.flush_pending() {
+                        match ch {
+                            NemoSplitChunk::Reasoning(s) => {
+                                if !s.is_empty() {
+                                    out.push(UnifiedStreamDelta::Reasoning(s));
+                                }
+                            }
+                            NemoSplitChunk::Content(s) => {
+                                if !s.is_empty() {
+                                    out.push(UnifiedStreamDelta::Content(s));
+                                }
+                            }
+                        }
+                    }
+                    out.push(UnifiedStreamDelta::Done {
+                        prompt_tokens,
+                        completion_tokens,
+                        finish_reason,
+                        spec_steps,
+                        spec_emitted_tokens,
+                    });
+                    Ok(out)
+                }
+                Ok(StreamEv::Error(e)) => Ok(vec![UnifiedStreamDelta::Error(e)]),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(StreamRecvErr::Timeout),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(StreamRecvErr::Disconnected),
+            }
+        }
+    }
+
+    struct NemoHttpBackend {
+        eng: Arc<NemoTp4Engine>,
+        model_name: String,
+    }
+
+    impl crate::serve_http::UnifiedHttpBackend for NemoHttpBackend {
+        fn model_name(&self) -> &str {
+            &self.model_name
+        }
+        fn max_seq(&self) -> usize {
+            self.eng.max_seq
+        }
+        fn has_vision(&self) -> bool {
+            self.eng.vision.is_some()
+        }
+        fn id_prefix(&self) -> &'static str {
+            "ml5"
+        }
+        fn thread_name(&self) -> &'static str {
+            "ml5-http"
+        }
+        fn is_healthy(&self) -> bool {
+            self.eng.is_healthy()
+        }
+        fn startup_banner(&self, bind_addr: &str) -> String {
+            format!(
+                "[NemoChonk-95B HTTP] http://{} 대기 중 (model={}, max_seq={})",
+                bind_addr, self.model_name, self.eng.max_seq
+            )
+        }
+        fn health_json(&self) -> String {
+            let pm = self.eng.prefix_metrics();
+            let (active_s, queued_r, total_r) = self.eng.batch_stats();
+            let (ma, mp, ms) = self.eng.mtp_stats();
+            format!(
+                r#"{{"status":"ok","engine":"lucy-nemochonk-95b-tp4","model":"{}","max_seq":{},"max_slots":{},"active_slots":{},"queued_requests":{},"total_requests":{},"vision":{},"vision_mode":"{}","mtp_enabled":{},"mtp_stats":{{"accepted":{},"proposed":{},"steps":{}}},"prefix_cache":{{"entries":{},"hits":{},"misses":{},"saved_tokens":{},"evictions":{},"used_bytes":{},"capacity_bytes":{}}}}}"#,
+                json_escape(&self.model_name),
+                self.eng.max_seq,
+                self.eng.max_slots,
+                active_s,
+                queued_r,
+                total_r,
+                self.eng.vision.is_some(),
+                self.eng.vision_mode_str(),
+                self.eng.has_mtp,
+                ma,
+                mp,
+                ms,
+                pm.entries,
+                pm.hits,
+                pm.misses,
+                pm.saved_tokens,
+                pm.evictions,
+                pm.used_bytes,
+                pm.capacity_bytes
+            )
+        }
+        fn start_chat_request(
+            &self,
+            openai_body: &str,
+        ) -> Result<crate::serve_http::UnifiedGenStart, (&'static str, String)> {
+            let req = parse_nemochonk_openai_request(openai_body, &self.model_name)
+                .map_err(|e| ("400 Bad Request", e))?;
+            let mut img_tokens: Vec<Vec<i32>> = Vec::with_capacity(req.images.len());
+            let mut img_hashes: Vec<u64> = Vec::with_capacity(req.images.len());
+            let mut vis_embeds: Vec<u16> = Vec::new();
+            if !req.images.is_empty() {
+                let vis = self.eng.vision.as_ref().ok_or_else(|| {
+                    (
+                        "400 Bad Request",
+                        "Mistral 5 Pixtral 비전 타워가 로드되지 않았습니다".to_string(),
+                    )
+                })?;
+                for src in &req.images {
+                    let enc = vis
+                        .encode_image_source(src)
+                        .map_err(|e| ("400 Bad Request", format!("이미지 인코딩 오류: {}", e)))?;
+                    img_tokens.push(enc.token_ids.clone());
+                    img_hashes.push(enc.hash);
+                    vis_embeds.extend_from_slice(&enc.embeds_f16);
+                }
+            }
+            let (ids, vis_spans) = if req.images.is_empty() {
+                (
+                    self.eng
+                        .tok
+                        .encode_nemochonk_chat(&req.messages, req.reasoning_effort.as_deref()),
+                    Vec::new(),
+                )
+            } else {
+                self.eng.tok.encode_nemochonk_chat_mm(
+                    &req.messages,
+                    &img_tokens,
+                    &img_hashes,
+                    req.reasoning_effort.as_deref(),
+                )
+            };
+            crate::vision_runtime::validate_vision_token_embed_parity(
+                &ids,
+                NC_IMG_TOKEN_ID,
+                vis_embeds.len(),
+                3072,
+            )
+            .map_err(|e| ("400 Bad Request", e))?;
+            if ids.is_empty() || ids.len() >= self.eng.max_seq {
+                return Err((
+                    "400 Bad Request",
+                    format!(
+                        "프롬프트 토큰 길이({})가 max_seq({}) 범위를 벗어납니다",
+                        ids.len(),
+                        self.eng.max_seq
+                    ),
+                ));
+            }
+            let prompt_tokens = ids.len();
+            let (rx, cancel) = self
+                .eng
+                .submit_mm(
+                    ids,
+                    Arc::new(vis_embeds),
+                    vis_spans,
+                    req.max_tokens,
+                    req.sampling,
+                    req.min_p,
+                    req.stop,
+                )
+                .map_err(|e| ("503 Service Unavailable", e))?;
+            Ok(crate::serve_http::UnifiedGenStart {
+                model: req.model,
+                stream: req.stream,
+                prompt_tokens,
+                rx: Box::new(NemoTokenStream {
+                    rx,
+                    splitter: NemoThinkSplitter::new(req.enable_thinking),
+                }),
+                cancel,
+            })
+        }
     }
 
     pub fn run_serve(model_dir: &str, gpu_spec: &str, bind_addr: &str, max_seq: usize, model_name: &str) -> Result<(), String> {
         let gpus = parse_gpu_ids4(gpu_spec)?;
         let eng = Arc::new(NemoTp4Engine::start(Path::new(model_dir), gpus, max_seq)?);
-        let listener = TcpListener::bind(bind_addr).map_err(|e| format!("바인드 실패 ({}): {}", bind_addr, e))?;
-        let req_seq = Arc::new(AtomicU64::new(1));
-        let active_conns = Arc::new(AtomicUsize::new(0));
-        let mname = Arc::new(model_name.to_string());
-        eprintln!("[NemoChonk-95B HTTP] http://{} 대기 중 (model={}, max_seq={})", bind_addr, model_name, max_seq);
-
-        for conn in listener.incoming() {
-            let mut stream = match conn {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let _ = stream.set_nodelay(true);
-            let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-            if prev >= MAX_HTTP_CONNS {
-                active_conns.fetch_sub(1, Ordering::AcqRel);
-                let _ = write_json(&mut stream, "503 Service Unavailable", "{\"error\":\"too many concurrent connections\"}");
-                continue;
-            }
-            let guard = ConnGuard(Arc::clone(&active_conns));
-            let eng_c = Arc::clone(&eng);
-            let seq_c = Arc::clone(&req_seq);
-            let mn_c = Arc::clone(&mname);
-            if let Err(e) = std::thread::Builder::new().name("ml5-http".into()).spawn(move || {
-                let _g = guard;
-                let _ = handle_http_conn(stream, &eng_c, &seq_c, &mn_c);
-            }) {
-                // guard는 실패한 클로저 Drop 시 정확히 1회 자동 감소됨
-                eprintln!("[WARN][NemoChonk HTTP] worker thread spawn failed: {}", e);
-            }
-        }
-        Ok(())
-    }
-
-    fn handle_http_conn(mut stream: TcpStream, eng: &NemoTp4Engine, req_seq: &AtomicU64, model_name: &str) -> std::io::Result<()> {
-        const MAX_HDR_BYTES: usize = 256 * 1024;
-        const MAX_HEADERS: usize = 128;
-        const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
-        stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-        stream.set_write_timeout(Some(Duration::from_secs(60))).ok();
-        let mut buf = Vec::with_capacity(8192);
-        let mut tmp = [0u8; 4096];
-        let mut header_end = None;
-        let hdr_deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let now = Instant::now();
-            if now >= hdr_deadline {
-                return write_json(&mut stream, "408 Request Timeout", "{\"error\":\"header read timeout\"}");
-            }
-            let rem_dur = hdr_deadline.saturating_duration_since(now).max(Duration::from_millis(1));
-            stream.set_read_timeout(Some(rem_dur)).ok();
-            let n = match stream.read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
-                    return write_json(&mut stream, "408 Request Timeout", "{\"error\":\"header read timeout\"}");
-                }
-                Err(_) => return Ok(()),
-            };
-            let scan_from = buf.len().saturating_sub(3);
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(rel) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
-                let pos = scan_from + rel;
-                if pos > MAX_HDR_BYTES {
-                    return write_json(&mut stream, "431 Request Header Fields Too Large", "{\"error\":\"header too large\"}");
-                }
-                header_end = Some(pos + 4);
-                break;
-            }
-            if buf.len() > MAX_HDR_BYTES {
-                return write_json(&mut stream, "431 Request Header Fields Too Large", "{\"error\":\"header too large\"}");
-            }
-        }
-        let hend = match header_end {
-            Some(p) => p,
-            None => return Ok(()),
-        };
-        let hdr = String::from_utf8_lossy(&buf[..hend - 4]).to_string();
-        let mut lines = hdr.split("\r\n");
-        let first = lines.next().unwrap_or("");
-        if first.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
-            return write_json(&mut stream, "400 Bad Request", "{\"error\":\"invalid bare CR/LF in request line\"}");
-        }
-        let mut parts = first.split_whitespace();
-        let method = parts.next().unwrap_or("");
-        let path = match parts.next() {
-            Some(p) if !p.is_empty() => p.split('?').next().unwrap_or(p),
-            _ => return write_json(&mut stream, "400 Bad Request", "{\"error\":\"missing request path\"}"),
-        };
-        let mut content_len: Option<usize> = None;
-        let mut has_te = false;
-        let mut accept_hdr: Option<String> = None;
-        let mut hdr_count = 0usize;
-        for l in lines {
-            if l.is_empty() { continue; }
-            if l.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
-                return write_json(&mut stream, "400 Bad Request", "{\"error\":\"invalid bare CR/LF in header\"}");
-            }
-            hdr_count += 1;
-            if hdr_count > MAX_HEADERS {
-                return write_json(&mut stream, "431 Request Header Fields Too Large", "{\"error\":\"too many headers\"}");
-            }
-            let (k, v) = match l.split_once(':') {
-                Some(kv) => kv,
-                None => return write_json(&mut stream, "400 Bad Request", "{\"error\":\"malformed header line\"}"),
-            };
-            let kt = k.trim();
-            if kt.is_empty() {
-                return write_json(&mut stream, "400 Bad Request", "{\"error\":\"empty header name\"}");
-            }
-            if kt.eq_ignore_ascii_case("content-length") {
-                match crate::serve_http::parse_strict_content_length_header(content_len, v) {
-                    Ok(parsed) => content_len = Some(parsed),
-                    Err(msg) => {
-                        let body = format!("{{\"error\":\"{}\"}}", msg);
-                        return write_json(&mut stream, "400 Bad Request", &body);
-                    }
-                }
-            } else if kt.eq_ignore_ascii_case("transfer-encoding") {
-                has_te = true;
-            } else if kt.eq_ignore_ascii_case("accept") {
-                accept_hdr = Some(v.trim().to_string());
-            }
-        }
-        if let Err((st, msg)) = crate::serve_http::validate_transfer_encoding(has_te, content_len.is_some()) {
-            let body = format!("{{\"error\":\"{}\"}}", msg);
-            return write_json(&mut stream, st, &body);
-        }
-        let clen = content_len.unwrap_or(0);
-        if clen > MAX_BODY_BYTES {
-            return write_json(&mut stream, "413 Payload Too Large", "{\"error\":\"body too large\"}");
-        }
-        let total_need = match hend.checked_add(clen) {
-            Some(t) => t,
-            None => return write_json(&mut stream, "413 Payload Too Large", "{\"error\":\"content-length overflow\"}"),
-        };
-        let body_deadline = Instant::now() + Duration::from_secs(60);
-        while buf.len() < total_need {
-            let now = Instant::now();
-            if now >= body_deadline {
-                return write_json(&mut stream, "408 Request Timeout", "{\"error\":\"body read timeout\"}");
-            }
-            let rem_dur = body_deadline.saturating_duration_since(now).max(Duration::from_millis(1));
-            stream.set_read_timeout(Some(rem_dur)).ok();
-            let rem = total_need - buf.len();
-            let take = rem.min(tmp.len());
-            let n = match stream.read(&mut tmp[..take]) {
-                Ok(0) => return write_json(&mut stream, "408 Request Timeout", "{\"error\":\"incomplete request body\"}"),
-                Ok(n) => n,
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
-                    return write_json(&mut stream, "408 Request Timeout", "{\"error\":\"body read timeout\"}");
-                }
-                Err(_) => return Ok(()),
-            };
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        let body = String::from_utf8_lossy(&buf[hend..total_need]).to_string();
-
-        if method == "OPTIONS" {
-            return compat_api::write_cors_preflight(&mut stream);
-        }
-        if method == "GET" && (path == "/ui" || (path == "/" && compat_api::wants_html(accept_hdr.as_deref()))) {
-            return compat_api::write_html_resp(&mut stream, compat_api::PLAYGROUND_HTML);
-        }
-        if method == "GET" && (path == "/health" || path == "/") {
-            if !eng.is_healthy() {
-                return write_json(&mut stream, "503 Service Unavailable", "{\"status\":\"unhealthy\"}");
-            }
-            let pm = eng.prefix_metrics();
-            let (active_s, queued_r, total_r) = eng.batch_stats();
-            let (ma, mp, ms) = eng.mtp_stats();
-            let js = format!(
-                "{{\"status\":\"ok\",\"engine\":\"lucy-nemochonk-95b-tp4\",\"model\":\"{}\",\"max_seq\":{},\"max_slots\":{},\"active_slots\":{},\"queued_requests\":{},\"total_requests\":{},\"vision\":{},\"vision_mode\":\"{}\",\"mtp_enabled\":{},\"mtp_stats\":{{\"accepted\":{},\"proposed\":{},\"steps\":{}}},\"prefix_cache\":{{\"entries\":{},\"hits\":{},\"misses\":{},\"saved_tokens\":{},\"evictions\":{},\"used_bytes\":{},\"capacity_bytes\":{}}}}}",
-                json_escape(model_name), eng.max_seq, eng.max_slots, active_s, queued_r, total_r,
-                eng.vision.is_some(), eng.vision_mode_str(), eng.has_mtp,
-                ma, mp, ms,
-                pm.entries, pm.hits, pm.misses, pm.saved_tokens, pm.evictions, pm.used_bytes, pm.capacity_bytes
-            );
-            return write_json(&mut stream, "200 OK", &js);
-        }
-        if method == "GET" && path == "/v1/models" {
-            let js = format!(
-                "{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"lucy-engine\",\"capabilities\":{{\"vision\":{}}}}}]}}",
-                json_escape(model_name), eng.vision.is_some()
-            );
-            return write_json(&mut stream, "200 OK", &js);
-        }
-        if method == "GET" && path == "/api/version" {
-            return compat_api::write_json_ok(&mut stream, compat_api::ollama_version_json());
-        }
-        if method == "GET" && path == "/api/tags" {
-            return compat_api::write_json_ok(&mut stream, &compat_api::ollama_tags_json(model_name, eng.vision.is_some()));
-        }
-        if method == "POST" && path == "/api/show" {
-            return compat_api::write_json_ok(&mut stream, &compat_api::ollama_show_json(model_name, eng.max_seq, eng.vision.is_some()));
-        }
-
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum ApiStyle { OpenAi, Anthropic, OllamaChat, OllamaGenerate }
-        let api_style = if method == "POST" && path == "/v1/chat/completions" {
-            Some(ApiStyle::OpenAi)
-        } else if method == "POST" && path == "/v1/messages" {
-            Some(ApiStyle::Anthropic)
-        } else if method == "POST" && path == "/api/chat" {
-            Some(ApiStyle::OllamaChat)
-        } else if method == "POST" && path == "/api/generate" {
-            Some(ApiStyle::OllamaGenerate)
-        } else {
-            None
-        };
-        if let Some(style) = api_style {
-            let eff_body = match style {
-                ApiStyle::OpenAi => body,
-                ApiStyle::Anthropic => match compat_api::anthropic_to_openai_json(&body, model_name) {
-                    Ok((oai, _, _)) => oai,
-                    Err(e) => return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))),
-                },
-                ApiStyle::OllamaChat => match compat_api::ollama_to_openai_json(&body, model_name, false) {
-                    Ok((oai, _, _)) => oai,
-                    Err(e) => return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))),
-                },
-                ApiStyle::OllamaGenerate => match compat_api::ollama_to_openai_json(&body, model_name, true) {
-                    Ok((oai, _, _)) => oai,
-                    Err(e) => return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))),
-                },
-            };
-            let req = match parse_nemochonk_openai_request(&eff_body, model_name) {
-                Ok(r) => r,
-                Err(e) => {
-                    let js = format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e));
-                    return write_json(&mut stream, "400 Bad Request", &js);
-                }
-            };
-            let mut img_tokens: Vec<Vec<i32>> = Vec::with_capacity(req.images.len());
-            let mut img_hashes: Vec<u64> = Vec::with_capacity(req.images.len());
-            let mut vis_embeds: Vec<u16> = Vec::new();
-            if !req.images.is_empty() {
-                let vis = match eng.vision.as_ref() {
-                    Some(v) => v,
-                    None => return write_json(&mut stream, "400 Bad Request", "{\"error\":{\"message\":\"Mistral 5 Pixtral 비전 타워가 로드되지 않았습니다\"}}"),
-                };
-                for src in &req.images {
-                    match vis.encode_image_source(src) {
-                        Ok(enc) => {
-                            img_tokens.push(enc.token_ids.clone());
-                            img_hashes.push(enc.hash);
-                            vis_embeds.extend_from_slice(&enc.embeds_f16);
-                        }
-                        Err(e) => return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"이미지 인코딩 오류: {}\"}}}}", json_escape(&e))),
-                    }
-                }
-            }
-            // [P1-05] 제어 토큰 인젝션 차단 안전 멀티모달 채팅 인코딩
-            let (ids, vis_spans) = if req.images.is_empty() {
-                (eng.tok.encode_nemochonk_chat(&req.messages, req.reasoning_effort.as_deref()), Vec::new())
-            } else {
-                eng.tok.encode_nemochonk_chat_mm(&req.messages, &img_tokens, &img_hashes, req.reasoning_effort.as_deref())
-            };
-            let n_img_toks = ids.iter().filter(|&&t| t == NC_IMG_TOKEN_ID).count();
-            if n_img_toks * 3072 != vis_embeds.len() {
-                let js = format!("{{\"error\":{{\"message\":\"이미지 토큰({})과 임베딩 행({}) 불일치\"}}}}", n_img_toks, vis_embeds.len() / 3072);
-                return write_json(&mut stream, "400 Bad Request", &js);
-            }
-            // [P2-11] 제출 전 문맥 길이 사전 검증 -> 400 Bad Request
-            if ids.is_empty() || ids.len() >= eng.max_seq {
-                let js = format!("{{\"error\":{{\"message\":\"프롬프트 토큰 길이({})가 max_seq({}) 범위를 벗어납니다\"}}}}", ids.len(), eng.max_seq);
-                return write_json(&mut stream, "400 Bad Request", &js);
-            }
-            let prompt_len_in = ids.len();
-            let (rx, cancelled) = match eng.submit_mm(ids, Arc::new(vis_embeds), vis_spans, req.max_tokens, req.sampling, req.min_p, req.stop) {
-                Ok(r) => r,
-                Err(e) => {
-                    let js = format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e));
-                    return write_json(&mut stream, "503 Service Unavailable", &js);
-                }
-            };
-            let seq_id = req_seq.fetch_add(1, Ordering::Relaxed);
-            let cid = if style == ApiStyle::Anthropic { format!("msg_ml5_{}", seq_id) } else { format!("chatcmpl-ml5-{}", seq_id) };
-            let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let mut splitter = NemoThinkSplitter::new(req.enable_thinking);
-            let token_timeout = Duration::from_secs(120);
-
-            let build_usage_json = |pt: usize, ct: usize, s_steps: usize, s_emit: usize| -> String {
-                if s_steps > 0 {
-                    format!(
-                        "{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"spec_steps\":{},\"spec_emitted_tokens\":{},\"spec_mean_accept\":{:.4}}}",
-                        pt, ct, pt + ct, s_steps, s_emit, (s_emit as f64) / (s_steps as f64)
-                    )
-                } else {
-                    format!(
-                        "{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}",
-                        pt, ct, pt + ct
-                    )
-                }
-            };
-
-            if req.stream {
-                match style {
-                    ApiStyle::OpenAi => {
-                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")?;
-                        let mut finish = "error";
-                        let mut ptoks = 0usize;
-                        let mut ctoks = 0usize;
-                        let mut s_steps = 0usize;
-                        let mut s_emit = 0usize;
-                        let mut got_done = false;
-                        loop {
-                            match rx.recv_timeout(token_timeout) {
-                                Ok(StreamEv::Token { id, text }) => {
-                                    for ch in splitter.push_token(id, &text) {
-                                        let delta = match ch {
-                                            NemoSplitChunk::Reasoning(s) => format!("{{\"reasoning_content\":\"{}\"}}", json_escape(&s)),
-                                            NemoSplitChunk::Content(s) => format!("{{\"content\":\"{}\"}}", json_escape(&s)),
-                                        };
-                                        let line = format!(
-                                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{},\"finish_reason\":null}}]}}\n\n",
-                                            cid, created, json_escape(&req.model), delta
-                                        );
-                                        if stream.write_all(line.as_bytes()).is_err() {
-                                            cancelled.store(true, Ordering::Release);
-                                            return Ok(());
-                                        }
-                                    }
-                                }
-                                Ok(StreamEv::Done { finish_reason, prompt_tokens, completion_tokens, spec_steps, spec_emitted_tokens, .. }) => {
-                                    finish = finish_reason;
-                                    ptoks = prompt_tokens;
-                                    ctoks = completion_tokens;
-                                    s_steps = spec_steps;
-                                    s_emit = spec_emitted_tokens;
-                                    got_done = true;
-                                    break;
-                                }
-                                Ok(StreamEv::Error(e)) => {
-                                    let err_ev = format!("data: {{\"error\":{{\"message\":\"{}\"}}}}\n\n", json_escape(&e));
-                                    let _ = stream.write_all(err_ev.as_bytes());
-                                    break;
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                    cancelled.store(true, Ordering::Release);
-                                    let _ = stream.write_all(b"data: {\"error\":{\"message\":\"inference timeout\"}}\n\n");
-                                    break;
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                    let _ = stream.write_all(b"data: {\"error\":{\"message\":\"worker stream disconnected\"}}\n\n");
-                                    break;
-                                }
-                            }
-                        }
-                        if got_done {
-                            for ch in splitter.flush_pending() {
-                                let delta = match ch {
-                                    NemoSplitChunk::Reasoning(s) => format!("{{\"reasoning_content\":\"{}\"}}", json_escape(&s)),
-                                    NemoSplitChunk::Content(s) => format!("{{\"content\":\"{}\"}}", json_escape(&s)),
-                                };
-                                let line = format!(
-                                    "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{},\"finish_reason\":null}}]}}\n\n",
-                                    cid, created, json_escape(&req.model), delta
-                                );
-                                let _ = stream.write_all(line.as_bytes());
-                            }
-                        }
-                        let usage_js = build_usage_json(ptoks, ctoks, s_steps, s_emit);
-                        let end_line = format!(
-                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}],\"usage\":{}}}\n\ndata: [DONE]\n\n",
-                            cid, created, json_escape(&req.model), finish, usage_js
-                        );
-                        let _ = stream.write_all(end_line.as_bytes());
-                        return Ok(());
-                    }
-                    ApiStyle::Anthropic => {
-                        let mut aw = compat_api::AnthropicSseWriter::new();
-                        if aw.write_headers_and_start(&mut stream, &cid, &req.model, prompt_len_in).is_err() {
-                            cancelled.store(true, Ordering::Release);
-                            return Ok(());
-                        }
-                        let mut finish = "end_turn";
-                        let mut ctoks = 0usize;
-                        let mut got_done = false;
-                        loop {
-                            match rx.recv_timeout(token_timeout) {
-                                Ok(StreamEv::Token { id, text }) => {
-                                    for ch in splitter.push_token(id, &text) {
-                                        let r = match ch {
-                                            NemoSplitChunk::Reasoning(s) => aw.write_thinking(&mut stream, &s),
-                                            NemoSplitChunk::Content(s) => aw.write_text(&mut stream, &s),
-                                        };
-                                        if r.is_err() {
-                                            cancelled.store(true, Ordering::Release);
-                                            return Ok(());
-                                        }
-                                    }
-                                }
-                                Ok(StreamEv::Done { finish_reason, completion_tokens, .. }) => {
-                                    finish = finish_reason;
-                                    ctoks = completion_tokens;
-                                    got_done = true;
-                                    break;
-                                }
-                                Ok(StreamEv::Error(e)) => {
-                                    cancelled.store(true, Ordering::Release);
-                                    let _ = aw.write_error(&mut stream, &e);
-                                    return Ok(());
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                    cancelled.store(true, Ordering::Release);
-                                    let _ = aw.write_error(&mut stream, "inference timeout");
-                                    return Ok(());
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                    cancelled.store(true, Ordering::Release);
-                                    break;
-                                }
-                            }
-                        }
-                        if got_done {
-                            for ch in splitter.flush_pending() {
-                                match ch {
-                                    NemoSplitChunk::Reasoning(s) => { let _ = aw.write_thinking(&mut stream, &s); }
-                                    NemoSplitChunk::Content(s) => { let _ = aw.write_text(&mut stream, &s); }
-                                }
-                            }
-                            let _ = aw.finish(&mut stream, finish, ctoks);
-                        } else {
-                            let _ = aw.write_error(&mut stream, "worker stream terminated without completion");
-                        }
-                        return Ok(());
-                    }
-                    ApiStyle::OllamaChat | ApiStyle::OllamaGenerate => {
-                        let is_gen = style == ApiStyle::OllamaGenerate;
-                        if compat_api::write_ollama_ndjson_headers(&mut stream).is_err() {
-                            cancelled.store(true, Ordering::Release);
-                            return Ok(());
-                        }
-                        let mut ptoks = prompt_len_in;
-                        let mut ctoks = 0usize;
-                        let mut got_done = false;
-                        loop {
-                            match rx.recv_timeout(token_timeout) {
-                                Ok(StreamEv::Token { id, text }) => {
-                                    for ch in splitter.push_token(id, &text) {
-                                        let line = match ch {
-                                            NemoSplitChunk::Reasoning(s) => compat_api::format_ollama_chunk(&req.model, is_gen, "", &s, false, 0, 0),
-                                            NemoSplitChunk::Content(s) => compat_api::format_ollama_chunk(&req.model, is_gen, &s, "", false, 0, 0),
-                                        };
-                                        if stream.write_all(line.as_bytes()).is_err() {
-                                            cancelled.store(true, Ordering::Release);
-                                            return Ok(());
-                                        }
-                                        let _ = stream.flush();
-                                    }
-                                }
-                                Ok(StreamEv::Done { prompt_tokens, completion_tokens, .. }) => {
-                                    ptoks = prompt_tokens;
-                                    ctoks = completion_tokens;
-                                    got_done = true;
-                                    break;
-                                }
-                                Ok(StreamEv::Error(e)) => {
-                                    cancelled.store(true, Ordering::Release);
-                                    let eline = compat_api::format_ollama_error(&e);
-                                    let _ = stream.write_all(eline.as_bytes());
-                                    let _ = stream.flush();
-                                    return Ok(());
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                    cancelled.store(true, Ordering::Release);
-                                    let eline = compat_api::format_ollama_error("inference timeout");
-                                    let _ = stream.write_all(eline.as_bytes());
-                                    let _ = stream.flush();
-                                    return Ok(());
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                    cancelled.store(true, Ordering::Release);
-                                    break;
-                                }
-                            }
-                        }
-                        if got_done {
-                            for ch in splitter.flush_pending() {
-                                let line = match ch {
-                                    NemoSplitChunk::Reasoning(s) => compat_api::format_ollama_chunk(&req.model, is_gen, "", &s, false, 0, 0),
-                                    NemoSplitChunk::Content(s) => compat_api::format_ollama_chunk(&req.model, is_gen, &s, "", false, 0, 0),
-                                };
-                                let _ = stream.write_all(line.as_bytes());
-                            }
-                            let fin = compat_api::format_ollama_chunk(&req.model, is_gen, "", "", true, ptoks, ctoks);
-                            let _ = stream.write_all(fin.as_bytes());
-                            let _ = stream.flush();
-                        } else {
-                            let eline = compat_api::format_ollama_error("worker stream terminated without completion");
-                            let _ = stream.write_all(eline.as_bytes());
-                            let _ = stream.flush();
-                        }
-                        return Ok(());
-                    }
-                }
-            } else {
-                let mut reasoning = String::new();
-                let mut content = String::new();
-                let mut finish = "error";
-                let mut ptoks = 0usize;
-                let mut ctoks = 0usize;
-                let mut s_steps = 0usize;
-                let mut s_emit = 0usize;
-                let mut got_done = false;
-                loop {
-                    match rx.recv_timeout(token_timeout) {
-                        Ok(StreamEv::Token { id, text }) => {
-                            for ch in splitter.push_token(id, &text) {
-                                match ch {
-                                    NemoSplitChunk::Reasoning(s) => reasoning.push_str(&s),
-                                    NemoSplitChunk::Content(s) => content.push_str(&s),
-                                }
-                            }
-                        }
-                        Ok(StreamEv::Done { finish_reason, prompt_tokens, completion_tokens, spec_steps, spec_emitted_tokens, .. }) => {
-                            finish = finish_reason;
-                            ptoks = prompt_tokens;
-                            ctoks = completion_tokens;
-                            s_steps = spec_steps;
-                            s_emit = spec_emitted_tokens;
-                            got_done = true;
-                            break;
-                        }
-                        Ok(StreamEv::Error(e)) => {
-                            let js = format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e));
-                            return write_json(&mut stream, "500 Internal Server Error", &js);
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            cancelled.store(true, Ordering::Release);
-                            return write_json(&mut stream, "504 Gateway Timeout", "{\"error\":{\"message\":\"inference timeout\"}}");
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-                if !got_done {
-                    return write_json(&mut stream, "500 Internal Server Error", "{\"error\":{\"message\":\"worker stream terminated without completion\"}}");
-                }
-                for ch in splitter.flush_pending() {
-                    match ch {
-                        NemoSplitChunk::Reasoning(s) => reasoning.push_str(&s),
-                        NemoSplitChunk::Content(s) => content.push_str(&s),
-                    }
-                }
-                return match style {
-                    ApiStyle::OpenAi => {
-                        let rc_field = if reasoning.is_empty() {
-                            String::new()
-                        } else {
-                            format!(",\"reasoning_content\":\"{}\"", json_escape(&reasoning))
-                        };
-                        let usage_js = build_usage_json(ptoks, ctoks, s_steps, s_emit);
-                        let js = format!(
-                            "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{}}},\"finish_reason\":\"{}\"}}],\"usage\":{}}}",
-                            cid, created, json_escape(&req.model), json_escape(&content), rc_field, finish, usage_js
-                        );
-                        write_json(&mut stream, "200 OK", &js)
-                    }
-                    ApiStyle::Anthropic => {
-                        let js = compat_api::format_anthropic_nonstream(&cid, &req.model, &reasoning, &content, finish, ptoks, ctoks);
-                        write_json(&mut stream, "200 OK", &js)
-                    }
-                    ApiStyle::OllamaChat | ApiStyle::OllamaGenerate => {
-                        let js = compat_api::format_ollama_chunk(&req.model, style == ApiStyle::OllamaGenerate, &content, &reasoning, true, ptoks, ctoks);
-                        write_json(&mut stream, "200 OK", js.trim_end())
-                    }
-                };
-            }
-        }
-        write_json(&mut stream, "404 Not Found", "{\"error\":\"not found\"}")
-    }
-
-    fn write_json(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
-        let resp = format!(
-            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            status, body.len(), body
-        );
-        stream.write_all(resp.as_bytes())
+        let backend: Arc<dyn crate::serve_http::UnifiedHttpBackend> = Arc::new(NemoHttpBackend {
+            eng,
+            model_name: model_name.to_string(),
+        });
+        crate::serve_http::serve_unified_http(bind_addr, backend, MAX_HTTP_CONNS)
     }
 }
 
@@ -6687,14 +6102,14 @@ mod tests {
         assert!(MAX_QUEUE_DEPTH >= 128);
         let sp = crate::serve_http::SamplingParams { temperature: 0.7, top_p: 0.95, top_k: 0, seed: 7 };
         let cands = vec![(100, 3.0f32), (200, 2.2f32), (300, 1.0f32), (400, 0.2f32)];
-        let exact = crate::muse_glimmer_tp4::build_filtered_probs(&cands, &sp, 0.0);
+        let exact = crate::sampling::build_filtered_probs(&cands, &sp, 0.0);
         let drafts = [200i32];
         let cands_per_pos = vec![cands.clone(), cands.clone()];
         let mut counts = [0usize; 4];
         let n = 40_000usize;
         let mut rng = 0xCAFE_BABE_1234_5678u64;
         for _ in 0..n {
-            let (na, bonus) = crate::muse_glimmer_tp4::verify_deterministic_draft_rejection(
+            let (na, bonus) = crate::sampling::verify_deterministic_draft_rejection(
                 &drafts, &cands_per_pos, &sp, 0.0, NEMOCHONK_EOS_ID, &mut rng,
             );
             let tok0 = if na >= 1 { drafts[0] } else { bonus };

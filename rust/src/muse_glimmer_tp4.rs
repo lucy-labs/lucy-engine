@@ -3,9 +3,11 @@
 //! V100 (sm_70, NVLink P2P + CUDA Graph + WMMA, TP1/TP2/TP4) 및 P100 (sm_60, 네이티브 HFMA2, TP2/TP4) 공용 엔진.
 
 #[cfg(feature = "cuda")]
-use crate::nemochonk_tp4::{
-    nemochonk_min_p_top64_covers, sample_from_full_logits,
-    sample_from_top64_with_min_p, verify_greedy_mtp_draft, CancellableSyncBus, NemoStopMatcher,
+use crate::nemochonk_tp4::{verify_greedy_mtp_draft, CancellableSyncBus, NemoStopMatcher};
+#[cfg(feature = "cuda")]
+use crate::sampling::{
+    min_p_top64_covers as nemochonk_min_p_top64_covers, sample_from_full_logits,
+    sample_from_top64_with_min_p,
 };
 use crate::muse_glimmer_vision::{MG_IMAGE_END_ID, MG_IMAGE_PATCH_ID, MG_IMAGE_START_ID};
 use crate::nemochonk_tp4::NemoPrefixMetrics;
@@ -196,219 +198,10 @@ pub fn sum_f16_slices_into(srcs: &[&[u16]], dst: &mut [u16], start: usize, end: 
     }
 }
 
-#[inline]
-fn mg_next_f32_01(rng: &mut u64) -> f32 {
-    (((crate::serve_http::splitmix64(rng) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))) as f32
-}
-
-/// Build normalized filtered target distribution `(token_id, prob)` matching `serve_http::build_candidate_dist`.
-pub fn build_filtered_probs(
-    cands: &[(i32, f32)],
-    sampling: &crate::serve_http::SamplingParams,
-    min_p: f32,
-) -> Vec<(i32, f32)> {
-    let mut v: Vec<(i32, f32)> = cands
-        .iter()
-        .copied()
-        .filter(|&(id, val)| id >= 0 && val.is_finite())
-        .collect();
-    if v.is_empty() {
-        return Vec::new();
-    }
-    v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    if sampling.is_greedy() {
-        return vec![(v[0].0, 1.0f32)];
-    }
-    if min_p > 0.0 && min_p.is_finite() {
-        let temp = sampling.temperature.max(1e-5);
-        let min_logit = v[0].1 + temp * min_p.ln();
-        let mut kept = 1usize;
-        while kept < v.len() && v[kept].1 >= min_logit {
-            kept += 1;
-        }
-        v.truncate(kept);
-    }
-    crate::serve_http::build_candidate_dist(&v, sampling)
-}
-
-fn sample_from_prob_slice(probs: &[(i32, f32)], fallback: i32, rng: &mut u64) -> i32 {
-    let mut total = 0.0f64;
-    let mut last_pos_id = None;
-    for &(id, p) in probs {
-        if p > 0.0 && p.is_finite() {
-            total += p as f64;
-            last_pos_id = Some(id);
-        }
-    }
-    if !(total > 0.0) || !total.is_finite() {
-        return probs.first().map(|&(id, _)| id).unwrap_or(fallback);
-    }
-    let target = (mg_next_f32_01(rng) as f64) * total;
-    let mut acc = 0.0f64;
-    for &(id, p) in probs {
-        if !(p > 0.0 && p.is_finite()) {
-            continue;
-        }
-        acc += p as f64;
-        if target < acc {
-            return id;
-        }
-    }
-    last_pos_id.unwrap_or(fallback)
-}
-
-/// Exact mathematically lossless `top_k == 0, min_p == 0, top_p < 1.0` probability builder
-/// using per-rank Top-64 candidates and GPU FP64 `sum_exp` (4 B/row D2H instead of 808 KB/row).
-/// Returns `Some(probs)` ONLY when the guaranteed-complete prefix (`val > floor_logit`) covers `top_p`,
-/// otherwise returns `None` to trigger exact full-vocab D2H fallback.
-pub fn try_exact_top64_probs_from_sum_exp(
-    rank_cands: &[Vec<(i32, f32)>],
-    rank_sum_exp: &[f32],
-    sampling: &crate::serve_http::SamplingParams,
-) -> Option<Vec<(i32, f32)>> {
-    if sampling.is_greedy() || sampling.top_k != 0 {
-        return None;
-    }
-    let top_p = sampling.top_p.clamp(0.0, 1.0) as f64;
-    if top_p >= 1.0 {
-        return None;
-    }
-    let tp = rank_cands.len();
-    if tp == 0 || rank_sum_exp.len() != tp {
-        return None;
-    }
-    let temp = (sampling.temperature.max(1e-5)) as f64;
-    let mut rank_max = vec![f32::NEG_INFINITY; tp];
-    let mut floor_logit = f32::NEG_INFINITY;
-    let mut merged: Vec<(i32, f32)> = Vec::with_capacity(tp * 64);
-    for r in 0..tp {
-        let se = rank_sum_exp[r];
-        if !(se > 0.0) || !se.is_finite() {
-            return None;
-        }
-        let mut rmax = f32::NEG_INFINITY;
-        let mut rmin = f32::INFINITY;
-        let mut fin_cnt = 0usize;
-        for &(id, val) in &rank_cands[r] {
-            if id >= 0 && val.is_finite() {
-                if val > rmax { rmax = val; }
-                if val < rmin { rmin = val; }
-                fin_cnt += 1;
-                merged.push((id, val));
-            }
-        }
-        if fin_cnt == 0 || !rmax.is_finite() {
-            return None;
-        }
-        rank_max[r] = rmax;
-        if fin_cnt >= 64 && rmin > floor_logit {
-            floor_logit = rmin;
-        }
-    }
-    let m_global = rank_max.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    if !m_global.is_finite() {
-        return None;
-    }
-    let mut z_total = 0.0f64;
-    for r in 0..tp {
-        let scale = (((rank_max[r] as f64) - (m_global as f64)) / temp).exp();
-        z_total += (rank_sum_exp[r] as f64) * scale;
-    }
-    if !(z_total > 0.0) || !z_total.is_finite() {
-        return None;
-    }
-    merged.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut kept: Vec<(i32, f64)> = Vec::with_capacity(merged.len().min(64));
-    let mut cum = 0.0f64;
-    for &(id, val) in &merged {
-        if floor_logit.is_finite() && val <= floor_logit {
-            return None;
-        }
-        let p = (((val as f64) - (m_global as f64)) / temp).exp() / z_total;
-        kept.push((id, p));
-        cum += p;
-        if (cum - top_p).abs() <= 1e-4 {
-            return None;
-        }
-        if cum > top_p {
-            let sum_k: f64 = kept.iter().map(|&(_, x)| x).sum();
-            if !(sum_k > 0.0) || !sum_k.is_finite() {
-                return None;
-            }
-            return Some(kept.into_iter().map(|(tid, x)| (tid, (x / sum_k) as f32)).collect());
-        }
-    }
-    if !floor_logit.is_finite() && !kept.is_empty() {
-        let sum_k: f64 = kept.iter().map(|&(_, x)| x).sum();
-        if sum_k > 0.0 && sum_k.is_finite() {
-            return Some(kept.into_iter().map(|(tid, x)| (tid, (x / sum_k) as f32)).collect());
-        }
-    }
-    None
-}
-
-/// Exact mathematically lossless rejection sampling from precomputed target probability slices.
-pub fn verify_deterministic_draft_rejection_from_probs(
-    drafts: &[i32],
-    probs_per_pos: &[Vec<(i32, f32)>],
-    fallback_tok: i32,
-    rng: &mut u64,
-) -> (usize, i32) {
-    let k = drafts.len();
-    for i in 0..k {
-        let probs = &probs_per_pos[i];
-        if probs.is_empty() {
-            return (i, fallback_tok);
-        }
-        let total_p: f64 = probs
-            .iter()
-            .filter(|&&(_, p)| p > 0.0 && p.is_finite())
-            .map(|&(_, p)| p as f64)
-            .sum();
-        let d = drafts[i];
-        let p_d_raw = probs
-            .iter()
-            .find(|&&(id, _)| id == d)
-            .map(|&(_, p)| if p > 0.0 && p.is_finite() { p as f64 } else { 0.0 })
-            .unwrap_or(0.0);
-        let p_d = if total_p > 0.0 { (p_d_raw / total_p).clamp(0.0, 1.0) } else { 0.0 };
-        let u = mg_next_f32_01(rng) as f64;
-        if u < p_d {
-            continue;
-        }
-        let residual: Vec<(i32, f32)> = probs
-            .iter()
-            .copied()
-            .filter(|&(id, p)| id != d && p > 0.0 && p.is_finite())
-            .collect();
-        let bonus = if residual.is_empty() {
-            probs[0].0
-        } else {
-            sample_from_prob_slice(&residual, probs[0].0, rng)
-        };
-        return (i, bonus);
-    }
-    let bonus = sample_from_prob_slice(&probs_per_pos[k], fallback_tok, rng);
-    (k, bonus)
-}
-
-/// Exact mathematically lossless rejection sampling for deterministic draft proposals (q(d_i) = 1).
-/// Accepts `drafts[i]` with probability `p_i(drafts[i]) / sum(p_i)`; on first rejection samples bonus
-/// from residual `p_i(x | x != drafts[i])`; if all drafts accepted, samples bonus from `p_{K}`.
-pub fn verify_deterministic_draft_rejection(
-    drafts: &[i32],
-    cands_per_pos: &[Vec<(i32, f32)>],
-    sampling: &crate::serve_http::SamplingParams,
-    min_p: f32,
-    fallback_tok: i32,
-    rng: &mut u64,
-) -> (usize, i32) {
-    let probs_per_pos: Vec<Vec<(i32, f32)>> = cands_per_pos
-        .iter()
-        .map(|c| build_filtered_probs(c, sampling, min_p))
-        .collect();
-    verify_deterministic_draft_rejection_from_probs(drafts, &probs_per_pos, fallback_tok, rng)
-}
+pub use crate::sampling::{
+    build_filtered_probs, sample_from_prob_slice, try_exact_top64_probs_from_sum_exp,
+    verify_deterministic_draft_rejection, verify_deterministic_draft_rejection_from_probs,
+};
 
 #[inline]
 pub fn mg_is_global_layer(il: usize) -> bool {
@@ -1415,7 +1208,6 @@ pub fn parse_muse_openai_request(body: &str, default_model: &str) -> Result<Muse
 #[cfg(feature = "cuda")]
 mod cuda_rt {
     use super::*;
-    use crate::compat_api;
     use crate::muse_glimmer_vision::{muse_vision_mode_from_env, MuseVisionTower};
     use crate::safetensors::{SafetensorsIndex, TensorMeta};
     use crate::serve_http::SamplingParams;
@@ -1423,155 +1215,14 @@ mod cuda_rt {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::fs::File;
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::io::Read;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant};
 
-    extern "C" {
-        fn v100_sm70_set_device(device_id: i32) -> i32;
-        fn v100_sm70_malloc(dev_ptr: *mut *mut c_void, bytes: usize) -> i32;
-        fn v100_sm70_free(dev_ptr: *mut c_void) -> i32;
-        fn v100_sm70_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize, st: *mut c_void) -> i32;
-        fn v100_sm70_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize, st: *mut c_void) -> i32;
-        fn v100_sm70_stream_create(out_st: *mut *mut c_void) -> i32;
-        fn v100_sm70_stream_sync(st: *mut c_void) -> i32;
-        fn v100_sm70_stream_destroy(st: *mut c_void) -> i32;
-        fn v100_sm70_enable_peer_access(src_dev: i32, dst_dev: i32) -> i32;
-        fn v100_sm70_ds41_memcpy_peer_async(dst: *mut c_void, dst_dev: i32, src: *const c_void, src_dev: i32, bytes: usize, st: *mut c_void) -> i32;
-        fn v100_sm70_ds41_add_f16(a: *const c_void, b: *const c_void, out: *mut c_void, n: i64, st: *mut c_void) -> i32;
-        fn v100_sm70_ml5_p2p_allreduce4_f16(p0: *const c_void, p1: *const c_void, p2: *const c_void, p3: *const c_void, dst: *mut c_void, n: i64, st: *mut c_void) -> i32;
-        fn v100_sm70_ml5_memcpy_d2d(dst: *mut c_void, src: *const c_void, bytes: usize, st: *mut c_void) -> i32;
-        fn v100_sm70_ml5_argmax_f32(logits: *const f32, n: i32, out_id: *mut i32, out_val: *mut f32, st: *mut c_void) -> i32;
-        fn v100_sm70_ml5_topk16_f32(logits: *const f32, n: i32, out_ids: *mut i32, out_vals: *mut f32, st: *mut c_void) -> i32;
-        fn v100_sm70_ml5_topk64_f32(logits: *const f32, n: i32, k_out: i32, out_ids: *mut i32, out_vals: *mut f32, st: *mut c_void) -> i32;
-        fn v100_sm70_f16_linear_f32_out(x: *const c_void, w: *const c_void, y: *mut f32, m: i32, n: i32, k: i32, st: *mut c_void) -> i32;
-        fn v100_sm70_dflash2_f16_to_f32(src: *const c_void, dst: *mut f32, n: i32, st: *mut c_void) -> i32;
-        fn v100_sm70_dflash2_rmsnorm_f32_to_f16(src: *const f32, w: *const c_void, dst: *mut c_void, b: i32, h: i32, eps: f32, st: *mut c_void) -> i32;
-        fn v100_sm70_dflash2_dyn_conv_f32_to_f16(x: *const c_void, dyn_p: *const f32, base: *const c_void, out: *mut c_void, b: i32, h: i32, gs: i32, dyn_stride: i32, dyn_off: i32, st: *mut c_void) -> i32;
-        fn v100_sm70_dflash2_qk_norm_rope_f16(qk: *mut c_void, nw: *const c_void, b: i32, nh: i32, hd: i32, pos_start: i32, theta: f32, eps: f32, st: *mut c_void) -> i32;
-        fn v100_sm70_ds41_nvlink_ll8b_ptx_allreduce_v2_dynseq_f16(
-            local_buf_f16: *mut c_void, local_inbox_ll8b: *mut u64, peer_inboxes_ll8b: *const *mut u64,
-            timeout_cnt: *mut u32, d_base_seq: *const u32, seq_offset: u32,
-            num_elems: i32, max_h2_stride: i32, rank: i32, world_size: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_ml5_ll8b_argmax4_f32(
-            local_ids: *const i32, local_vals: *const f32, out_global_ids: *mut i32,
-            local_inbox_ll8b: *mut u64, peer_inboxes_ll8b: *const *mut u64, timeout_cnt: *mut u32,
-            d_base_seq: *const u32, seq_offset: u32, n_rows: i32, vocab_offset: i32, fallback_id: i32,
-            max_h2_stride: i32, rank: i32, world_size: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_q4_graph_begin_capture(st: *mut c_void) -> i32;
-        fn v100_sm70_q4_graph_end_instantiate(st: *mut c_void, out_exec: *mut *mut c_void) -> i32;
-        fn v100_sm70_q4_graph_launch(exec: *mut c_void, st: *mut c_void) -> i32;
-        fn v100_sm70_q4_graph_destroy(exec: *mut c_void) -> i32;
-
-        // Muse-Glimmer 전용 SM70/SM60 ABI
-        fn v100_sm70_mg_fq4_linear_f16(
-            x_f16: *const c_void, qw: *const u32, wmeta_h2: *const c_void,
-            y_f16: *mut c_void, ws_f16: *mut c_void, ws_bytes: usize,
-            m: i32, n: i32, k: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_fq4_lmhead_f32(
-            x_f16: *const c_void, qw: *const u32, wmeta_h2: *const c_void,
-            y_f32: *mut f32, m: i32, n: i32, k: i32,
-            out_scale: f32, softcap: f32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_fq4_lmhead_ws_f32(
-            x_f16: *const c_void, qw: *const u32, wmeta_h2: *const c_void,
-            y_f32: *mut f32, ws_f16: *mut c_void, ws_bytes: usize,
-            m: i32, n: i32, k: i32,
-            out_scale: f32, softcap: f32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_fq4_embed_lookup_f16(
-            d_tok_ids: *const i32, qw: *const u32, wmeta_h2: *const c_void,
-            out_raw_f16: *mut c_void, out_normed_f16: *mut c_void,
-            m: i32, vocab_size: i32, h: i32, eps: f32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_rmsnorm_f32_to_f16(
-            x_f32: *const f32, w_f16: *const c_void, y_f16: *mut c_void,
-            m: i32, h: i32, eps: f32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_post_norm_add_f16_to_f32(
-            branch_f16: *const c_void, w_f16: *const c_void, res_f32: *mut f32,
-            m: i32, h: i32, eps: f32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_f32_to_f16_tap(
-            src_f32: *const f32, dst_tap_f16: *mut c_void,
-            m: i32, h: i32, n_taps: i32, tap_idx: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_qk_norm_rope_kv_write_gqa_f16(
-            q_f16: *mut c_void, k_f16: *const c_void, v_f16: *const c_void,
-            k_cache: *mut c_void, v_cache: *mut c_void,
-            d_pos: *const i32, pos_fallback: i32,
-            m: i32, n_qh: i32, n_kv: i32, hd: i32, ring_cap: i32,
-            use_rope: i32, theta: f32, qk_scale: f32, eps: f32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_mqa_attn_gated_gqa_f16(
-            q_f16: *const c_void, gate_f16: *const c_void,
-            k_cache: *const c_void, v_cache: *const c_void, out_f16: *mut c_void,
-            d_pos: *const i32, pos_fallback: i32,
-            m: i32, n_qh: i32, n_kv: i32, hd: i32, sliding_window: i32, ring_cap: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_dflash_ctx_kv_write_f16(
-            k_f16: *const c_void, v_f16: *const c_void, k_norm_w: *const c_void,
-            k_ring: *mut c_void, v_ring: *mut c_void,
-            pos_start: i32, m: i32, n_kv: i32, hd: i32, ring_cap: i32,
-            theta: f32, eps: f32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_dflash_attn_ring_f16(
-            q_f16: *const c_void, k_ring: *const c_void, v_ring: *const c_void,
-            kn_f16: *const c_void, vn_f16: *const c_void, out_f16: *mut c_void,
-            b: i32, c_len: i32, c_lo: i32, pos_start: i32,
-            win: i32, ring_cap: i32, n_qh: i32, n_kv: i32, hd: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_dflash_dyn_conv_f16_add_f32(
-            x_f16: *const c_void, dyn_p: *const f32, base: *const c_void,
-            res_f32: *mut f32, b: i32, h: i32, gs: i32, dyn_stride: i32, dyn_off: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_split_qkvg_f16(
-            qkvg: *const c_void, q_out: *mut c_void, k_out: *mut c_void, v_out: *mut c_void, g_out: *mut c_void,
-            m: i32, nq: i32, nkv: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_fused_gu_swiglu_f16(
-            gu: *const c_void, out: *mut c_void, m: i32, inter: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_p2p_sys_barrier(
-            my_bar: *mut u32, peer_bars: *const *mut u32, timeout_cnt: *mut u32,
-            d_base_seq: *const u32, seq_off: u32, rank: i32, world_size: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_qk_norm_rope_kv_write_gqa_batch_f16(
-            q_f16: *mut c_void, k_f16: *const c_void, v_f16: *const c_void,
-            k_cache: *mut c_void, v_cache: *mut c_void,
-            d_slot_ids: *const i32, d_pos_arr: *const i32,
-            m: i32, n_qh: i32, n_kv: i32, hd: i32, kv_cap: i32, ring_cap: i32,
-            use_rope: i32, theta: f32, qk_scale: f32, eps: f32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_mqa_attn_gated_gqa_batch_f16(
-            q_f16: *const c_void, gate_f16: *const c_void,
-            k_cache: *const c_void, v_cache: *const c_void, out_f16: *mut c_void,
-            d_slot_ids: *const i32, d_pos_arr: *const i32,
-            m: i32, n_qh: i32, n_kv: i32, hd: i32, kv_cap: i32, sliding_window: i32, ring_cap: i32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_argmax_batch_f32(
-            logits_f32: *const f32, m: i32, n: i32,
-            out_ids: *mut i32, out_vals: *mut f32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_mg_host_alloc_pinned(out_ptr: *mut *mut c_void, bytes: usize) -> i32;
-        fn v100_sm70_mg_host_free_pinned(ptr: *mut c_void) -> i32;
-        fn v100_sm70_mg_mem_info(dev_id: i32, free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
-        fn v100_sm70_mg_p2p_nvlink_ok(dev_a: i32, dev_b: i32) -> i32;
-        fn v100_sm70_mg_row_softmax_sum_f32(
-            logits_f32: *const f32, row_max_f32: *const f32, row_max_stride: i32,
-            out_sum_exp_f32: *mut f32, m: i32, n: i32, inv_temp: f32, st: *mut c_void,
-        ) -> i32;
-        fn v100_sm70_vis_scatter_rows_f16(
-            dst_f16: *mut c_void, src_f16: *const c_void, dst_rows: *const i32,
-            n_rows: i32, d: i32, st: *mut c_void,
-        ) -> i32;
-    }
+    #[allow(unused_imports)]
+    use crate::cuda_ffi::*;
 
     const LL8B_M1_H2_STRIDE: usize = MG_H / 2; // 3328 -> 852 KB (100% L2-resident on V100!)
     const LL8B_M1_INBOX_BYTES: usize = 8 * 4 * LL8B_M1_H2_STRIDE * 8;
@@ -4931,215 +4582,154 @@ mod cuda_rt {
         out
     }
 
-    fn write_json(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
-        let resp = format!(
-            "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            status, body.len(), body
-        );
-        stream.write_all(resp.as_bytes())?;
-        stream.flush()
+    struct MuseTokenStream {
+        eng: Arc<MuseTp4Engine>,
+        rx: std::sync::mpsc::Receiver<StreamEv>,
+        splitter: MuseAtemSplitter,
+        stop_m: NemoStopMatcher,
+        utf8_pend: Vec<u8>,
     }
 
-    fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-        stream.write_all(hdr.as_bytes())?;
-        stream.flush()
+    impl crate::serve_http::UnifiedTokenStream for MuseTokenStream {
+        fn next_events(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Vec<crate::serve_http::UnifiedStreamDelta>, crate::serve_http::StreamRecvErr> {
+            use crate::serve_http::{StreamRecvErr, UnifiedStreamDelta};
+            match self.rx.recv_timeout(timeout) {
+                Ok(StreamEv::Token(tid)) => {
+                    let mut out = Vec::new();
+                    let mut piece = String::new();
+                    self.eng
+                        .tok
+                        .decode_token_incremental(tid, true, &mut self.utf8_pend, &mut piece);
+                    for ch in self.splitter.push_token(tid, &piece) {
+                        match ch {
+                            MuseSplitChunk::Reasoning(t) => {
+                                if !t.is_empty() {
+                                    out.push(UnifiedStreamDelta::Reasoning(t));
+                                }
+                            }
+                            MuseSplitChunk::Content(t) => {
+                                let (emit, _) = self.stop_m.push(&t);
+                                if !emit.is_empty() {
+                                    out.push(UnifiedStreamDelta::Content(emit));
+                                }
+                            }
+                        }
+                    }
+                    Ok(out)
+                }
+                Ok(StreamEv::Done {
+                    prompt_tokens,
+                    completion_tokens,
+                    finish_reason,
+                    ..
+                }) => {
+                    let mut out = Vec::new();
+                    let rem = self.stop_m.flush();
+                    if !rem.is_empty() {
+                        out.push(UnifiedStreamDelta::Content(rem));
+                    }
+                    out.push(UnifiedStreamDelta::Done {
+                        prompt_tokens,
+                        completion_tokens,
+                        finish_reason,
+                        spec_steps: 0,
+                        spec_emitted_tokens: 0,
+                    });
+                    Ok(out)
+                }
+                Ok(StreamEv::Error(err)) => Ok(vec![UnifiedStreamDelta::Error(err)]),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(StreamRecvErr::Timeout),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(StreamRecvErr::Disconnected),
+            }
+        }
     }
 
-    struct ConnGuard(Arc<AtomicUsize>);
-    impl Drop for ConnGuard {
-        fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+    struct MuseHttpBackend {
+        eng: Arc<MuseTp4Engine>,
+        model_name: String,
     }
 
-    fn handle_http_conn(mut stream: TcpStream, eng: &MuseTp4Engine, req_seq: &AtomicU64, model_name: &str) -> std::io::Result<()> {
-        const MAX_HDR_BYTES: usize = 256 * 1024;
-        const MAX_HEADERS: usize = 128;
-        const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
-        stream.set_write_timeout(Some(Duration::from_secs(60))).ok();
-        let mut buf = Vec::with_capacity(8192);
-        let mut tmp = [0u8; 4096];
-        let mut header_end = None;
-        let hdr_deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let now = Instant::now();
-            if now >= hdr_deadline {
-                return write_json(&mut stream, "408 Request Timeout", "{\"error\":\"header timeout\"}");
-            }
-            stream.set_read_timeout(Some(hdr_deadline.saturating_duration_since(now).max(Duration::from_millis(1)))).ok();
-            let n = match stream.read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
-                    return write_json(&mut stream, "408 Request Timeout", "{\"error\":\"header timeout\"}");
-                }
-                Err(_) => return Ok(()),
-            };
-            let scan_from = buf.len().saturating_sub(3);
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(rel) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
-                let pos = scan_from + rel;
-                if pos > MAX_HDR_BYTES {
-                    return write_json(&mut stream, "431 Request Header Fields Too Large", "{\"error\":\"header too large\"}");
-                }
-                header_end = Some(pos + 4);
-                break;
-            }
-            if buf.len() > MAX_HDR_BYTES {
-                return write_json(&mut stream, "431 Request Header Fields Too Large", "{\"error\":\"header too large\"}");
-            }
+    impl crate::serve_http::UnifiedHttpBackend for MuseHttpBackend {
+        fn model_name(&self) -> &str {
+            &self.model_name
         }
-        let hend = match header_end { Some(p) => p, None => return Ok(()) };
-        let hdr = String::from_utf8_lossy(&buf[..hend - 4]).to_string();
-        let mut lines = hdr.split("\r\n");
-        let first = lines.next().unwrap_or("");
-        let mut parts = first.split_whitespace();
-        let method = parts.next().unwrap_or("");
-        let path = match parts.next() {
-            Some(p) if !p.is_empty() => p.split('?').next().unwrap_or(p),
-            _ => return write_json(&mut stream, "400 Bad Request", "{\"error\":\"missing path\"}"),
-        };
-        let mut content_len: Option<usize> = None;
-        let mut has_te = false;
-        let mut accept_hdr: Option<String> = None;
-        let mut hdr_cnt = 0usize;
-        for l in lines {
-            if l.is_empty() { continue; }
-            hdr_cnt += 1;
-            if hdr_cnt > MAX_HEADERS {
-                return write_json(&mut stream, "431 Request Header Fields Too Large", "{\"error\":\"too many headers\"}");
-            }
-            let (k, v) = match l.split_once(':') {
-                Some(kv) => kv,
-                None => return write_json(&mut stream, "400 Bad Request", "{\"error\":\"malformed header\"}"),
-            };
-            let kt = k.trim();
-            if kt.eq_ignore_ascii_case("content-length") {
-                match crate::serve_http::parse_strict_content_length_header(content_len, v) {
-                    Ok(parsed) => content_len = Some(parsed),
-                    Err(msg) => return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":\"{}\"}}", json_escape(&msg))),
-                }
-            } else if kt.eq_ignore_ascii_case("transfer-encoding") {
-                has_te = true;
-            } else if kt.eq_ignore_ascii_case("accept") {
-                accept_hdr = Some(v.trim().to_string());
-            }
+        fn max_seq(&self) -> usize {
+            self.eng.max_seq
         }
-        if let Err((st, msg)) = crate::serve_http::validate_transfer_encoding(has_te, content_len.is_some()) {
-            return write_json(&mut stream, st, &format!("{{\"error\":\"{}\"}}", json_escape(&msg)));
+        fn has_vision(&self) -> bool {
+            self.eng.vision.is_some()
         }
-        let clen = content_len.unwrap_or(0);
-        if clen > MAX_BODY_BYTES {
-            return write_json(&mut stream, "413 Payload Too Large", "{\"error\":\"body too large\"}");
+        fn id_prefix(&self) -> &'static str {
+            "mg"
         }
-        let total_need = hend + clen;
-        let body_deadline = Instant::now() + Duration::from_secs(60);
-        while buf.len() < total_need {
-            let now = Instant::now();
-            if now >= body_deadline {
-                return write_json(&mut stream, "408 Request Timeout", "{\"error\":\"body timeout\"}");
-            }
-            stream.set_read_timeout(Some(body_deadline.saturating_duration_since(now).max(Duration::from_millis(1)))).ok();
-            let take = (total_need - buf.len()).min(tmp.len());
-            let n = match stream.read(&mut tmp[..take]) {
-                Ok(0) => return write_json(&mut stream, "408 Request Timeout", "{\"error\":\"incomplete body\"}"),
-                Ok(n) => n,
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return Ok(()),
-            };
-            buf.extend_from_slice(&tmp[..n]);
+        fn thread_name(&self) -> &'static str {
+            "mg-http"
         }
-        let body = String::from_utf8_lossy(&buf[hend..total_need]).to_string();
-
-        if method == "OPTIONS" {
-            return compat_api::write_cors_preflight(&mut stream);
+        fn is_healthy(&self) -> bool {
+            self.eng.is_healthy()
         }
-        if method == "GET" && (path == "/ui" || (path == "/" && compat_api::wants_html(accept_hdr.as_deref()))) {
-            return compat_api::write_html_resp(&mut stream, compat_api::PLAYGROUND_HTML);
+        fn startup_banner(&self, bind_addr: &str) -> String {
+            format!(
+                "[Muse-Glimmer-1.5-30B HTTP] http://{} 대기 중 (model={}, max_seq={}, dflash2={})",
+                bind_addr, self.model_name, self.eng.max_seq, self.eng.has_dflash
+            )
         }
-        if method == "GET" && (path == "/health" || path == "/") {
-            if !eng.is_healthy() {
-                return write_json(&mut stream, "503 Service Unavailable", "{\"status\":\"unhealthy\"}");
-            }
-            let pm = eng.prefix_metrics();
-            let (da, dp, ds) = eng.dflash_stats();
-            let (active_s, queued_r, total_r) = eng.batch_stats();
-            let js = format!(
-                "{{\"status\":\"ok\",\"engine\":\"lucy-muse-glimmer-1.5-30b-tp4\",\"model\":\"{}\",\"max_seq\":{},\"max_slots\":{},\"active_slots\":{},\"queued_requests\":{},\"total_requests\":{},\"vision\":{},\"vision_mode\":\"{}\",\"host_embed\":{},\"dflash2\":{},\"graph_m1\":{},\"graph_m16\":{},\"dflash_stats\":{{\"accepted\":{},\"proposed\":{},\"steps\":{}}},\"prefix_cache\":{{\"entries\":{},\"hits\":{},\"misses\":{},\"saved_tokens\":{},\"evictions\":{},\"used_bytes\":{},\"capacity_bytes\":{}}}}}",
-                json_escape(model_name), eng.max_seq, eng.max_slots, active_s, queued_r, total_r,
-                eng.vision.is_some(), eng.vision_mode_str(), eng.host_embed,
-                eng.has_dflash, eng.graph_m1_ok, eng.graph_m16_ok,
-                da, dp, ds, pm.entries, pm.hits, pm.misses, pm.saved_tokens, pm.evictions, pm.used_bytes, pm.capacity_bytes
-            );
-            return write_json(&mut stream, "200 OK", &js);
+        fn health_json(&self) -> String {
+            let pm = self.eng.prefix_metrics();
+            let (da, dp, ds) = self.eng.dflash_stats();
+            let (active_s, queued_r, total_r) = self.eng.batch_stats();
+            format!(
+                r#"{{"status":"ok","engine":"lucy-muse-glimmer-1.5-30b-tp4","model":"{}","max_seq":{},"max_slots":{},"active_slots":{},"queued_requests":{},"total_requests":{},"vision":{},"vision_mode":"{}","host_embed":{},"dflash2":{},"graph_m1":{},"graph_m16":{},"dflash_stats":{{"accepted":{},"proposed":{},"steps":{}}},"prefix_cache":{{"entries":{},"hits":{},"misses":{},"saved_tokens":{},"evictions":{},"used_bytes":{},"capacity_bytes":{}}}}}"#,
+                json_escape(&self.model_name),
+                self.eng.max_seq,
+                self.eng.max_slots,
+                active_s,
+                queued_r,
+                total_r,
+                self.eng.vision.is_some(),
+                self.eng.vision_mode_str(),
+                self.eng.host_embed,
+                self.eng.has_dflash,
+                self.eng.graph_m1_ok,
+                self.eng.graph_m16_ok,
+                da,
+                dp,
+                ds,
+                pm.entries,
+                pm.hits,
+                pm.misses,
+                pm.saved_tokens,
+                pm.evictions,
+                pm.used_bytes,
+                pm.capacity_bytes
+            )
         }
-        if method == "GET" && path == "/v1/models" {
-            let js = format!(
-                "{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"lucy-engine\",\"capabilities\":{{\"vision\":{}}}}}]}}",
-                json_escape(model_name), eng.vision.is_some()
-            );
-            return write_json(&mut stream, "200 OK", &js);
-        }
-        if method == "GET" && path == "/api/version" {
-            return compat_api::write_json_ok(&mut stream, compat_api::ollama_version_json());
-        }
-        if method == "GET" && path == "/api/tags" {
-            return compat_api::write_json_ok(&mut stream, &compat_api::ollama_tags_json(model_name, eng.vision.is_some()));
-        }
-        if method == "POST" && path == "/api/show" {
-            return compat_api::write_json_ok(&mut stream, &compat_api::ollama_show_json(model_name, eng.max_seq, eng.vision.is_some()));
-        }
-
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum ApiStyle { OpenAi, Anthropic, OllamaChat, OllamaGenerate }
-        let api_style = if method == "POST" && path == "/v1/chat/completions" {
-            Some(ApiStyle::OpenAi)
-        } else if method == "POST" && path == "/v1/messages" {
-            Some(ApiStyle::Anthropic)
-        } else if method == "POST" && path == "/api/chat" {
-            Some(ApiStyle::OllamaChat)
-        } else if method == "POST" && path == "/api/generate" {
-            Some(ApiStyle::OllamaGenerate)
-        } else {
-            None
-        };
-        if let Some(style) = api_style {
-            let eff_body = match style {
-                ApiStyle::OpenAi => body,
-                ApiStyle::Anthropic => match compat_api::anthropic_to_openai_json(&body, model_name) {
-                    Ok((oai, _, _)) => oai,
-                    Err(e) => return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))),
-                },
-                ApiStyle::OllamaChat => match compat_api::ollama_to_openai_json(&body, model_name, false) {
-                    Ok((oai, _, _)) => oai,
-                    Err(e) => return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))),
-                },
-                ApiStyle::OllamaGenerate => match compat_api::ollama_to_openai_json(&body, model_name, true) {
-                    Ok((oai, _, _)) => oai,
-                    Err(e) => return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))),
-                },
-            };
-            let req = match parse_muse_openai_request(&eff_body, model_name) {
-                Ok(r) => r,
-                Err(e) => return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))),
-            };
+        fn start_chat_request(
+            &self,
+            openai_body: &str,
+        ) -> Result<crate::serve_http::UnifiedGenStart, (&'static str, String)> {
+            let req = parse_muse_openai_request(openai_body, &self.model_name)
+                .map_err(|e| ("400 Bad Request", e))?;
             let mut img_tok_counts: Vec<usize> = Vec::with_capacity(req.images.len());
             let mut img_hashes: Vec<u64> = Vec::with_capacity(req.images.len());
             let mut vis_embeds: Vec<u16> = Vec::new();
             if !req.images.is_empty() {
-                let vis = match eng.vision.as_ref() {
-                    Some(v) => v,
-                    None => return write_json(&mut stream, "400 Bad Request", "{\"error\":{\"message\":\"Muse-Glimmer 비전 타워가 로드되지 않았습니다 (model-00004-of-00004.safetensors 필요)\"}}"),
-                };
+                let vis = self.eng.vision.as_ref().ok_or_else(|| {
+                    (
+                        "400 Bad Request",
+                        "Muse-Glimmer 비전 타워가 로드되지 않았습니다 (model-00004-of-00004.safetensors 필요)".to_string(),
+                    )
+                })?;
                 for src in &req.images {
-                    match vis.encode_image_source(src) {
-                        Ok(enc) => {
-                            img_tok_counts.push(enc.num_tokens);
-                            img_hashes.push(enc.hash);
-                            vis_embeds.extend_from_slice(&enc.embeds_f16);
-                        }
-                        Err(e) => return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"이미지 인코딩 오류: {}\"}}}}", json_escape(&e))),
-                    }
+                    let enc = vis
+                        .encode_image_source(src)
+                        .map_err(|e| ("400 Bad Request", format!("이미지 인코딩 오류: {}", e)))?;
+                    img_tok_counts.push(enc.num_tokens);
+                    img_hashes.push(enc.hash);
+                    vis_embeds.extend_from_slice(&enc.embeds_f16);
                 }
             }
             let (ids, vis_spans) = if req.images.is_empty() {
@@ -5149,10 +4739,10 @@ mod cuda_rt {
                     req.reasoning_effort.as_deref(),
                     req.json_schema.as_deref(),
                 );
-                (eng.tok.encode(&formatted), Vec::new())
+                (self.eng.tok.encode(&formatted), Vec::new())
             } else {
                 encode_muse_glimmer_chat_mm(
-                    &eng.tok,
+                    &self.eng.tok,
                     &req.messages,
                     &img_tok_counts,
                     &img_hashes,
@@ -5161,255 +4751,52 @@ mod cuda_rt {
                     req.json_schema.as_deref(),
                 )
             };
-            let n_img_toks = ids.iter().filter(|&&t| t == crate::muse_glimmer_vision::MG_IMAGE_PATCH_ID).count();
-            if n_img_toks * MG_H != vis_embeds.len() {
-                return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"이미지 토큰({})과 임베딩 행({}) 불일치\"}}}}", n_img_toks, vis_embeds.len() / MG_H));
+            crate::vision_runtime::validate_vision_token_embed_parity(
+                &ids,
+                crate::muse_glimmer_vision::MG_IMAGE_PATCH_ID,
+                vis_embeds.len(),
+                MG_H,
+            )
+            .map_err(|e| ("400 Bad Request", e))?;
+            if ids.is_empty() || ids.len() >= self.eng.max_seq {
+                return Err((
+                    "400 Bad Request",
+                    format!("prompt len {} >= max_seq {}", ids.len(), self.eng.max_seq),
+                ));
             }
-            if ids.is_empty() || ids.len() >= eng.max_seq {
-                return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"prompt len {} >= max_seq {}\"}}}}", ids.len(), eng.max_seq));
-            }
-            let prompt_len_in = ids.len();
+            let prompt_tokens = ids.len();
             let sp = SamplingParams {
                 temperature: req.temperature,
                 top_p: req.top_p,
                 top_k: req.top_k,
                 seed: req.seed,
             };
-            let (rx, cancel) = match eng.submit_mm(ids, Arc::new(vis_embeds), vis_spans, req.max_tokens, sp, req.min_p, req.stop.clone()) {
-                Ok(x) => x,
-                Err(e) => return write_json(&mut stream, "503 Service Unavailable", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))),
-            };
-            let seq_id = req_seq.fetch_add(1, Ordering::Relaxed);
-            let cid = if style == ApiStyle::Anthropic { format!("msg_mg_{}", seq_id) } else { format!("chatcmpl-mg-{}", seq_id) };
-            let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let mut splitter = MuseAtemSplitter::new(!req.enable_thinking);
-            let mut stop_m = NemoStopMatcher::new(req.stop.clone());
-            let mut utf8_pend: Vec<u8> = Vec::new();
-
-            if req.stream {
-                match style {
-                    ApiStyle::OpenAi => {
-                        write_sse_headers(&mut stream)?;
-                        let init_ev = format!(
-                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n",
-                            cid, created, json_escape(&req.model)
-                        );
-                        if stream.write_all(init_ev.as_bytes()).is_err() {
-                            cancel.store(true, Ordering::Release);
-                            return Ok(());
-                        }
-                        let _ = stream.flush();
-                        while let Ok(ev) = rx.recv() {
-                            match ev {
-                                StreamEv::Token(tid) => {
-                                    let mut piece = String::new();
-                                    eng.tok.decode_token_incremental(tid, true, &mut utf8_pend, &mut piece);
-                                    for ch in splitter.push_token(tid, &piece) {
-                                        let (field, text) = match ch {
-                                            MuseSplitChunk::Reasoning(t) => ("reasoning_content", t),
-                                            MuseSplitChunk::Content(t) => {
-                                                let (emit, _) = stop_m.push(&t);
-                                                ("content", emit)
-                                            }
-                                        };
-                                        if text.is_empty() { continue; }
-                                        let line = format!(
-                                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"{}\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-                                            cid, created, json_escape(&req.model), field, json_escape(&text)
-                                        );
-                                        if stream.write_all(line.as_bytes()).is_err() {
-                                            cancel.store(true, Ordering::Release);
-                                            return Ok(());
-                                        }
-                                        let _ = stream.flush();
-                                    }
-                                }
-                                StreamEv::Done { prompt_tokens, completion_tokens, finish_reason, .. } => {
-                                    let rem = stop_m.flush();
-                                    if !rem.is_empty() {
-                                        let line = format!(
-                                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-                                            cid, created, json_escape(&req.model), json_escape(&rem)
-                                        );
-                                        let _ = stream.write_all(line.as_bytes());
-                                    }
-                                    let fin = format!(
-                                        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
-                                        cid, created, json_escape(&req.model), finish_reason,
-                                        prompt_tokens, completion_tokens, prompt_tokens + completion_tokens
-                                    );
-                                    let _ = stream.write_all(fin.as_bytes());
-                                    let _ = stream.flush();
-                                    break;
-                                }
-                                StreamEv::Error(err) => {
-                                    let eev = format!("data: {{\"error\":{{\"message\":\"{}\"}}}}\n\ndata: [DONE]\n\n", json_escape(&err));
-                                    let _ = stream.write_all(eev.as_bytes());
-                                    let _ = stream.flush();
-                                    break;
-                                }
-                            }
-                        }
-                        return Ok(());
-                    }
-                    ApiStyle::Anthropic => {
-                        let mut aw = compat_api::AnthropicSseWriter::new();
-                        if aw.write_headers_and_start(&mut stream, &cid, &req.model, prompt_len_in).is_err() {
-                            cancel.store(true, Ordering::Release);
-                            return Ok(());
-                        }
-                        while let Ok(ev) = rx.recv() {
-                            match ev {
-                                StreamEv::Token(tid) => {
-                                    let mut piece = String::new();
-                                    eng.tok.decode_token_incremental(tid, true, &mut utf8_pend, &mut piece);
-                                    for ch in splitter.push_token(tid, &piece) {
-                                        let r = match ch {
-                                            MuseSplitChunk::Reasoning(t) => aw.write_thinking(&mut stream, &t),
-                                            MuseSplitChunk::Content(t) => {
-                                                let (emit, _) = stop_m.push(&t);
-                                                aw.write_text(&mut stream, &emit)
-                                            }
-                                        };
-                                        if r.is_err() {
-                                            cancel.store(true, Ordering::Release);
-                                            return Ok(());
-                                        }
-                                    }
-                                }
-                                StreamEv::Done { completion_tokens, finish_reason, .. } => {
-                                    let rem = stop_m.flush();
-                                    if !rem.is_empty() {
-                                        let _ = aw.write_text(&mut stream, &rem);
-                                    }
-                                    let _ = aw.finish(&mut stream, finish_reason, completion_tokens);
-                                    return Ok(());
-                                }
-                                StreamEv::Error(err) => {
-                                    let _ = aw.write_error(&mut stream, &err);
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        let _ = aw.write_error(&mut stream, "worker stream terminated without completion");
-                        return Ok(());
-                    }
-                    ApiStyle::OllamaChat | ApiStyle::OllamaGenerate => {
-                        let is_gen = style == ApiStyle::OllamaGenerate;
-                        if compat_api::write_ollama_ndjson_headers(&mut stream).is_err() {
-                            cancel.store(true, Ordering::Release);
-                            return Ok(());
-                        }
-                        while let Ok(ev) = rx.recv() {
-                            match ev {
-                                StreamEv::Token(tid) => {
-                                    let mut piece = String::new();
-                                    eng.tok.decode_token_incremental(tid, true, &mut utf8_pend, &mut piece);
-                                    for ch in splitter.push_token(tid, &piece) {
-                                        let line = match ch {
-                                            MuseSplitChunk::Reasoning(t) => {
-                                                if t.is_empty() { continue; }
-                                                compat_api::format_ollama_chunk(&req.model, is_gen, "", &t, false, 0, 0)
-                                            }
-                                            MuseSplitChunk::Content(t) => {
-                                                let (emit, _) = stop_m.push(&t);
-                                                if emit.is_empty() { continue; }
-                                                compat_api::format_ollama_chunk(&req.model, is_gen, &emit, "", false, 0, 0)
-                                            }
-                                        };
-                                        if stream.write_all(line.as_bytes()).is_err() {
-                                            cancel.store(true, Ordering::Release);
-                                            return Ok(());
-                                        }
-                                        let _ = stream.flush();
-                                    }
-                                }
-                                StreamEv::Done { prompt_tokens, completion_tokens, .. } => {
-                                    let rem = stop_m.flush();
-                                    let fin = compat_api::format_ollama_chunk(&req.model, is_gen, &rem, "", true, prompt_tokens, completion_tokens);
-                                    let _ = stream.write_all(fin.as_bytes());
-                                    let _ = stream.flush();
-                                    return Ok(());
-                                }
-                                StreamEv::Error(err) => {
-                                    let eline = compat_api::format_ollama_error(&err);
-                                    let _ = stream.write_all(eline.as_bytes());
-                                    let _ = stream.flush();
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        let eline = compat_api::format_ollama_error("worker stream terminated without completion");
-                        let _ = stream.write_all(eline.as_bytes());
-                        let _ = stream.flush();
-                        return Ok(());
-                    }
-                }
-            }
-
-            // Non-streaming
-            let mut full_content = String::new();
-            let mut full_reason = String::new();
-            let mut ptoks = 0usize;
-            let mut ctoks = 0usize;
-            let mut freason = "stop";
-            let mut saw_done = false;
-            while let Ok(ev) = rx.recv() {
-                match ev {
-                    StreamEv::Token(tid) => {
-                        let mut piece = String::new();
-                        eng.tok.decode_token_incremental(tid, true, &mut utf8_pend, &mut piece);
-                        for ch in splitter.push_token(tid, &piece) {
-                            match ch {
-                                MuseSplitChunk::Reasoning(t) => full_reason.push_str(&t),
-                                MuseSplitChunk::Content(t) => {
-                                    let (emit, _) = stop_m.push(&t);
-                                    full_content.push_str(&emit);
-                                }
-                            }
-                        }
-                    }
-                    StreamEv::Done { prompt_tokens, completion_tokens, finish_reason, .. } => {
-                        full_content.push_str(&stop_m.flush());
-                        ptoks = prompt_tokens;
-                        ctoks = completion_tokens;
-                        freason = finish_reason;
-                        saw_done = true;
-                        break;
-                    }
-                    StreamEv::Error(err) => {
-                        return write_json(&mut stream, "500 Internal Server Error", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&err)));
-                    }
-                }
-            }
-            if !saw_done {
-                return write_json(&mut stream, "500 Internal Server Error", "{\"error\":{\"message\":\"worker stream terminated without completion\"}}");
-            }
-            return match style {
-                ApiStyle::OpenAi => {
-                    let rfield = if full_reason.is_empty() {
-                        String::new()
-                    } else {
-                        format!(",\"reasoning_content\":\"{}\"", json_escape(&full_reason))
-                    };
-                    let js = format!(
-                        "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{}}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
-                        cid, created, json_escape(&req.model), json_escape(&full_content), rfield, freason,
-                        ptoks, ctoks, ptoks + ctoks
-                    );
-                    write_json(&mut stream, "200 OK", &js)
-                }
-                ApiStyle::Anthropic => {
-                    let js = compat_api::format_anthropic_nonstream(&cid, &req.model, &full_reason, &full_content, freason, ptoks, ctoks);
-                    write_json(&mut stream, "200 OK", &js)
-                }
-                ApiStyle::OllamaChat | ApiStyle::OllamaGenerate => {
-                    let js = compat_api::format_ollama_chunk(&req.model, style == ApiStyle::OllamaGenerate, &full_content, &full_reason, true, ptoks, ctoks);
-                    write_json(&mut stream, "200 OK", js.trim_end())
-                }
-            };
+            let (rx, cancel) = self
+                .eng
+                .submit_mm(
+                    ids,
+                    Arc::new(vis_embeds),
+                    vis_spans,
+                    req.max_tokens,
+                    sp,
+                    req.min_p,
+                    req.stop.clone(),
+                )
+                .map_err(|e| ("503 Service Unavailable", e))?;
+            Ok(crate::serve_http::UnifiedGenStart {
+                model: req.model,
+                stream: req.stream,
+                prompt_tokens,
+                rx: Box::new(MuseTokenStream {
+                    eng: Arc::clone(&self.eng),
+                    rx,
+                    splitter: MuseAtemSplitter::new(!req.enable_thinking),
+                    stop_m: NemoStopMatcher::new(req.stop),
+                    utf8_pend: Vec::new(),
+                }),
+                cancel,
+            })
         }
-        write_json(&mut stream, "404 Not Found", "{\"error\":\"not found\"}")
     }
 
     pub fn run_generate(model_dir: &str, gpu_spec: &str, max_new: usize, prompt_txt: &str) -> Result<(), String> {
@@ -5450,33 +4837,11 @@ mod cuda_rt {
     pub fn run_serve(model_dir: &str, gpu_spec: &str, bind_addr: &str, max_seq: usize, model_name: &str) -> Result<(), String> {
         let gpus = parse_gpu_ids_tp124(gpu_spec)?;
         let eng = Arc::new(MuseTp4Engine::start(Path::new(model_dir), gpus, max_seq)?);
-        let listener = TcpListener::bind(bind_addr).map_err(|e| format!("바인드 실패 ({}): {}", bind_addr, e))?;
-        let req_seq = Arc::new(AtomicU64::new(1));
-        let active_conns = Arc::new(AtomicUsize::new(0));
-        let mname = Arc::new(model_name.to_string());
-        eprintln!("[Muse-Glimmer-1.5-30B HTTP] http://{} 대기 중 (model={}, max_seq={}, dflash2={})", bind_addr, model_name, max_seq, eng.has_dflash);
-        for conn in listener.incoming() {
-            let stream = match conn { Ok(s) => s, Err(_) => continue };
-            let _ = stream.set_nodelay(true);
-            let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-            if prev >= MAX_HTTP_CONNS {
-                active_conns.fetch_sub(1, Ordering::AcqRel);
-                let mut s = stream;
-                let _ = write_json(&mut s, "503 Service Unavailable", "{\"error\":\"too many connections\"}");
-                continue;
-            }
-            let guard = ConnGuard(Arc::clone(&active_conns));
-            let eng_c = Arc::clone(&eng);
-            let seq_c = Arc::clone(&req_seq);
-            let mn_c = Arc::clone(&mname);
-            if let Err(e) = std::thread::Builder::new().name("mg-http".into()).spawn(move || {
-                let _g = guard;
-                let _ = handle_http_conn(stream, &eng_c, &seq_c, &mn_c);
-            }) {
-                eprintln!("[WARN][Muse HTTP] thread spawn failed: {}", e);
-            }
-        }
-        Ok(())
+        let backend: Arc<dyn crate::serve_http::UnifiedHttpBackend> = Arc::new(MuseHttpBackend {
+            eng,
+            model_name: model_name.to_string(),
+        });
+        crate::serve_http::serve_unified_http(bind_addr, backend, MAX_HTTP_CONNS)
     }
 }
 
