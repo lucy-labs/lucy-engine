@@ -346,3 +346,7 @@ pub mod gguf_fitq;
 pub mod nemochonk_prep;
 pub mod nemochonk_tp4;
 pub mod muse_glimmer_tp4;
+pub mod compat_api;
+pub mod vision_decode;
+pub mod muse_glimmer_vision;
+pub mod nemochonk_vision;

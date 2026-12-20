@@ -548,6 +548,69 @@ v100_status_t v100_sm70_ml5_mqa_nope_batch_f16(
     int32_t B, int32_t max_seq, int32_t max_slots, int32_t n_q_heads, int32_t head_dim,
     float sm_scale, int32_t skip_gt_kv, void* st);
 
+
+/* v1.5.5 Lossless T>0 Top-64 coverage & Shared Vision (Muse-Glimmer 50L + Mistral 5 30L) */
+v100_status_t v100_sm70_mg_row_softmax_sum_f32(
+    const float* logits_f32, const float* row_max_f32, int32_t row_max_stride,
+    float* out_sum_exp_f32, int32_t M, int32_t N, float inv_temp, void* st);
+v100_status_t v100_sm70_vis_gemm_f16(
+    const void* a_f16, const void* b_f16, void* c_f16,
+    int32_t M, int32_t N, int32_t K, int32_t accumulate, void* st);
+v100_status_t v100_sm70_vis_deq_q4a_f16(
+    const uint8_t* packed, const void* scale_f16, const void* min_f16,
+    void* out_f16, int32_t N, int32_t K, void* st);
+v100_status_t v100_sm70_vis_deq_q8s_f16(
+    const int8_t* weight_i8, const void* scale_f16,
+    void* out_f16, int32_t N, int32_t K, void* st);
+v100_status_t v100_sm70_vis_layernorm_f16(
+    const void* x_f16, const void* w_f16, const void* b_f16,
+    void* y_f16, int32_t M, int32_t D, float eps, void* st);
+v100_status_t v100_sm70_vis_rmsnorm_f16(
+    const void* x_f16, const void* w_f16, void* y_f16,
+    int32_t M, int32_t D, float eps, void* st);
+v100_status_t v100_sm70_vis_add_bias_f16(
+    void* x_f16, const void* bias_f16, int32_t M, int32_t D, void* st);
+v100_status_t v100_sm70_vis_add_f16(
+    void* dst_f16, const void* src_f16, int64_t n, void* st);
+v100_status_t v100_sm70_vis_gelu_f16(
+    void* x_f16, int64_t n, int32_t tanh_approx, void* st);
+v100_status_t v100_sm70_vis_swiglu_f16(
+    const void* gate_f16, const void* up_f16, void* out_f16, int64_t n, void* st);
+v100_status_t v100_sm70_vis_rope2d_f16(
+    void* q_f16, void* k_f16, const float* cos_f32, const float* sin_f32,
+    int32_t S, int32_t n_heads, int32_t hd, int32_t mode, void* st);
+v100_status_t v100_sm70_vis_varlen_attn_f16(
+    const void* q_f16, const void* k_f16, const void* v_f16, void* out_f16,
+    const int32_t* cu_seqlens, int32_t n_segs, int32_t S, int32_t n_heads, int32_t hd,
+    float scale, void* st);
+v100_status_t v100_sm70_vis_gather_rows_f16(
+    const void* src_f16, const int32_t* indices, void* dst_f16,
+    int32_t n_rows, int32_t D, void* st);
+v100_status_t v100_sm70_vis_scatter_rows_f16(
+    void* dst_f16, const void* src_f16, const int32_t* dst_rows,
+    int32_t n_rows, int32_t D, void* st);
+v100_status_t v100_sm70_vis_patch_merge_2x2_f16(
+    const void* src_f16, void* dst_f16, int32_t gh, int32_t gw, int32_t D, void* st);
+
+v100_status_t v100_sm70_vis_gemm_f16_to_f32(
+    const void* a_f16, const void* b_f16, float* c_f32,
+    int32_t M, int32_t N, int32_t K, int32_t accumulate, void* st);
+v100_status_t v100_sm70_vis_layernorm_f32_to_f16(
+    const float* x_f32, const void* w_f16, const void* b_f16,
+    void* y_f16, int32_t M, int32_t D, float eps, void* st);
+v100_status_t v100_sm70_vis_rmsnorm_f32_to_f16(
+    const float* x_f32, const void* w_f16, void* y_f16,
+    int32_t M, int32_t D, float eps, void* st);
+v100_status_t v100_sm70_vis_add_bias_f32(
+    float* x_f32, const void* bias_f16, int32_t M, int32_t D, void* st);
+v100_status_t v100_sm70_vis_add_f16_to_f32(
+    float* dst_f32, const void* src_f16, int64_t n, void* st);
+v100_status_t v100_sm70_vis_f16_to_f32(
+    const void* src_f16, float* dst_f32, int64_t n, void* st);
+v100_status_t v100_sm70_vis_gather_rows_f32(
+    const float* src_f32, const int32_t* indices, float* dst_f32,
+    int32_t n_rows, int32_t D, void* st);
+
 #ifdef __cplusplus
 }
 #endif

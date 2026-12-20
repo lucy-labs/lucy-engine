@@ -6,9 +6,9 @@
   <img src="https://img.shields.io/badge/Rust-Pure%20Rust%202021-orange?style=flat-square&logo=rust" alt="Pure Rust">
   <img src="https://img.shields.io/badge/CUDA-sm__60%20Pascal%20..%20sm__121%20Blackwell%20GB10-76B900?style=flat-square&logo=nvidia" alt="CUDA sm_60 to sm_121">
   <img src="https://img.shields.io/badge/Runtime-Zero%20Python%20%C2%B7%203%20MB%20Binary-0284C7?style=flat-square" alt="Zero Python 3 MB Binary">
-  <img src="https://img.shields.io/badge/API-OpenAI%20HTTP%2FSSE-10B981?style=flat-square" alt="OpenAI API">
+  <img src="https://img.shields.io/badge/API-OpenAI%20%C2%B7%20Anthropic%20%C2%B7%20Ollama%20%C2%B7%20Web%20UI-10B981?style=flat-square" alt="OpenAI API">
   <a href="https://github.com/lucy-labs/lucy-engine/actions/workflows/ci.yml"><img src="https://github.com/lucy-labs/lucy-engine/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.2"><img src="https://img.shields.io/github/v/release/lucy-labs/lucy-engine?style=flat-square&color=0ea5e9" alt="Release"></a>
+  <a href="https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.5"><img src="https://img.shields.io/github/v/release/lucy-labs/lucy-engine?style=flat-square&color=0ea5e9" alt="Release"></a>
   <img src="https://img.shields.io/badge/License-MIT-slate?style=flat-square" alt="MIT License">
 </p>
 
@@ -65,6 +65,12 @@ All recordings below are strict **1× real-time** playback from unedited SSE tim
 
 ## Latest Updates
 
+- **2026-12-20 (`v1.5.5` · Tesla V100 & P100 Native 50L/30L Vision, `1× 16GB` Full VRAM, `4.32×` Lossless `T=0.7`, Web UI & Anthropic/Ollama API)** — Added native CUDA vision towers, automatic single-16GB full-VRAM serving, lossless full-vocab `T>0` acceleration, multi-protocol API compatibility, and self-contained prebuilt binaries (`v100-nvlink`, `v100-pcie`, `p100`) exclusively targeting **Tesla V100 (`sm_70`)** and **Tesla P100 (`sm_60`)**:
+  - **Native CUDA Vision Towers (`vision_v155_sm70.cuh`)**: Pure-Rust + CUDA **50L ViT** for **Muse-Glimmer-1.5-30B** (`Vram` `380.9 ms` `1.54 GiB` / `Stream` `421.9 ms` **`0 MiB`**, `cosine=0.999933`) and **30L Pixtral ViT** for **Mistral 5 (`95B`)** (`Vram` `155.1 ms` `3.11 GiB` / `Stream` `507.4 ms` **`0 MiB`**, `cosine=0.999971`) with automatic `auto` VRAM-tier switching and prefix-cache image isolation.
+  - **Single-Card `1× 16GB` Full VRAM (`1× P100 16GB` & `1× V100 16GB`)**: Automatic `HostFq4Embed` + low-VRAM `RankScratch` runs `Muse-Glimmer-1.5-30B` (`16K` context + `DFlash-2` + 50L Stream Vision) on a **single 16GB P100** with zero extra flags (`16,009 MiB` steady / `16,033 MiB` vision peak, `T=0` `8.93 tok/s`, Vision TTFT `1,212.8 ms`).
+  - **`4.32×` Lossless `T=0.7 (top_k=0)` Speedup**: GPU FP64 `sum_exp` kernel with exact `±1e-4` `top_p` boundary full-vocab fallback accelerates `4× V100` Muse-Glimmer `T=0.7 top_k=0` from **`26.05 → 112.54 tok/s` (`4.32×`)** (structured output **`39.32 → 151.69 tok/s` · `3.86×`**) with exact distribution equivalence.
+  - **Live `4× V100 NVLink` Multi-Batch & `128K` Context Tier Sweeps**: Mistral 5 `TP4 C=64` **`1,076.40 tok/s`** (`C=32` lossless `T=0.7` `806.52 tok/s`), Muse-Glimmer `TP4 C=64` **`576.92 tok/s`** · `TP1×4 C=128` **`732.91 tok/s`**; full `128K` VRAM supports **27 slots** on Muse (`91.2K` warm cache **`584.3 ms` · `347.0×`**) and **13 slots** on Mistral 5 (`33.8K` warm cache **`533.9 ms` · `123.6×`**).
+  - **Built-in Web Chat UI · Anthropic `/v1/messages` · Ollama `/api/*` (`compat_api.rs`)**: Zero-dependency dark playground at `GET /ui` (or browser `GET /`) with image drag-and-drop, collapsible `<think>` blocks, and live `tok/s` HUD, plus native Claude Code (`/v1/messages`) and Ollama (`/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/version`) support.
 - **2026-12-20 (`v1.5.4` · V100 & P100 Continuous Batching, Lossless `T>0` Speculation & Kernel Optimizations)** — Upgraded both **Muse-Glimmer-1.5-30B** and **Mistral 5 (`NemoChonk-Nano-95B-A7B`)** from `C=1`-only serving to **`C=1..64` continuous batching + lossless `T>0` speculative decoding + V100/P100 kernel optimizations**:
   - **Muse-Glimmer-1.5-30B (`--serve-muse-glimmer`)**: `MAX_BATCH=64` continuous batching (auto VRAM `max_slots` sizing + `LUCY_MUSE_MAX_SLOTS`), lossless `T>0` `DFlash-2` rejection sampling (both full-vocab `top_k=0` and `top_k<=64`), `PinnedArHost` parallel PCIe AllReduce, `ArMode::P2pGpu` NVLink, V100 `sm_70` `M=17..64` WMMA, zero-HBM-dequant Pascal `sm_60` `sm60_mg_fq4_hfma2_tiled_kernel<8/16>` (`M=5..24`, cuBLAS handoff at `M>=25`), and strict non-NVLink PCIe P2P deadlock guard (`v100_sm70_mg_p2p_nvlink_ok`). **Live `4× P100`**: `TP4 C=8` **`73.46 tok/s`** (`+130.6%`), `C=16` **`87.16 tok/s`** (`+66.9%`), `C=64` **`109.54 tok/s`**; same-socket `PHB` **`TP2×2` (`DF=0`) `C=64` `112.04 tok/s`** (`C=92` zero errors, best `4× P100` throughput); `0/4` exact parity.
   - **Mistral 5 (`NemoChonk-Nano-95B-A7B`, `--serve-nemochonk-tp4`)**: `MAX_BATCH=64` continuous batching (4 batched multi-slot kernels: `gdp_conv3_silu`, `gdp_rank3`, `fp4_pack_e8m0`, `mqa_nope` + `LUCY_NEMOCHONK_MAX_SLOTS`), lossless `T>0` `MTP-3` rejection sampling, `PinnedArHost` parallel PCIe AllReduce + coalesced `72 AR/step` MoE AllReduce, `MAX_C=8` MXFP4 LatentMoE grouped kernel (`M=5..24` `c4`, `M>=25` `c8`), and `ArMode::P2pGpu` NVLink. **Live `4× P100`**: `C=1` non-spec **`69.87 tok/s`** (`+61%`), `MTP-3` **`83.36 tok/s`** (peak `106.86`, `+20.6%`), lossless `T=0.7` `MTP-3` **`80.13 tok/s`** (peak `105.82`), `8K` `C=15` **`236.56 tok/s`**, **`4K` `C=28` `325.93 tok/s`** (`11.66 tok/s/req`, `0/4` exact parity).
@@ -196,11 +202,93 @@ All results below were measured end-to-end against live OpenAI HTTP/SSE endpoint
 | **4× V100 32GB** (`sm_70` `TP4` 4-Rank Sharded) | `4× 32GB` HBM2 (`48/48`) | — | **`106.2–108.0 tok/s`** | **`155.3 tok/s`** | **`623.7 tok/s`** (`C=16` sJSON) | `C=32` `594.6 tok/s` · GPU-packed KV |
 | **1× GB10 128GB** (`sm_121a` `TP1` Pure-GGUF) | `98 GiB` Unified (`48/48`) | `29.4 tok/s` | `62.4` (`T=0.7` **`66.0`**) `tok/s` | **`108.8 tok/s`** | **`227.6 tok/s`** (`C=8` code) | `29K`: **`13.9 ms`** (`2,495×`) · sJSON `218.0` |
 
+### `v1.5.5` Live Report — Native Vision · `1× 16GB` · `4× V100` Batching · `128K` Context Matrix (**Tesla V100 & P100**)
+
+![Lucy Engine v1.5.5 Live Benchmarks — Tesla V100 & P100](docs/lucy_v155_benchmarks.png)
+
+> **V100 & P100 Release Transparency**: Every figure below was measured end-to-end over live HTTP/SSE on **Tesla V100 SXM2 32GB (`sm_70`, NVLink, 1012 MHz HBM2)** and **Tesla P100 PCIe 16GB (`sm_60`)** (`0 NaN`, `0` errors, `0` CUDA Xid). Self-contained prebuilt packages (`rpath=$ORIGIN`) for `v100-nvlink`, `v100-pcie`, and `p100` are published on [GitHub Releases `v1.5.5`](https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.5).
+
+#### 1) Available Context Window Matrix (`Default / Max`, Slot Capacity & Per-Slot KV Footprint)
+
+| Model & Hardware Topology | Default Context | Max Context (Live / Capacity) | Concurrent Slots (`max_slots`) | Per-Slot KV (per GPU) | Notes (Auto Configuration) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Muse-Glimmer 30B · `4× V100 32GB` (`TP4`)** | `16K` (`16,384`) | **`128K` (`131,072`)** | `16K`: `64` / **`128K`: `27`** | `16K`: `145 MiB` / `128K`: `873 MiB` | Live `128K`: `29.1 GiB/GPU`, 50L Vision `Vram` |
+| **Muse-Glimmer 30B · `2× V100 32GB` (`TP2`)** | `16K` (`16,384`) | **`128K` (`131,072`)** | `16K`: `64` / `128K`: `~18` | `16K`: `145 MiB` / `128K`: `873 MiB` | `39L` SWA (`2,176t`) + `13L` global FP16 |
+| **Muse-Glimmer 30B · `1× V100 32GB` (`TP1`)** | `16K` (`16,384`) | **`128K` (`131,072`)** | `16K`: `30+` / `128K`: `5` | `16K`: `291 MiB` / `128K`: `1.71 GiB` | `16GB` profile uses `HostEmb` + `Stream` Vision |
+| **Muse-Glimmer 30B · `4× P100 16GB` (`TP4`/`TP2×2`)** | `16K` (`16,384`) | **`128K` (`131,072`)** | `16K`: `64` (`TP2×2`: `92`) / `128K`: `~9` | `16K`: `145 MiB` / `128K`: `873 MiB` | Full `16K` 64–92 slot continuous batching |
+| **Muse-Glimmer 30B · `2× P100 16GB` (`TP2`)** | `16K` (`16,384`) | **`64K` (`65,536`)** | **`16K`: `40`** / `64K`: `~11` | `16K`: `145 MiB` / `64K`: `457 MiB` | Live `15.0 GiB/GPU`, `Stream` Vision `0 MiB` |
+| **Muse-Glimmer 30B · `1× P100 16GB` (`TP1`)** | **`16K` (`16,384`)** | **`16K` (`16,384`)** | **`1`** (single-card full VRAM) | `16K`: `291 MiB` | **Auto `HostEmb` + `Stream` Vision + `DFlash-2`** (`16.01 GiB`) |
+| **Mistral 5 95B · `4× V100 32GB` (`TP4`)** | `16K` (`16,384`) | **`128K` (`131,072`)** | `16K`: `64` / **`128K`: `13`** | `16K`: `143 MiB` / `128K`: `1.07 GiB` | Live `128K`: `30.8 GiB/GPU`, auto `vision=stream` |
+| **Mistral 5 95B · `4× P100 16GB` (`TP4`)** | `4K` / `8K` | **`64K` (`65,536`)** | `4K`: **`28`** / `8K`: **`15`** / `16K`: `7` / `64K`: `1` | `4K`: `41 MiB` / `16K`: `143 MiB` / `64K`: `553 MiB` | Requires `LUCY_NEMOCHONK_HOST_EMB=1` |
+
+#### 2) Live `4× V100 32GB NVLink` `128K` Context Tiers: Cold Prefill vs Warm Prefix Cache
+
+| Model (`4× V100`, `max_seq=131072`) | Prompt Length | Cold Prefill TTFT (Rate) | Warm Prefix Cache TTFT (Speedup) | Long-Ctx Decode | Slots & VRAM |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Muse-Glimmer-1.5-30B (`TP4`)** | `5,826` tok (`5.8K`) | `5.35 s` (`1,088.2 tok/s`) | **`95.3 ms`** (**`56.2×`**) | **`103.10 tok/s`** | `27 slots` · `29.1 GiB/GPU` |
+| **Muse-Glimmer-1.5-30B (`TP4`)** | `45,675` tok (`45.7K`) | `69.03 s` (`661.7 tok/s`) | **`324.1 ms`** (**`213.0×`**) | **`46.44 tok/s`** | `27 slots` · `29.1 GiB/GPU` |
+| **Muse-Glimmer-1.5-30B (`TP4`)** | `91,222` tok (`91.2K`) | `202.74 s` (`450.0 tok/s`) | **`584.3 ms`** (**`347.0×`**) | **`28.29 tok/s`** | `27 slots` · `29.1 GiB/GPU` |
+| **Mistral 5 95B (`TP4`)** | `4,237` tok (`4.2K`) | `4.25 s` (`997.9 tok/s`) | **`104.7 ms`** (**`40.5×`**) | **`89.65 tok/s`** | `13 slots` · `30.8 GiB/GPU` |
+| **Mistral 5 95B (`TP4`)** | `33,763` tok (`33.8K`) | `66.01 s` (`511.5 tok/s`) | **`533.9 ms`** (**`123.6×`**) | **`52.58 tok/s`** | `13 slots` · `30.8 GiB/GPU` |
+
+#### 3) Live `4× V100 32GB NVLink` Continuous Batching (`C=1..64/128`) & `4.32×` Lossless `T=0.7 (top_k=0)`
+
+| Model & Setup (`4× V100 NVLink`) | `C=1` `T=0.0` | `C=1` Lossless `T=0.7 (top_k=0)` | `C=8` / `C=16` | `C=32` | Peak Throughput (Winner) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Mistral 5 95B (`TP4`, `MTP-3`)** | `149.95` (struct `162.23`) | `122.22` (struct `176.97` · `k=40` `133.97`) | `468.96` / **`700.35`** | **`892.22`** (`T=0.7` **`806.52`**) | **`1,076.40 tok/s`** (`TP4 C=64`) |
+| **Muse-Glimmer 30B (`TP4`, `DFlash-2`)** | `104.79` (struct `142.59`) | **`112.54`** (**`4.32×`**, struct **`151.69`**) | `291.39` / **`439.68`** | **`532.45`** | **`576.92 tok/s`** (`TP4 C=64`) |
+| **Muse-Glimmer 30B (`TP2×2` / `TP1×4`)** | — | `v1.5.4` `26.05 → 112.54 tok/s` | — | — | `TP2×2 C=128`: `676.71` / **`TP1×4 C=128`: `732.91 tok/s`** |
+
+#### 4) Native Vision (`50L / 30L`) & `1×/2× P100-16GB` / `1× V100` 16GB Profile
+
+| Model · Hardware · Vision Mode | Extra VRAM | Vision Encode / VLM TTFT | Fidelity (`cosine`) | Decode (`T=0.0` / `T=0.7 k=0`) | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Muse 50L ViT · `V100` `Vram`** | `1,575.5 MiB` | **`380.9 ms`** | `0.999933` | `104.79` / `112.54 tok/s` (`4× V100`) | 50-layer ViT + `2×2` spatial merge |
+| **Muse 50L ViT · `V100` `Stream`** | **`0 MiB`** | **`421.9 ms`** | `0.999933` | same | Layer-wise pinned H2D streaming (`+41 ms`) |
+| **Mistral 5 30L Pixtral · `V100` `Vram`** | `3,184.5 MiB` | **`155.1 ms`** | `0.999971` | `149.95` / `122.22 tok/s` (`4× V100`) | 30-layer Pixtral ViT + `2D RoPE` |
+| **Mistral 5 30L Pixtral · `V100` `Stream`** | **`0 MiB`** | **`507.4 ms`** | `0.999971` | same | Auto-selected at `128K` (`0 MiB` resident) |
+| **Muse 30B · `1× P100 16GB` (`TP1` Auto)** | **`0 MiB`** (`Stream`) | **`1,212.8 ms`** (VLM TTFT) | `100%` exact | **`8.93`** / **`8.26 tok/s`** | `16,009 MiB` steady (`16,033 MiB` peak, `16K` 1 slot) |
+| **Muse 30B · `2× P100 16GB` (`TP2`)** | **`0 MiB`** (`Stream`) | **`1,173.7 ms`** (VLM TTFT) | `100%` exact | **`14.40`** / **`15.62 tok/s`** | `15.0 GiB/GPU` (`16K` 40 slots) |
+| **Muse 30B · `1× V100` (`16GB` Profile)** | **`0 MiB`** (`Stream`) | **`612.8 ms`** (VLM TTFT) | `100%` exact | **`37.58`** / **`33.23 tok/s`** | `LUCY_MUSE_HOST_EMB=1` + `Stream` Vision |
+
+<details>
+<summary><b>v1.5.5 Prebuilt Quickstart · Built-in Web UI · Anthropic (Claude Code) · Ollama · New Env Vars</b></summary>
+
+```bash
+# 1. Extract self-contained prebuilt package (v100-nvlink / v100-pcie / p100)
+tar -xzf lucy-engine-v1.5.5-linux-x86_64-v100-nvlink.tar.gz
+cd lucy-engine-v1.5.5-linux-x86_64-v100-nvlink
+
+# 2. Single 1× P100 16GB Muse-Glimmer (auto HostEmb + Stream 50L Vision + DFlash-2)
+./lucy-engine --serve-muse-glimmer ./models/Muse-Glimmer-1.5-30B-INT4 0 0.0.0.0:18097 16384 muse-glimmer-1.5-30b
+
+# 3. 4× V100 128K Long Context + 50L Native Vision (27 slots)
+./lucy-engine --serve-muse-glimmer ./models/Muse-Glimmer-1.5-30B-INT4 0,1,2,3 0.0.0.0:18097 131072 muse-glimmer-1.5-30b
+
+# 4. 4× V100 Mistral 5 95B + 30L Pixtral Vision (16K 64 slots / 128K 13 slots)
+./lucy-engine --serve-nemochonk-tp4 ./models/NemoChonk-Nano-95B-A7B-MXFP4 0,1,2,3 0.0.0.0:18095 16384 mistral-5-95b
+
+# 5. Built-in Dark Web Chat UI (images, collapsible <think>, tok/s HUD): open http://<host>:18097/ui
+# 6. Claude Code (Anthropic /v1/messages):
+ANTHROPIC_BASE_URL=http://127.0.0.1:18097 ANTHROPIC_API_KEY=lucy claude
+# 7. Ollama endpoints: /api/chat · /api/generate · /api/tags · /api/show · /api/version
+```
+
+| New `v1.5.5` Env Var | Default | Description |
+| --- | --- | --- |
+| `LUCY_MUSE_VISION_MODE` | `auto` | Muse 50L ViT placement (`auto` / `vram` / `stream` / `off`); falls back to `stream` (`0 MiB`) when tight |
+| `LUCY_MUSE_VISION_MAX_TOKENS` | `1024` | Per-image vision token budget (clamped safely for extreme aspect ratios) |
+| `LUCY_MUSE_HOST_EMB` | `auto` | Host-RAM FQ4 embedding offload (auto-enabled on `1× 16GB` cards) |
+| `LUCY_NEMOCHONK_VISION_MODE` | `auto` | Mistral 5 30L Pixtral ViT placement (`auto` / `vram` / `stream` / `off`) |
+| `LUCY_VISION_ALLOW_REMOTE_URL` | `0` | Opt-in for remote `http(s)://` image URLs (disabled by default; public-IP pinned SSRF guard when enabled) |
+
+</details>
+
 ### Models 3 & 4 — `Mistral 5` & `Muse-Glimmer-1.5-30B` Continuous Batching, Lossless `T>0` & Optimal Parallel Conditions (**V100 & P100 · `v1.5.4`**)
 
 ![Lucy Engine v1.5.4 Continuous Batching & Kernel Optimization Report (V100 & P100)](docs/lucy_v154_parallel.png)
 
-> **Measurement Transparency**: All multi-batch (`C=2..92`) and lossless `T=0.7` numbers below were measured end-to-end over OpenAI HTTP/SSE on **`4× Tesla P100-PCIE-16GB` (`sm_60`)** (`0/4` exact token match, `0` errors, `0` CUDA Xid). **Tesla V100 (`sm_70`)** `C=1` figures are live `v1.5.3` measurements; `v1.5.4` `sm_70` `M=17..64` WMMA, `MAX_BATCH=64`, `ArMode::P2pGpu`, coalesced `72 AR/step` MoE AllReduce, and lossless `T>0` paths are compiled, ABI-verified (384 symbols), and unit-tested (live V100 multi-batch sweeps will be added in the next benchmark pass).
+> **Measurement Transparency**: All multi-batch (`C=2..92`) and lossless `T=0.7` numbers below were measured end-to-end over OpenAI HTTP/SSE on **`4× Tesla P100-PCIE-16GB` (`sm_60`)** (`0/4` exact token match, `0` errors, `0` CUDA Xid). **Tesla V100 (`sm_70`)** `C=1` figures are live `v1.5.3` measurements; `v1.5.4` `sm_70` `M=17..64` WMMA, `MAX_BATCH=64`, `ArMode::P2pGpu`, coalesced `72 AR/step` MoE AllReduce, and lossless `T>0` paths are compiled, ABI-verified (384 symbols), and unit-tested (live 4× V100 `C=1..64/128` and `128K` context-tier sweeps are now published in the `v1.5.5` section above).
 
 #### Live `4× Tesla P100-PCIE-16GB` (`sm_60`) `v1.5.4` Continuous Batching & Lossless `T=0.7`
 

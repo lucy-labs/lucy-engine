@@ -921,6 +921,7 @@ pub fn handle_openai_conn(
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
     let mut content_len: usize = 0;
+    let mut accept_hdr: Option<String> = None;
     let mut hdr_priority: Option<i32> = None;
     let mut hdr_think_budget: Option<String> = None;
     let mut hdr_reasoning_effort: Option<String> = None;
@@ -935,12 +936,29 @@ pub fn handle_openai_conn(
                 hdr_think_budget = Some(v.trim().to_string());
             } else if kt.eq_ignore_ascii_case("x-lucy-reasoning-effort") {
                 hdr_reasoning_effort = Some(v.trim().to_string());
+            } else if kt.eq_ignore_ascii_case("accept") {
+                accept_hdr = Some(v.trim().to_string());
             }
         }
     }
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Lucy-Priority, X-Lucy-Session, X-Lucy-Thinking-Budget, X-Lucy-Reasoning-Effort\r\nConnection: close\r\n\r\n";
-        let _ = stream.write_all(resp.as_bytes());
+        let _ = crate::compat_api::write_cors_preflight(&mut stream);
+        return Ok(());
+    }
+    if method == "GET" && (path == "/ui" || (path == "/" && crate::compat_api::wants_html(accept_hdr.as_deref()))) {
+        let _ = crate::compat_api::write_html_resp(&mut stream, crate::compat_api::PLAYGROUND_HTML);
+        return Ok(());
+    }
+    if method == "GET" && path == "/api/version" {
+        let _ = crate::compat_api::write_json_ok(&mut stream, crate::compat_api::ollama_version_json());
+        return Ok(());
+    }
+    if method == "GET" && path == "/api/tags" {
+        let _ = crate::compat_api::write_json_ok(&mut stream, &crate::compat_api::ollama_tags_json(model_name, false));
+        return Ok(());
+    }
+    if method == "POST" && path == "/api/show" {
+        let _ = crate::compat_api::write_json_ok(&mut stream, &crate::compat_api::ollama_show_json(model_name, max_seq, false));
         return Ok(());
     }
     if method == "GET" && (path == "/health" || path == "/") {
@@ -978,8 +996,19 @@ pub fn handle_openai_conn(
         write_http_resp(&mut stream, "200 OK", "application/json", &body);
         return Ok(());
     }
-    let is_chat = method == "POST" && path == "/v1/chat/completions";
-    let is_comp = method == "POST" && path == "/v1/completions";
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CompatStyle { OpenAi, Anthropic, OllamaChat, OllamaGenerate }
+    let api_style = if method == "POST" && path == "/v1/messages" {
+        CompatStyle::Anthropic
+    } else if method == "POST" && path == "/api/chat" {
+        CompatStyle::OllamaChat
+    } else if method == "POST" && path == "/api/generate" {
+        CompatStyle::OllamaGenerate
+    } else {
+        CompatStyle::OpenAi
+    };
+    let is_chat = api_style != CompatStyle::OpenAi || (method == "POST" && path == "/v1/chat/completions");
+    let is_comp = api_style == CompatStyle::OpenAi && method == "POST" && path == "/v1/completions";
     if !is_chat && !is_comp {
         write_http_resp(&mut stream, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
         return Ok(());
@@ -995,7 +1024,28 @@ pub fn handle_openai_conn(
             break;
         }
     }
-    let body_bytes = &buf[hend..buf.len().min(hend + content_len)];
+    let raw_body = &buf[hend..buf.len().min(hend + content_len)];
+    let raw_body_str = String::from_utf8_lossy(raw_body);
+    let translated_body: Vec<u8> = match api_style {
+        CompatStyle::OpenAi => raw_body.to_vec(),
+        CompatStyle::Anthropic => match crate::compat_api::anthropic_to_openai_json(&raw_body_str, model_name) {
+            Ok((s, _, _)) => s.into_bytes(),
+            Err(e) => {
+                let msg = format!("{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"{}\"}}}}", json_escape(&e));
+                write_http_resp(&mut stream, "400 Bad Request", "application/json", &msg);
+                return Ok(());
+            }
+        },
+        CompatStyle::OllamaChat | CompatStyle::OllamaGenerate => match crate::compat_api::ollama_to_openai_json(&raw_body_str, model_name, api_style == CompatStyle::OllamaGenerate) {
+            Ok((s, _, _)) => s.into_bytes(),
+            Err(e) => {
+                let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+                write_http_resp(&mut stream, "400 Bad Request", "application/json", &msg);
+                return Ok(());
+            }
+        },
+    };
+    let body_bytes = &translated_body[..];
     let mut parser = JsonParser { s: body_bytes, i: 0 };
     let root = match parser.parse_val() {
         Ok(v) => v,
@@ -1169,6 +1219,99 @@ pub fn handle_openai_conn(
     } else if thinking_controls.explicit_budget {
         base_resp_headers.push(("X-Lucy-Think-Budget".to_string(), "unlimited".to_string()));
     }
+    if do_stream && api_style == CompatStyle::Anthropic {
+        let msg_id = format!("msg_lucy_{}", req_id);
+        let mut aw = crate::compat_api::AnthropicSseWriter::new();
+        if aw.write_headers_and_start(&mut stream, &msg_id, model_name, 0).is_err() { return Ok(()); }
+        let mut fr = "end_turn";
+        let mut ct = 0usize;
+        let mut saw_done = false;
+        while let Ok(ev) = rx.recv() {
+            match ev {
+                TokEvent::Delta(d) => {
+                    let mut revs = Vec::new();
+                    router.push(&d, &mut revs);
+                    for rev in &revs {
+                        let r = match rev {
+                            RouterEvent::Reasoning(s) => aw.write_thinking(&mut stream, s),
+                            RouterEvent::Content(s) => aw.write_text(&mut stream, s),
+                            RouterEvent::Tool(_) => Ok(()),
+                        };
+                        if r.is_err() { return Ok(()); }
+                    }
+                }
+                TokEvent::Done { finish_reason, completion_tokens, .. } => {
+                    let mut revs = Vec::new();
+                    router.flush(&mut revs);
+                    for rev in &revs {
+                        match rev {
+                            RouterEvent::Reasoning(s) => { let _ = aw.write_thinking(&mut stream, s); }
+                            RouterEvent::Content(s) => { let _ = aw.write_text(&mut stream, s); }
+                            RouterEvent::Tool(_) => {}
+                        }
+                    }
+                    fr = finish_reason; ct = completion_tokens;
+                    saw_done = true;
+                    break;
+                }
+            }
+        }
+        if saw_done {
+            let _ = aw.finish(&mut stream, fr, ct);
+        } else {
+            let _ = aw.write_error(&mut stream, "worker stream terminated without completion");
+        }
+        return Ok(());
+    }
+    if do_stream && matches!(api_style, CompatStyle::OllamaChat | CompatStyle::OllamaGenerate) {
+        let is_gen = api_style == CompatStyle::OllamaGenerate;
+        if crate::compat_api::write_ollama_ndjson_headers(&mut stream).is_err() { return Ok(()); }
+        let mut pt = 0usize;
+        let mut ct = 0usize;
+        let mut saw_done = false;
+        while let Ok(ev) = rx.recv() {
+            match ev {
+                TokEvent::Delta(d) => {
+                    let mut revs = Vec::new();
+                    router.push(&d, &mut revs);
+                    for rev in &revs {
+                        let line = match rev {
+                            RouterEvent::Reasoning(s) => crate::compat_api::format_ollama_chunk(model_name, is_gen, "", s, false, 0, 0),
+                            RouterEvent::Content(s) => crate::compat_api::format_ollama_chunk(model_name, is_gen, s, "", false, 0, 0),
+                            RouterEvent::Tool(_) => continue,
+                        };
+                        if stream.write_all(line.as_bytes()).is_err() { return Ok(()); }
+                        let _ = stream.flush();
+                    }
+                }
+                TokEvent::Done { prompt_tokens, completion_tokens, .. } => {
+                    let mut revs = Vec::new();
+                    router.flush(&mut revs);
+                    for rev in &revs {
+                        let line = match rev {
+                            RouterEvent::Reasoning(s) => crate::compat_api::format_ollama_chunk(model_name, is_gen, "", s, false, 0, 0),
+                            RouterEvent::Content(s) => crate::compat_api::format_ollama_chunk(model_name, is_gen, s, "", false, 0, 0),
+                            RouterEvent::Tool(_) => continue,
+                        };
+                        let _ = stream.write_all(line.as_bytes());
+                    }
+                    pt = prompt_tokens; ct = completion_tokens;
+                    saw_done = true;
+                    break;
+                }
+            }
+        }
+        if saw_done {
+            let fin = crate::compat_api::format_ollama_chunk(model_name, is_gen, "", "", true, pt, ct);
+            let _ = stream.write_all(fin.as_bytes());
+            let _ = stream.flush();
+        } else {
+            let eline = crate::compat_api::format_ollama_error("worker stream terminated without completion");
+            let _ = stream.write_all(eline.as_bytes());
+            let _ = stream.flush();
+        }
+        return Ok(());
+    }
     if do_stream {
         let mut hdr = String::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n");
         for (k, v) in &base_resp_headers {
@@ -1332,7 +1475,18 @@ pub fn handle_openai_conn(
         base_resp_headers.push(("X-Lucy-Spec-Mean-Accept".to_string(), format!("{:.3}", final_spec.mean_accept())));
         base_resp_headers.push(("X-Lucy-Spec-Steps".to_string(), final_spec.spec_steps.to_string()));
         base_resp_headers.push(("X-Lucy-Spec-Emitted".to_string(), final_spec.spec_emitted_tokens.to_string()));
-        write_http_resp_with_headers(&mut stream, "200 OK", "application/json", &base_resp_headers, &body);
+        match api_style {
+            CompatStyle::OpenAi => write_http_resp_with_headers(&mut stream, "200 OK", "application/json", &base_resp_headers, &body),
+            CompatStyle::Anthropic => {
+                let msg_id = format!("msg_lucy_{}", req_id);
+                let js = crate::compat_api::format_anthropic_nonstream(&msg_id, model_name, &reasoning_acc, &content_acc, eff_fr, pt, ct);
+                write_http_resp_with_headers(&mut stream, "200 OK", "application/json", &base_resp_headers, &js);
+            }
+            CompatStyle::OllamaChat | CompatStyle::OllamaGenerate => {
+                let js = crate::compat_api::format_ollama_chunk(model_name, api_style == CompatStyle::OllamaGenerate, &content_acc, &reasoning_acc, true, pt, ct);
+                write_http_resp_with_headers(&mut stream, "200 OK", "application/json", &base_resp_headers, js.trim_end());
+            }
+        }
     }
     Ok(())
 }

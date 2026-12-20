@@ -1863,6 +1863,94 @@ impl TekkenTokenizer {
         out
     }
 
+    /// 멀티모달 NemoChonk(Mistral 5) 채팅 안전 인코딩: `\x1EIMG{k}\x1F` 센티널 위치에
+    /// `image_tokens[k]` (`[IMG]*w_tok + [IMG_BREAK] ... [IMG_END]`)를 삽입하고
+    /// 프리픽스 캐시 격리용 `(start_token_pos, image_hash)` 스팬 목록을 함께 반환한다.
+    pub fn encode_nemochonk_chat_mm(
+        &self,
+        messages: &[ChatMessage],
+        image_tokens: &[Vec<i32>],
+        image_hashes: &[u64],
+        reasoning_effort: Option<&str>,
+    ) -> (Vec<i32>, Vec<(usize, u64)>) {
+        if image_tokens.is_empty() {
+            return (self.encode_nemochonk_chat(messages, reasoning_effort), Vec::new());
+        }
+        let mut out = Vec::with_capacity(64 + image_tokens.iter().map(|v| v.len()).sum::<usize>());
+        let mut vis_spans: Vec<(usize, u64)> = Vec::with_capacity(image_tokens.len());
+        let bos = self.special_id("<s>").unwrap_or(1);
+        let eos = self.special_id("</s>").unwrap_or(2);
+        let inst_s = self.special_id("[INST]").unwrap_or(3);
+        let inst_e = self.special_id("[/INST]").unwrap_or(4);
+        let sys_s = self.special_id("[SYSTEM_PROMPT]").unwrap_or(17);
+        let sys_e = self.special_id("[/SYSTEM_PROMPT]").unwrap_or(18);
+        let ms_s = self.special_id("[MODEL_SETTINGS]").unwrap_or(36);
+        let ms_e = self.special_id("[/MODEL_SETTINGS]").unwrap_or(37);
+
+        let push_mm_text = |text: &str, out: &mut Vec<i32>, vis_spans: &mut Vec<(usize, u64)>| {
+            let mut rest = text;
+            while let Some(s) = rest.find("\x1EIMG") {
+                if s > 0 {
+                    out.extend(self.encode_ordinary(&rest[..s]));
+                }
+                let after = &rest[s + 4..];
+                if let Some(e) = after.find('\x1F') {
+                    if let Ok(idx) = after[..e].parse::<usize>() {
+                        if idx < image_tokens.len() {
+                            let h = image_hashes.get(idx).copied().unwrap_or(0);
+                            vis_spans.push((out.len(), h));
+                            out.extend_from_slice(&image_tokens[idx]);
+                        }
+                    }
+                    rest = &after[e + 1..];
+                } else {
+                    out.extend(self.encode_ordinary(after));
+                    rest = "";
+                    break;
+                }
+            }
+            if !rest.is_empty() {
+                out.extend(self.encode_ordinary(rest));
+            }
+        };
+
+        out.push(bos);
+        let sys_parts: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect();
+        if !sys_parts.is_empty() {
+            out.push(sys_s);
+            out.extend(self.encode_ordinary(&sys_parts.join("\n")));
+            out.push(sys_e);
+        }
+        if let Some(eff) = reasoning_effort {
+            let e = eff.trim();
+            if matches!(e, "low" | "high" | "max") {
+                out.push(ms_s);
+                let cfg_str = format!("{{\"reasoning_effort\":\"{}\"}}", e);
+                out.extend(self.encode_ordinary(&cfg_str));
+                out.push(ms_e);
+            }
+        }
+        for m in messages {
+            match m.role.as_str() {
+                "user" => {
+                    out.push(inst_s);
+                    push_mm_text(&m.content, &mut out, &mut vis_spans);
+                    out.push(inst_e);
+                }
+                "assistant" => {
+                    out.extend(self.encode_ordinary(&m.content));
+                    out.push(eos);
+                }
+                _ => {}
+            }
+        }
+        (out, vis_spans)
+    }
+
     pub fn encode(&self, text: &str) -> Vec<i32> {
         let mut out = Vec::with_capacity(text.len() / 2 + 8);
         let mut pos = 0usize;

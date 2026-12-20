@@ -786,15 +786,39 @@ fn handle_client(router: Arc<SmartRouter>, mut client: TcpStream) {
     };
 
     if req.method == "OPTIONS" {
-        write_simple_resp(&mut client, "204 No Content", "text/plain", "");
+        let _ = crate::compat_api::write_cors_preflight(&mut client);
         return;
     }
 
     let path_only = req.path.split('?').next().unwrap_or("/");
-    if req.method == "GET" && path_only == "/health" {
+    if req.method == "GET" && (path_only == "/ui" || (path_only == "/" && crate::compat_api::wants_html(req.header("accept")))) {
+        let _ = crate::compat_api::write_html_resp(&mut client, crate::compat_api::PLAYGROUND_HTML);
+        return;
+    }
+    if req.method == "GET" && (path_only == "/health" || path_only == "/") {
         let (ok, body) = router.health_json();
         let status = if ok { "200 OK" } else { "503 Service Unavailable" };
         write_simple_resp(&mut client, status, "application/json", &body);
+        return;
+    }
+    if req.method == "GET" && path_only == "/api/version" {
+        let _ = crate::compat_api::write_json_ok(&mut client, crate::compat_api::ollama_version_json());
+        return;
+    }
+    if req.method == "GET" && path_only == "/api/tags" {
+        let mut uniq: Vec<(&str, bool)> = Vec::new();
+        for b in &router.backends {
+            if !uniq.iter().any(|(m, _)| *m == b.model.as_str()) {
+                uniq.push((b.model.as_str(), true));
+            }
+        }
+        if uniq.is_empty() { uniq.push(("lucy", true)); }
+        let _ = crate::compat_api::write_json_ok(&mut client, &crate::compat_api::ollama_tags_multi_json(&uniq));
+        return;
+    }
+    if req.method == "POST" && path_only == "/api/show" {
+        let mname = router.backends.first().map(|b| b.model.as_str()).unwrap_or("lucy");
+        let _ = crate::compat_api::write_json_ok(&mut client, &crate::compat_api::ollama_show_json(mname, 16384, true));
         return;
     }
     if req.method == "GET" && path_only == "/v1/models" {

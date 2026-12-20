@@ -6,9 +6,9 @@
   <img src="https://img.shields.io/badge/Rust-Pure%20Rust%202021-orange?style=flat-square&logo=rust" alt="Pure Rust">
   <img src="https://img.shields.io/badge/CUDA-sm__60%20Pascal%20..%20sm__121%20Blackwell%20GB10-76B900?style=flat-square&logo=nvidia" alt="CUDA sm_60 to sm_121">
   <img src="https://img.shields.io/badge/Runtime-Zero%20Python%20%C2%B7%203%20MB%20Binary-0284C7?style=flat-square" alt="Zero Python 3 MB Binary">
-  <img src="https://img.shields.io/badge/API-OpenAI%20HTTP%2FSSE-10B981?style=flat-square" alt="OpenAI API">
+  <img src="https://img.shields.io/badge/API-OpenAI%20%C2%B7%20Anthropic%20%C2%B7%20Ollama%20%C2%B7%20Web%20UI-10B981?style=flat-square" alt="OpenAI API">
   <a href="https://github.com/lucy-labs/lucy-engine/actions/workflows/ci.yml"><img src="https://github.com/lucy-labs/lucy-engine/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.2"><img src="https://img.shields.io/github/v/release/lucy-labs/lucy-engine?style=flat-square&color=0ea5e9" alt="Release"></a>
+  <a href="https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.5"><img src="https://img.shields.io/github/v/release/lucy-labs/lucy-engine?style=flat-square&color=0ea5e9" alt="Release"></a>
   <img src="https://img.shields.io/badge/License-MIT-slate?style=flat-square" alt="MIT License">
 </p>
 
@@ -65,6 +65,12 @@
 
 ## 최근 업데이트
 
+- **2026-12-20 (`v1.5.5` · Tesla V100 · P100 네이티브 50L/30L 비전, `1× 16GB` 풀 VRAM, `4.32×` 무손실 `T=0.7`, 웹 UI · Anthropic/Ollama API)** — **Tesla V100 (`sm_70`)** 및 **Tesla P100 (`sm_60`)** 전용으로 양 모델 네이티브 비전, 단일 16GB 카드 풀 VRAM, 무손실 전 어휘 샘플링 가속, 멀티 프로토콜 API 및 내장 웹 UI를 완성하고 프리빌드 바이너리 3종(`v100-nvlink` · `v100-pcie` · `p100`)을 공개했습니다:
+  - **양 모델 네이티브 CUDA 비전 (`vision_v155_sm70.cuh`)**: **Muse-Glimmer-1.5-30B** 50층 ViT(`Vram` `380.9 ms` `1.54 GiB` / `Stream` `421.9 ms` **`0 MiB`**, `cosine=0.999933`)와 **Mistral 5 (`95B`)** 30층 Pixtral ViT(`Vram` `155.1 ms` `3.11 GiB` / `Stream` `507.4 ms` **`0 MiB`**, `cosine=0.999971`)를 순수 Rust + CUDA로 구현하고, 남은 VRAM에 따른 `auto` 계층 전환과 프리픽스 캐시 이미지 격리를 적용했습니다.
+  - **단일 `1× 16GB` 풀 VRAM (`1× P100 16GB` · `1× V100 16GB`)**: `HostFq4Embed` 호스트 임베딩 오프로드와 저VRAM `RankScratch`를 자동 활성화해 **P100 16GB 단 1장**에서 추가 플래그 없이 `Muse-Glimmer-1.5-30B` (`16K` 컨텍스트 + `DFlash-2` + 50L 스트림 비전, 실사용 `16,009 MiB` / 비전 피크 `16,033 MiB`, `T=0` `8.93 tok/s`, 비전 TTFT `1,212.8 ms`)가 완주합니다.
+  - **무손실 `T=0.7 (top_k=0)` `4.32×` 가속**: GPU FP64 `sum_exp` 커널과 `top_p` 경계(`±1e-4`) 전체 어휘 폴백으로 수학적 분포 동일성을 100% 보존하면서 `4× V100` Muse-Glimmer `T=0.7 top_k=0` 처리 속도를 **`26.05 → 112.54 tok/s` (`4.32×`)**, 구조화 출력을 **`39.32 → 151.69 tok/s` (`3.86×`)**로 끌어올렸습니다.
+  - **`4× V100 NVLink` 다중 배치 및 `128K` 장문 실측 완료**: Mistral 5 `TP4 C=64` **`1,076.40 tok/s`** (`C=32` 무손실 `T=0.7` `806.52 tok/s`), Muse-Glimmer `TP4 C=64` **`576.92 tok/s`** · `TP1×4 C=128` **`732.91 tok/s`**; `128K` 풀 VRAM에서 Muse **27슬롯**(`91.2K` 웜 캐시 **`584.3 ms` · `347.0×`**), Mistral 5 **13슬롯**(`33.8K` 웜 캐시 **`533.9 ms` · `123.6×`**) 실측 완료.
+  - **내장 웹 채팅 UI · Anthropic `/v1/messages` · Ollama `/api/*` (`compat_api.rs`)**: 추가 프록시 없이 브라우저에서 `GET /ui` (또는 `GET /`)로 이미지 첨부·`<think>` 접기·토큰/초 HUD가 포함된 다크 웹 UI를 바로 사용할 수 있으며, Claude Code(`/v1/messages`)와 Ollama 클라이언트(`/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/version`)를 네이티브 지원합니다.
 - **2026-12-20 (`v1.5.4` · V100 · P100 연속 배칭 · 무손실 `T>0` 투기 · 아키텍처 최적화)** — **Muse-Glimmer-1.5-30B**와 **Mistral 5 (`NemoChonk-Nano-95B-A7B`)** 양쪽 엔진을 `C=1` 전용에서 **`C=1..64` 연속 배칭 + 무손실 `T>0` 투기 디코딩 + V100/P100 전용 커널 최적화**로 대폭 업그레이드했습니다:
   - **Muse-Glimmer-1.5-30B (`--serve-muse-glimmer`)**: `MAX_BATCH=64` 연속 배칭(VRAM 자동 `max_slots` 산출, `LUCY_MUSE_MAX_SLOTS`), 무손실 `T>0` `DFlash-2` 기각 샘플링(전 어휘 `top_k=0` 및 `top_k<=64` 모두 지원), `PinnedArHost` 병렬 PCIe AllReduce, `ArMode::P2pGpu` NVLink, V100 `sm_70` `M=17..64` WMMA, P100 `sm_60` 무-HBM 역양자화 타일 커널 `sm60_mg_fq4_hfma2_tiled_kernel<8/16>`(`M=5..24` 적용, `M>=25` cuBLAS 자동 전환) 및 비-NVLink PCIe P2P 데드락 영구 차단 가드(`v100_sm70_mg_p2p_nvlink_ok`)를 적용했습니다. **`4× P100` 실측**: `TP4 C=8` **`73.46 tok/s`**(`+130.6%`), `C=16` **`87.16 tok/s`**(`+66.9%`), `C=64` **`109.54 tok/s`**; 동일 소켓 `PHB` **`TP2×2` (`DF=0`) `C=64` `112.04 tok/s`**(`C=92` 0오류, 4× P100 최고 처리량); `DF=1` `C=1` `T=0.0`/`0.7` 모두 `0/4` 일치.
   - **Mistral 5 (`NemoChonk-Nano-95B-A7B`, `--serve-nemochonk-tp4`)**: `MAX_BATCH=64` 연속 배칭(멀티슬롯 배치 커널 4종: `gdp_conv3_silu`·`gdp_rank3`·`fp4_pack_e8m0`·`mqa_nope`, `LUCY_NEMOCHONK_MAX_SLOTS`), 무손실 `T>0` `MTP-3` 기각 샘플링, `PinnedArHost` 병렬 PCIe AllReduce + MoE 통합 `72 AR/step` AllReduce, `MAX_C=8` MXFP4 LatentMoE 그룹 커널(`M=5..24` `c4`, `M>=25` `c8`), `ArMode::P2pGpu` NVLink를 적용했습니다. **`4× P100` 실측**: `C=1` 비투기 **`69.87 tok/s`**(`+61%`), `MTP-3` **`83.36 tok/s`**(피크 `106.86`, `+20.6%`), 무손실 `T=0.7` `MTP-3` **`80.13 tok/s`**(피크 `105.82`), `8K` `C=15` **`236.56 tok/s`**, **`4K` `C=28` `325.93 tok/s`**(`11.66 tok/s/req`, `0/4` 일치).
@@ -196,11 +202,93 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 | **4× V100 32GB** (`sm_70` `TP4` 4-랭크 분산) | `4× 32GB` HBM2 (`48/48`) | — | **`106.2~108.0 tok/s`** | **`155.3 tok/s`** | **`623.7 tok/s`** (`C=16` 정형) | `C=32` `594.6 tok/s` · GPU 패킹 KV |
 | **1× GB10 128GB** (`sm_121a` `TP1` 순수 GGUF) | `98 GiB` 통합 (`48/48`) | `29.4 tok/s` | `62.4` (`T=0.7` **`66.0`**) `tok/s` | **`108.8 tok/s`** | **`227.6 tok/s`** (`C=8` 코드) | `29K`: **`13.9 ms`** (`2,495×`) · 정형 `218.0` |
 
+### `v1.5.5` 통합 실측 — 네이티브 비전 · `1× 16GB` · `4× V100` 연속 배칭 · `128K` 가용 컨텍스트 (**Tesla V100 · P100 전용**)
+
+![Lucy Engine v1.5.5 V100 · P100 실측 벤치마크 리포트](docs/lucy_v155_benchmarks_ko.png)
+
+> **V100 · P100 전용 릴리즈 투명성**: 아래 표의 모든 수치는 **Tesla V100 SXM2 32GB (`sm_70`, NVLink, 1012 MHz HBM2)** 및 **Tesla P100 PCIe 16GB (`sm_60`)** 실기 HTTP/SSE 종단간 측정치(`0 NaN`, `0` 오류, `0` CUDA Xid)입니다. 바이너리는 `rpath=$ORIGIN`으로 링크되어 [GitHub Releases `v1.5.5`](https://github.com/lucy-labs/lucy-engine/releases/tag/v1.5.5)에서 아키텍처별 프리빌드 3종(`v100-nvlink` · `v100-pcie` · `p100`)을 받아 압축 해제 직후 바로 실행할 수 있습니다.
+
+#### 1) 하드웨어별 가용 컨텍스트 (`기본 / 최대` · 슬롯 수 · 슬롯당 KV 메모리)
+
+| 모델 · 하드웨어 구성 | 기본 권장 컨텍스트 | 최대 컨텍스트 (실측/가용) | 동시 슬롯 수 (`max_slots`) | 슬롯당 KV 메모리 (GPU당) | 비고 (자동 구성) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Muse-Glimmer 30B · `4× V100 32GB` (`TP4`)** | `16K` (`16,384`) | **`128K` (`131,072`)** | `16K`: `64` / **`128K`: `27`** | `16K`: `145 MiB` / `128K`: `873 MiB` | `128K` 실측 `29.1 GiB/GPU`, `50L` 비전 `Vram` |
+| **Muse-Glimmer 30B · `2× V100 32GB` (`TP2`)** | `16K` (`16,384`) | **`128K` (`131,072`)** | `16K`: `64` / `128K`: `~18` | `16K`: `145 MiB` / `128K`: `873 MiB` | `39L` SWA(`2,176t`) + `13L` 글로벌 FP16 |
+| **Muse-Glimmer 30B · `1× V100 32GB` (`TP1`)** | `16K` (`16,384`) | **`128K` (`131,072`)** | `16K`: `30+` / `128K`: `5` | `16K`: `291 MiB` / `128K`: `1.71 GiB` | `16GB` 프로파일 시 `HostEmb` + `Stream` 비전 |
+| **Muse-Glimmer 30B · `4× P100 16GB` (`TP4`/`TP2×2`)** | `16K` (`16,384`) | **`128K` (`131,072`)** | `16K`: `64` (`TP2×2`: `92`) / `128K`: `~9` | `16K`: `145 MiB` / `128K`: `873 MiB` | `16K` 64~92슬롯 풀 병렬 서빙 |
+| **Muse-Glimmer 30B · `2× P100 16GB` (`TP2`)** | `16K` (`16,384`) | **`64K` (`65,536`)** | **`16K`: `40`** / `64K`: `~11` | `16K`: `145 MiB` / `64K`: `457 MiB` | 실측 `15.0 GiB/GPU`, `Stream` 비전 `0 MiB` |
+| **Muse-Glimmer 30B · `1× P100 16GB` (`TP1`)** | **`16K` (`16,384`)** | **`16K` (`16,384`)** | **`1`** (단일 카드 풀 VRAM) | `16K`: `291 MiB` | **자동 `HostEmb` + `Stream` 비전 + `DFlash-2`** (`16.01 GiB`) |
+| **Mistral 5 95B · `4× V100 32GB` (`TP4`)** | `16K` (`16,384`) | **`128K` (`131,072`)** | `16K`: `64` / **`128K`: `13`** | `16K`: `143 MiB` / `128K`: `1.07 GiB` | `128K` 실측 `30.8 GiB/GPU`, `vision=stream` 자동 |
+| **Mistral 5 95B · `4× P100 16GB` (`TP4`)** | `4K` / `8K` | **`64K` (`65,536`)** | `4K`: **`28`** / `8K`: **`15`** / `16K`: `7` / `64K`: `1` | `4K`: `41 MiB` / `16K`: `143 MiB` / `64K`: `553 MiB` | `LUCY_NEMOCHONK_HOST_EMB=1` 필수 |
+
+#### 2) `4× V100 32GB NVLink` `128K` 구간별 장문 콜드 vs 웜 프리픽스 캐시 실측
+
+| 모델 (`4× V100`, `max_seq=131072`) | 프롬프트 길이 | 콜드 프리필 TTFT (속도) | 웜 프리픽스 캐시 TTFT (가속) | 장문 디코드 속도 | 슬롯 · VRAM |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Muse-Glimmer-1.5-30B (`TP4`)** | `5,826` 토큰 (`5.8K`) | `5.35초` (`1,088.2 tok/s`) | **`95.3 ms`** (**`56.2×`**) | **`103.10 tok/s`** | `27슬롯` · `29.1 GiB/GPU` |
+| **Muse-Glimmer-1.5-30B (`TP4`)** | `45,675` 토큰 (`45.7K`) | `69.03초` (`661.7 tok/s`) | **`324.1 ms`** (**`213.0×`**) | **`46.44 tok/s`** | `27슬롯` · `29.1 GiB/GPU` |
+| **Muse-Glimmer-1.5-30B (`TP4`)** | `91,222` 토큰 (`91.2K`) | `202.74초` (`450.0 tok/s`) | **`584.3 ms`** (**`347.0×`**) | **`28.29 tok/s`** | `27슬롯` · `29.1 GiB/GPU` |
+| **Mistral 5 95B (`TP4`)** | `4,237` 토큰 (`4.2K`) | `4.25초` (`997.9 tok/s`) | **`104.7 ms`** (**`40.5×`**) | **`89.65 tok/s`** | `13슬롯` · `30.8 GiB/GPU` |
+| **Mistral 5 95B (`TP4`)** | `33,763` 토큰 (`33.8K`) | `66.01초` (`511.5 tok/s`) | **`533.9 ms`** (**`123.6×`**) | **`52.58 tok/s`** | `13슬롯` · `30.8 GiB/GPU` |
+
+#### 3) `4× V100 32GB NVLink` 연속 배칭 확장 (`C=1..64/128`) & 무손실 `T=0.7 (top_k=0)` `4.32×` 가속
+
+| 모델 · 구성 (`4× V100 NVLink`) | `C=1` `T=0.0` | `C=1` 무손실 `T=0.7 (top_k=0)` | `C=8` / `C=16` | `C=32` | 최대 처리량 (우승 구성) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Mistral 5 95B (`TP4`, `MTP-3`)** | `149.95` (정형 `162.23`) | `122.22` (정형 `176.97` · `k=40` `133.97`) | `468.96` / **`700.35`** | **`892.22`** (`T=0.7` **`806.52`**) | **`1,076.40 tok/s`** (`TP4 C=64`) |
+| **Muse-Glimmer 30B (`TP4`, `DFlash-2`)** | `104.79` (정형 `142.59`) | **`112.54`** (**`4.32×`**, 정형 **`151.69`**) | `291.39` / **`439.68`** | **`532.45`** | **`576.92 tok/s`** (`TP4 C=64`) |
+| **Muse-Glimmer 30B (`TP2×2` / `TP1×4`)** | — | `v1.5.4` `26.05 → 112.54 tok/s` | — | — | `TP2×2 C=128`: `676.71` / **`TP1×4 C=128`: `732.91 tok/s`** |
+
+#### 4) 네이티브 비전 (`50L / 30L`) 및 `1×/2× P100-16GB` · `1× V100` 16GB 프로파일 실측
+
+| 모델 · 하드웨어 · 모드 | 추가 VRAM | 비전 인코딩 / VLM TTFT | 정합성 (`cosine`) | 텍스트 디코드 (`T=0.0` / `T=0.7 k=0`) | 비고 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Muse 50L ViT · `V100` `Vram`** | `1,575.5 MiB` | **`380.9 ms`** | `0.999933` | `104.79` / `112.54 tok/s` (`4× V100`) | 50층 ViT + `2×2` 스페이셜 머지 |
+| **Muse 50L ViT · `V100` `Stream`** | **`0 MiB`** | **`421.9 ms`** | `0.999933` | 상동 | 레이어별 핀드 H2D 스트리밍 (`+41 ms`) |
+| **Mistral 5 30L Pixtral · `V100` `Vram`** | `3,184.5 MiB` | **`155.1 ms`** | `0.999971` | `149.95` / `122.22 tok/s` (`4× V100`) | 30층 Pixtral ViT + `2D RoPE` |
+| **Mistral 5 30L Pixtral · `V100` `Stream`** | **`0 MiB`** | **`507.4 ms`** | `0.999971` | 상동 | `128K` 시 자동 전환 (`0 MiB` 상주) |
+| **Muse 30B · `1× P100 16GB` (`TP1` 자동)** | **`0 MiB`** (`Stream`) | **`1,212.8 ms`** (VLM TTFT) | `100%` 정답 | **`8.93`** / **`8.26 tok/s`** | 총 `16,009 MiB` (비전 피크 `16,033 MiB`, `16K` 1슬롯) |
+| **Muse 30B · `2× P100 16GB` (`TP2`)** | **`0 MiB`** (`Stream`) | **`1,173.7 ms`** (VLM TTFT) | `100%` 정답 | **`14.40`** / **`15.62 tok/s`** | 총 `15.0 GiB/GPU` (`16K` 40슬롯) |
+| **Muse 30B · `1× V100` (`16GB` 프로파일)** | **`0 MiB`** (`Stream`) | **`612.8 ms`** (VLM TTFT) | `100%` 정답 | **`37.58`** / **`33.23 tok/s`** | `LUCY_MUSE_HOST_EMB=1` + `Stream` 비전 |
+
+<details>
+<summary><b>v1.5.5 프리빌드 원클릭 실행 · 내장 웹 UI · Anthropic(Claude Code) · Ollama · 신규 환경변수 5종</b></summary>
+
+```bash
+# 1. 프리빌드 다운로드 (아키텍처 선택: v100-nvlink / v100-pcie / p100)
+tar -xzf lucy-engine-v1.5.5-linux-x86_64-v100-nvlink.tar.gz
+cd lucy-engine-v1.5.5-linux-x86_64-v100-nvlink
+
+# 2. 1× P100 16GB 단일 카드 Muse-Glimmer (비전 + DFlash-2 + HostEmb 완전 자동)
+./lucy-engine --serve-muse-glimmer ./models/Muse-Glimmer-1.5-30B-INT4 0 0.0.0.0:18097 16384 muse-glimmer-1.5-30b
+
+# 3. 4× V100 128K 장문 + 50L 네이티브 비전 서빙 (27슬롯)
+./lucy-engine --serve-muse-glimmer ./models/Muse-Glimmer-1.5-30B-INT4 0,1,2,3 0.0.0.0:18097 131072 muse-glimmer-1.5-30b
+
+# 4. 4× V100 Mistral 5 95B + 30L Pixtral 비전 서빙 (16K 64슬롯 / 128K 13슬롯)
+./lucy-engine --serve-nemochonk-tp4 ./models/NemoChonk-Nano-95B-A7B-MXFP4 0,1,2,3 0.0.0.0:18095 16384 mistral-5-95b
+
+# 5. 내장 다크 웹 채팅 UI (이미지 첨부 · <think> 접기 · tok/s HUD): 브라우저에서 http://<서버IP>:18097/ui 접속
+# 6. Claude Code (Anthropic /v1/messages) 즉시 연동:
+ANTHROPIC_BASE_URL=http://127.0.0.1:18097 ANTHROPIC_API_KEY=lucy claude
+# 7. Ollama API 호환 엔드포인트: /api/chat · /api/generate · /api/tags · /api/show · /api/version
+```
+
+| `v1.5.5` 신규 환경변수 | 기본값 | 설명 |
+| --- | --- | --- |
+| `LUCY_MUSE_VISION_MODE` | `auto` | Muse 50L ViT 배치 (`auto` / `vram` / `stream` / `off`). 여유 VRAM 부족 시 자동 `stream`(`0 MiB`) |
+| `LUCY_MUSE_VISION_MAX_TOKENS` | `1024` | 이미지당 최대 비전 토큰 예산(극단 종횡비 자동 클램프 포함) |
+| `LUCY_MUSE_HOST_EMB` | `auto` | 호스트 임베딩 오프로드 (`1× 16GB` 카드에서 자동 활성화) |
+| `LUCY_NEMOCHONK_VISION_MODE` | `auto` | Mistral 5 30L Pixtral ViT 배치 (`auto` / `vram` / `stream` / `off`) |
+| `LUCY_VISION_ALLOW_REMOTE_URL` | `0` | 원격 `http(s)://` 이미지 URL 허용 여부(기본 차단, 허용 시 공개 IP 핀닝 SSRF 방어) |
+
+</details>
+
 ### 모델 3 & 4 — `Mistral 5` · `Muse-Glimmer-1.5-30B` 연속 배칭 · 무손실 `T>0` · 최대 병렬 처리량 조건 (**V100 · P100 · `v1.5.4`**)
 
 ![Lucy Engine v1.5.4 Muse-Glimmer 및 Mistral 5 연속 배칭·최적화 실측 리포트 (V100 · P100)](docs/lucy_v154_parallel_ko.png)
 
-> **측정 투명성**: 아래 연속 배칭·무손실 `T=0.7` 다중 요청 수치는 **`4× Tesla P100-PCIE-16GB` (`sm_60`)** 실기 OpenAI HTTP/SSE 종단간 측정치(`0/4` 토큰 일치, `0` 오류, `0` Xid)입니다. **Tesla V100 (`sm_70`)** `C=1` 수치는 `v1.5.3` 실측치이며, `v1.5.4`의 `sm_70` `M=17..64` WMMA·`MAX_BATCH=64`·`ArMode::P2pGpu`·`72 AR/step` 통합·무손실 `T>0` 커널은 빌드·ABI(384 심볼)·단위 테스트 검증을 마쳤습니다(V100 다중 배치 실측은 추후 업데이트 예정).
+> **측정 투명성**: 아래 연속 배칭·무손실 `T=0.7` 다중 요청 수치는 **`4× Tesla P100-PCIE-16GB` (`sm_60`)** 실기 OpenAI HTTP/SSE 종단간 측정치(`0/4` 토큰 일치, `0` 오류, `0` Xid)입니다. **Tesla V100 (`sm_70`)** `C=1` 수치는 `v1.5.3` 실측치이며, `v1.5.4`의 `sm_70` `M=17..64` WMMA·`MAX_BATCH=64`·`ArMode::P2pGpu`·`72 AR/step` 통합·무손실 `T>0` 커널은 빌드·ABI(384 심볼)·단위 테스트 검증을 마쳤습니다(4× V100 `C=1..64/128` 및 `128K` 구간별 실측은 위 `v1.5.5` 섹션에 반영 완료).
 
 #### `4× Tesla P100-PCIE-16GB` (`sm_60`) `v1.5.4` 연속 배칭 및 무손실 `T=0.7` 실측
 

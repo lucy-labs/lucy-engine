@@ -67,6 +67,7 @@ pub fn nemochonk_prefix_cache_bytes_from_env() -> usize {
 pub struct NemoPrefixEntry {
     pub id: u64,
     pub tokens: Vec<i32>,
+    pub vis_spans: Vec<(usize, u64)>,
     pub has_mtp: bool,
     pub gdp_ranks: [Vec<u8>; 4],
     pub dsa_shared: Vec<u8>,
@@ -125,6 +126,15 @@ impl NemoPrefixCache {
 
     /// Longest compatible prefix strictly shorter than `prompt_ids.len()` so the last token runs forward for logits.
     pub fn lookup_longest(&mut self, prompt_ids: &[i32], need_mtp: bool) -> Option<std::sync::Arc<NemoPrefixEntry>> {
+        self.lookup_longest_mm(prompt_ids, &[], need_mtp)
+    }
+
+    pub fn lookup_longest_mm(
+        &mut self,
+        prompt_ids: &[i32],
+        vis_spans: &[(usize, u64)],
+        need_mtp: bool,
+    ) -> Option<std::sync::Arc<NemoPrefixEntry>> {
         if self.cap_bytes == 0 || prompt_ids.len() < 2 {
             return None;
         }
@@ -139,8 +149,11 @@ impl NemoPrefixCache {
                 continue;
             }
             if prompt_ids[..elen] == e.tokens[..] {
-                best_len = elen;
-                best_idx = Some(i);
+                let vis_ok = vis_spans.iter().copied().filter(|&(p, _)| p < elen).eq(e.vis_spans.iter().copied());
+                if vis_ok {
+                    best_len = elen;
+                    best_idx = Some(i);
+                }
             }
         }
         if let Some(idx) = best_idx {
@@ -157,12 +170,16 @@ impl NemoPrefixCache {
     }
 
     pub fn should_save(&self, tokens: &[i32], has_mtp: bool, est_bytes: usize) -> bool {
+        self.should_save_mm(tokens, &[], has_mtp, est_bytes)
+    }
+
+    pub fn should_save_mm(&self, tokens: &[i32], vis_spans: &[(usize, u64)], has_mtp: bool, est_bytes: usize) -> bool {
         if self.cap_bytes == 0 || tokens.is_empty() || est_bytes == 0 || est_bytes > self.cap_bytes {
             return false;
         }
+        let prefix_vis: Vec<(usize, u64)> = vis_spans.iter().copied().filter(|&(p, _)| p < tokens.len()).collect();
         for (_, e) in &self.entries {
-            if e.tokens.as_slice() == tokens {
-                // Already cached with at least the requested MTP coverage
+            if e.tokens.as_slice() == tokens && e.vis_spans == prefix_vis {
                 if !has_mtp || e.has_mtp {
                     return false;
                 }
@@ -172,6 +189,17 @@ impl NemoPrefixCache {
     }
 
     pub fn insert(&mut self, tokens: Vec<i32>, has_mtp: bool, gdp_ranks: [Vec<u8>; 4], dsa_shared: Vec<u8>) {
+        self.insert_mm(tokens, Vec::new(), has_mtp, gdp_ranks, dsa_shared)
+    }
+
+    pub fn insert_mm(
+        &mut self,
+        tokens: Vec<i32>,
+        vis_spans: Vec<(usize, u64)>,
+        has_mtp: bool,
+        gdp_ranks: [Vec<u8>; 4],
+        dsa_shared: Vec<u8>,
+    ) {
         if self.cap_bytes == 0 || tokens.is_empty() {
             return;
         }
@@ -179,9 +207,9 @@ impl NemoPrefixCache {
         if bytes == 0 || bytes > self.cap_bytes {
             return;
         }
-        if let Some(pos) = self.entries.iter().position(|(_, e)| e.tokens == tokens) {
+        let prefix_vis: Vec<(usize, u64)> = vis_spans.into_iter().filter(|&(p, _)| p < tokens.len()).collect();
+        if let Some(pos) = self.entries.iter().position(|(_, e)| e.tokens == tokens && e.vis_spans == prefix_vis) {
             if self.entries[pos].1.has_mtp && !has_mtp {
-                // Preserve existing MTP-capable snapshot; do not downgrade to has_mtp=false
                 self.clock = self.clock.saturating_add(1);
                 self.entries[pos].0 = self.clock;
                 return;
@@ -210,6 +238,7 @@ impl NemoPrefixCache {
         let entry = std::sync::Arc::new(NemoPrefixEntry {
             id,
             tokens,
+            vis_spans: prefix_vis,
             has_mtp,
             gdp_ranks,
             dsa_shared,
@@ -248,6 +277,7 @@ pub fn verify_greedy_mtp_draft(drafts: &[i32], target_argmax: &[i32]) -> (usize,
 pub struct NemoChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
+    pub images: Vec<String>,
     pub max_tokens: usize,
     pub stream: bool,
     pub sampling: SamplingParams,
@@ -331,6 +361,7 @@ pub fn parse_nemochonk_openai_request(body: &str, default_model: &str) -> Result
     }
 
     let mut messages = Vec::new();
+    let mut images: Vec<String> = Vec::new();
     if let Some(JsonVal::Arr(arr)) = root.get("messages") {
         for m in arr {
             let role = match m.get("role") {
@@ -341,9 +372,32 @@ pub fn parse_nemochonk_openai_request(body: &str, default_model: &str) -> Result
                 Some(JsonVal::Str(c)) => c.clone(),
                 Some(JsonVal::Arr(parts)) => {
                     let mut joined = String::new();
+                    let mut msg_has_img = false;
                     for part in parts {
+                        if let Some(iu) = part.get("image_url") {
+                            let url_opt = match iu {
+                                JsonVal::Str(s) => Some(s.as_str()),
+                                JsonVal::Obj(_) => iu.get("url").and_then(|v| v.as_str()),
+                                _ => None,
+                            };
+                            if let Some(u) = url_opt {
+                                if !u.is_empty() {
+                                    if role != "user" {
+                                        return Err("이미지는 user 역할 메시지에만 첨부할 수 있습니다".to_string());
+                                    }
+                                    msg_has_img = true;
+                                    let idx = images.len();
+                                    images.push(u.to_string());
+                                    joined.push_str(&format!("\x1EIMG{}\x1F", idx));
+                                }
+                            }
+                        }
                         if let Some(JsonVal::Str(t)) = part.get("text") {
-                            joined.push_str(t);
+                            if msg_has_img {
+                                joined.push_str(&t.replace(['\x1E', '\x1F'], ""));
+                            } else {
+                                joined.push_str(t);
+                            }
                         }
                     }
                     joined
@@ -360,6 +414,7 @@ pub fn parse_nemochonk_openai_request(body: &str, default_model: &str) -> Result
     Ok(NemoChatRequest {
         model,
         messages,
+        images,
         max_tokens,
         stream,
         sampling,
@@ -918,7 +973,9 @@ mod cuda_impl {
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use crate::nemochonk_prep::ml5_ffi::*;
+    use crate::compat_api;
     use crate::nemochonk_prep::{NemoChonkConfig, NemoChonkWeightsIndex, NemoLayerKind};
+    use crate::nemochonk_vision::{nemo_vision_mode_from_env, NemoVisionTower, NC_IMG_TOKEN_ID};
     use crate::serve_http::{json_escape, sample_from_candidates};
     use crate::tokenizer::TekkenTokenizer;
 
@@ -1000,6 +1057,10 @@ mod cuda_impl {
             d_slot_ids: *const i32, d_positions: *const i32,
             b: i32, max_seq: i32, max_slots: i32, n_q_heads: i32, head_dim: i32,
             sm_scale: f32, skip_gt_kv: i32, st: *mut c_void,
+        ) -> i32;
+        fn v100_sm70_vis_scatter_rows_f16(
+            dst_f16: *mut c_void, src_f16: *const c_void, dst_rows: *const i32,
+            n_rows: i32, d: i32, st: *mut c_void,
         ) -> i32;
     }
 
@@ -1280,6 +1341,8 @@ mod cuda_impl {
         d_p2p_bar_ptrs: DevBuf,
         d_p2p_base_seq: DevBuf,
         d_p2p_timeout: DevBuf,
+        d_vis_rows: DevBuf,
+        d_vis_emb: DevBuf,
     }
 
     impl RankScratch {
@@ -1359,6 +1422,8 @@ mod cuda_impl {
                 d_p2p_bar_ptrs: DevBuf::alloc(dev_id, 4 * std::mem::size_of::<u64>())?,
                 d_p2p_base_seq: DevBuf::alloc(dev_id, 4)?,
                 d_p2p_timeout: DevBuf::alloc(dev_id, 4)?,
+                d_vis_rows: DevBuf::alloc(dev_id, c * 4)?,
+                d_vis_emb: DevBuf::alloc(dev_id, c * 3072 * 2)?,
             })
         }
     }
@@ -3164,6 +3229,7 @@ mod cuda_impl {
     }
 
     /// 순수 GPU 커널만 enqueue하는 44층 백본 포워드 (CUDA Graph 캡처·Eager 공용, `sc.emb_f16` 사전 적재 전제).
+    #[allow(clippy::too_many_arguments)]
     fn run_backbone_layers_gpu(
         rm: &RankModel,
         cfg: &NemoChonkConfig,
@@ -3175,12 +3241,40 @@ mod cuda_impl {
         save_hist: bool,
         ar: &mut ArMode<'_>,
     ) -> Result<(), String> {
+        run_backbone_layers_gpu_vis(rm, cfg, bus, slot, m, pos_start, d_pos_opt, save_hist, None, ar)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_backbone_layers_gpu_vis(
+        rm: &RankModel,
+        cfg: &NemoChonkConfig,
+        bus: &SharedPeerBus,
+        slot: usize,
+        m: usize,
+        pos_start: usize,
+        d_pos_opt: Option<*const i32>,
+        save_hist: bool,
+        vis_inject: Option<(&[i32], &[u16])>,
+        ar: &mut ArMode<'_>,
+    ) -> Result<(), String> {
         let st = rm.stream.raw;
         let mi = m as i32;
         let sc = &rm.sc;
         unsafe {
             if let Some(ref te) = rm.tok_emb {
                 ck(v100_sm70_ml5_embed_lookup_f16(sc.d_tok_ids.as_i32(), te.ptr, sc.emb_f16.ptr, mi, 3072, rm.vocab_size as i32, st), "emb_lookup")?;
+            }
+            if let Some((vis_rows, vis_f16)) = vis_inject {
+                if !vis_rows.is_empty() {
+                    let n_vis = vis_rows.len();
+                    if vis_f16.len() < n_vis * 3072 {
+                        return Err(format!("NC vision embed slice too short: {} < {}", vis_f16.len(), n_vis * 3072));
+                    }
+                    ck(v100_sm70_memcpy_h2d(sc.d_vis_rows.ptr, vis_rows.as_ptr() as *const c_void, n_vis * 4, st), "nc_vis_rows")?;
+                    ck(v100_sm70_memcpy_h2d(sc.d_vis_emb.ptr, vis_f16.as_ptr() as *const c_void, n_vis * 3072 * 2, st), "nc_vis_emb")?;
+                    ck(v100_sm70_vis_scatter_rows_f16(sc.emb_f16.ptr, sc.d_vis_emb.ptr, sc.d_vis_rows.as_i32(), n_vis as i32, 3072, st), "nc_vis_scatter")?;
+                    ck(v100_sm70_stream_sync(st), "nc_vis_scatter_sync")?;
+                }
             }
             ck(v100_sm70_ml5_wide_init_f16_to_f32(sc.emb_f16.ptr, sc.x_state_f32.as_f32_mut(), mi, 3072, st), "wide_init")?;
         }
@@ -3262,6 +3356,21 @@ mod cuda_impl {
         pos_start: usize,
         save_hist: bool,
     ) -> Result<(), String> {
+        run_backbone_layers_vis(rm, cfg, bus, slot, tok_ids, m, pos_start, save_hist, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_backbone_layers_vis(
+        rm: &RankModel,
+        cfg: &NemoChonkConfig,
+        bus: &SharedPeerBus,
+        slot: usize,
+        tok_ids: &[i32],
+        m: usize,
+        pos_start: usize,
+        save_hist: bool,
+        vis_inject: Option<(&[i32], &[u16])>,
+    ) -> Result<(), String> {
         let st = rm.stream.raw;
         let sc = &rm.sc;
         unsafe {
@@ -3276,17 +3385,17 @@ mod cuda_impl {
             let _ = prepare_ll8b_base_seq(rm, bus, ar_cnt)?;
             let mut seq_off = 0u32;
             let mut ar = ArMode::Ll8b { seq_off: &mut seq_off, d_base_seq: sc.d_ll8b_base_seq.ptr as *const u32 };
-            run_backbone_layers_gpu(rm, cfg, bus, slot, m, pos_start, None, save_hist, &mut ar)
+            run_backbone_layers_gpu_vis(rm, cfg, bus, slot, m, pos_start, None, save_hist, vis_inject, &mut ar)
         } else if bus.p2p_all_ok {
             let ar_cnt = backbone_ar_count(&rm.layers);
             let _ = prepare_p2p_base_seq(rm, bus, ar_cnt * 2)?;
             let mut seq_off = 0u32;
             let fixed_ptrs = *bus.fixed_ar_ptrs.lock().unwrap_or_else(|e| e.into_inner());
             let mut ar = ArMode::P2pGpu { seq_off: &mut seq_off, d_base_seq: sc.d_p2p_base_seq.ptr as *const u32, fixed_ptrs };
-            run_backbone_layers_gpu(rm, cfg, bus, slot, m, pos_start, None, save_hist, &mut ar)
+            run_backbone_layers_gpu_vis(rm, cfg, bus, slot, m, pos_start, None, save_hist, vis_inject, &mut ar)
         } else {
             let mut ar = ArMode::HostSync;
-            run_backbone_layers_gpu(rm, cfg, bus, slot, m, pos_start, None, save_hist, &mut ar)
+            run_backbone_layers_gpu_vis(rm, cfg, bus, slot, m, pos_start, None, save_hist, vis_inject, &mut ar)
         }
     }
 
@@ -3354,6 +3463,7 @@ mod cuda_impl {
         sample_greedy_batch_from_h(rm, bus, sc.h_final.ptr, m_v)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_chunk(
         rm: &RankModel,
         cfg: &NemoChonkConfig,
@@ -3368,11 +3478,30 @@ mod cuda_impl {
         min_p: f32,
         rng_state: &mut u64,
     ) -> Result<Option<i32>, String> {
+        forward_chunk_vis(rm, cfg, bus, slot, tok_ids, m, pos_start, want_logits, out_all_h, None, sampling, min_p, rng_state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunk_vis(
+        rm: &RankModel,
+        cfg: &NemoChonkConfig,
+        bus: &SharedPeerBus,
+        slot: usize,
+        tok_ids: &[i32],
+        m: usize,
+        pos_start: usize,
+        want_logits: bool,
+        out_all_h: bool,
+        vis_inject: Option<(&[i32], &[u16])>,
+        sampling: &SamplingParams,
+        min_p: f32,
+        rng_state: &mut u64,
+    ) -> Result<Option<i32>, String> {
         let st = rm.stream.raw;
         let sc = &rm.sc;
         let greedy = sampling.temperature <= 0.0;
         let use_full_vocab = !greedy && (sampling.top_k == 0 || sampling.top_k > 64);
-        let can_m1_graph = slot == 0 && m == 1 && want_logits && !out_all_h && pos_start + 1 <= DSA_TOPK && rm.graph_enabled && bus.p2p_all_ok;
+        let can_m1_graph = vis_inject.is_none() && slot == 0 && m == 1 && want_logits && !out_all_h && pos_start + 1 <= DSA_TOPK && rm.graph_enabled && bus.p2p_all_ok;
 
         if can_m1_graph && greedy {
             let gopt = ensure_graph_slot(0, rm, bus, |ar_cnt| {
@@ -3512,7 +3641,7 @@ mod cuda_impl {
             }
         }
 
-        run_backbone_layers(rm, cfg, bus, slot, tok_ids, m, pos_start, false)?;
+        run_backbone_layers_vis(rm, cfg, bus, slot, tok_ids, m, pos_start, false, vis_inject)?;
         if out_all_h {
             unsafe {
                 ck(v100_sm70_ml5_wide_read_rmsnorm_f16(
@@ -4270,6 +4399,8 @@ mod cuda_impl {
 
     struct GenJob {
         prompt_ids: Vec<i32>,
+        vis_embeds: Arc<Vec<u16>>,
+        vis_spans: Vec<(usize, u64)>,
         max_new: usize,
         sampling: SamplingParams,
         min_p: f32,
@@ -4283,6 +4414,7 @@ mod cuda_impl {
         bus: Arc<SharedPeerBus>,
         handles: Vec<JoinHandle<()>>,
         pub tok: Arc<TekkenTokenizer>,
+        pub vision: Option<Arc<NemoVisionTower>>,
         pub max_seq: usize,
         pub max_slots: usize,
         pub has_mtp: bool,
@@ -4552,16 +4684,48 @@ mod cuda_impl {
                 for h in handles { let _ = h.join(); }
                 return Err(err);
             }
+            let vision = match NemoVisionTower::load(&idx, gpu_ids[0], nemo_vision_mode_from_env()) {
+                Ok(v) => v.map(Arc::new),
+                Err(e) => {
+                    eprintln!("[NemoChonk-95B] Pixtral 비전 타워 로드 경고(텍스트 전용 폴백): {}", e);
+                    None
+                }
+            };
+            let vis_str = match &vision {
+                Some(v) => if v.stream_mode { "stream(0MiB)" } else { "vram(3.11GiB)" },
+                None => "off",
+            };
             eprintln!(
-                "[NemoChonk-95B TP4/EP4] 4xGPU {:?} 적재 완료 ({:.1}s | max_seq={} | max_slots={} | p2p={} | pinned_ar={} | mtp={})",
-                gpu_ids, t0.elapsed().as_secs_f64(), max_seq, agreed_slots, p2p_all_ok, bus.pinned_ar.is_some(), has_mtp
+                "[NemoChonk-95B TP4/EP4] 4xGPU {:?} 적재 완료 ({:.1}s | max_seq={} | max_slots={} | vision={} | p2p={} | pinned_ar={} | mtp={})",
+                gpu_ids, t0.elapsed().as_secs_f64(), max_seq, agreed_slots, vis_str, p2p_all_ok, bus.pinned_ar.is_some(), has_mtp
             );
-            Ok(Self { job_tx: Some(job_tx), bus, handles, tok, max_seq, max_slots: agreed_slots, has_mtp })
+            Ok(Self { job_tx: Some(job_tx), bus, handles, tok, vision, max_seq, max_slots: agreed_slots, has_mtp })
+        }
+
+        pub fn vision_mode_str(&self) -> &'static str {
+            match &self.vision {
+                Some(v) => if v.stream_mode { "stream" } else { "vram" },
+                None => "off",
+            }
         }
 
         pub fn submit(
             &self,
             prompt_ids: Vec<i32>,
+            max_new: usize,
+            sampling: SamplingParams,
+            min_p: f32,
+            stop: Vec<String>,
+        ) -> Result<(std::sync::mpsc::Receiver<StreamEv>, Arc<AtomicBool>), String> {
+            self.submit_mm(prompt_ids, Arc::new(Vec::new()), Vec::new(), max_new, sampling, min_p, stop)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn submit_mm(
+            &self,
+            prompt_ids: Vec<i32>,
+            vis_embeds: Arc<Vec<u16>>,
+            vis_spans: Vec<(usize, u64)>,
             max_new: usize,
             sampling: SamplingParams,
             min_p: f32,
@@ -4573,7 +4737,7 @@ mod cuda_impl {
             let tx_q = self.job_tx.as_ref().ok_or_else(|| "추론 엔진이 종료 중입니다".to_string())?;
             let (tx, rx) = std::sync::mpsc::channel();
             let cancelled = Arc::new(AtomicBool::new(false));
-            tx_q.try_send(GenJob { prompt_ids, max_new, sampling, min_p, stop, cancelled: Arc::clone(&cancelled), tx })
+            tx_q.try_send(GenJob { prompt_ids, vis_embeds, vis_spans, max_new, sampling, min_p, stop, cancelled: Arc::clone(&cancelled), tx })
                 .map_err(|e| match e {
                     std::sync::mpsc::TrySendError::Full(_) => format!("추론 대기열이 가득 찼습니다 (최대 {}건)", MAX_QUEUE_DEPTH),
                     std::sync::mpsc::TrySendError::Disconnected(_) => "추론 워커가 종료되었습니다".to_string(),
@@ -4692,7 +4856,7 @@ mod cuda_impl {
         let eff_mtp = use_mtp && slot == 0 && rm.mtp.is_some() && cfg.mtp_depth > 0;
 
         if rm.rank == 0 {
-            let found = bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).lookup_longest(&job.prompt_ids, eff_mtp);
+            let found = bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).lookup_longest_mm(&job.prompt_ids, &job.vis_spans, eff_mtp);
             *bus.prefix_restore.lock().unwrap_or_else(|e| e.into_inner()) = found;
         }
         bus.sync.step_barrier()?;
@@ -4725,7 +4889,29 @@ mod cuda_impl {
             let pos_after = pos + chunk_len;
             let want_logits = pos_after == total_pf;
             let chunk_toks = &job.prompt_ids[pos..pos_after];
-            if let Some(t) = forward_chunk(rm, cfg, bus, slot, chunk_toks, chunk_len, pos, want_logits, eff_mtp, &job.sampling, job.min_p, rng)? {
+            let mut vis_rows: Vec<i32> = Vec::new();
+            let vis_slice: Option<(&[i32], &[u16])> = if !job.vis_embeds.is_empty() {
+                for (li, &tid) in chunk_toks.iter().enumerate() {
+                    if tid == NC_IMG_TOKEN_ID {
+                        vis_rows.push(li as i32);
+                    }
+                }
+                if vis_rows.is_empty() {
+                    None
+                } else {
+                    let off = job.prompt_ids[..pos].iter().filter(|&&t| t == NC_IMG_TOKEN_ID).count();
+                    let s0 = off * 3072;
+                    let s1 = (off + vis_rows.len()) * 3072;
+                    if s1 <= job.vis_embeds.len() {
+                        Some((vis_rows.as_slice(), &job.vis_embeds[s0..s1]))
+                    } else {
+                        return Err(format!("NC vision embed OOB: {} > {}", s1, job.vis_embeds.len()));
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(t) = forward_chunk_vis(rm, cfg, bus, slot, chunk_toks, chunk_len, pos, want_logits, eff_mtp, vis_slice, &job.sampling, job.min_p, rng)? {
                 next_tok = t;
             }
             if eff_mtp {
@@ -4752,7 +4938,7 @@ mod cuda_impl {
             if want_save {
                 if rm.rank == 0 {
                     let est = rm.estimate_prefix_snapshot_bytes(pos_after, eff_mtp);
-                    let do_save = bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).should_save(&job.prompt_ids[..pos_after], eff_mtp, est);
+                    let do_save = bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).should_save_mm(&job.prompt_ids[..pos_after], &job.vis_spans, eff_mtp, est);
                     *bus.prefix_save_flag.lock().unwrap_or_else(|e| e.into_inner()) = do_save;
                 }
                 bus.sync.step_barrier()?;
@@ -4770,8 +4956,8 @@ mod cuda_impl {
                             [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
                         );
                         let dsa = std::mem::take(&mut *bus.prefix_save_dsa.lock().unwrap_or_else(|e| e.into_inner()));
-                        bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                            job.prompt_ids[..pos_after].to_vec(), eff_mtp, gdps, dsa,
+                        bus.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()).insert_mm(
+                            job.prompt_ids[..pos_after].to_vec(), job.vis_spans.clone(), eff_mtp, gdps, dsa,
                         );
                     }
                     bus.sync.step_barrier()?;
@@ -5364,7 +5550,7 @@ mod cuda_impl {
     fn handle_http_conn(mut stream: TcpStream, eng: &NemoTp4Engine, req_seq: &AtomicU64, model_name: &str) -> std::io::Result<()> {
         const MAX_HDR_BYTES: usize = 256 * 1024;
         const MAX_HEADERS: usize = 128;
-        const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+        const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
         stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(60))).ok();
         let mut buf = Vec::with_capacity(8192);
@@ -5419,6 +5605,7 @@ mod cuda_impl {
         };
         let mut content_len: Option<usize> = None;
         let mut has_te = false;
+        let mut accept_hdr: Option<String> = None;
         let mut hdr_count = 0usize;
         for l in lines {
             if l.is_empty() { continue; }
@@ -5447,6 +5634,8 @@ mod cuda_impl {
                 }
             } else if kt.eq_ignore_ascii_case("transfer-encoding") {
                 has_te = true;
+            } else if kt.eq_ignore_ascii_case("accept") {
+                accept_hdr = Some(v.trim().to_string());
             }
         }
         if let Err((st, msg)) = crate::serve_http::validate_transfer_encoding(has_te, content_len.is_some()) {
@@ -5484,7 +5673,13 @@ mod cuda_impl {
         }
         let body = String::from_utf8_lossy(&buf[hend..total_need]).to_string();
 
-        if method == "GET" && path == "/health" {
+        if method == "OPTIONS" {
+            return compat_api::write_cors_preflight(&mut stream);
+        }
+        if method == "GET" && (path == "/ui" || (path == "/" && compat_api::wants_html(accept_hdr.as_deref()))) {
+            return compat_api::write_html_resp(&mut stream, compat_api::PLAYGROUND_HTML);
+        }
+        if method == "GET" && (path == "/health" || path == "/") {
             if !eng.is_healthy() {
                 return write_json(&mut stream, "503 Service Unavailable", "{\"status\":\"unhealthy\"}");
             }
@@ -5492,40 +5687,112 @@ mod cuda_impl {
             let (active_s, queued_r, total_r) = eng.batch_stats();
             let (ma, mp, ms) = eng.mtp_stats();
             let js = format!(
-                "{{\"status\":\"ok\",\"engine\":\"lucy-nemochonk-95b-tp4\",\"model\":\"{}\",\"max_seq\":{},\"max_slots\":{},\"active_slots\":{},\"queued_requests\":{},\"total_requests\":{},\"mtp_enabled\":{},\"mtp_stats\":{{\"accepted\":{},\"proposed\":{},\"steps\":{}}},\"prefix_cache\":{{\"entries\":{},\"hits\":{},\"misses\":{},\"saved_tokens\":{},\"evictions\":{},\"used_bytes\":{},\"capacity_bytes\":{}}}}}",
-                json_escape(model_name), eng.max_seq, eng.max_slots, active_s, queued_r, total_r, eng.has_mtp,
+                "{{\"status\":\"ok\",\"engine\":\"lucy-nemochonk-95b-tp4\",\"model\":\"{}\",\"max_seq\":{},\"max_slots\":{},\"active_slots\":{},\"queued_requests\":{},\"total_requests\":{},\"vision\":{},\"vision_mode\":\"{}\",\"mtp_enabled\":{},\"mtp_stats\":{{\"accepted\":{},\"proposed\":{},\"steps\":{}}},\"prefix_cache\":{{\"entries\":{},\"hits\":{},\"misses\":{},\"saved_tokens\":{},\"evictions\":{},\"used_bytes\":{},\"capacity_bytes\":{}}}}}",
+                json_escape(model_name), eng.max_seq, eng.max_slots, active_s, queued_r, total_r,
+                eng.vision.is_some(), eng.vision_mode_str(), eng.has_mtp,
                 ma, mp, ms,
                 pm.entries, pm.hits, pm.misses, pm.saved_tokens, pm.evictions, pm.used_bytes, pm.capacity_bytes
             );
             return write_json(&mut stream, "200 OK", &js);
         }
         if method == "GET" && path == "/v1/models" {
-            let js = format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"lucy-engine\"}}]}}", json_escape(model_name));
+            let js = format!(
+                "{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"lucy-engine\",\"capabilities\":{{\"vision\":{}}}}}]}}",
+                json_escape(model_name), eng.vision.is_some()
+            );
             return write_json(&mut stream, "200 OK", &js);
         }
-        if method == "POST" && path == "/v1/chat/completions" {
-            let req = match parse_nemochonk_openai_request(&body, model_name) {
+        if method == "GET" && path == "/api/version" {
+            return compat_api::write_json_ok(&mut stream, compat_api::ollama_version_json());
+        }
+        if method == "GET" && path == "/api/tags" {
+            return compat_api::write_json_ok(&mut stream, &compat_api::ollama_tags_json(model_name, eng.vision.is_some()));
+        }
+        if method == "POST" && path == "/api/show" {
+            return compat_api::write_json_ok(&mut stream, &compat_api::ollama_show_json(model_name, eng.max_seq, eng.vision.is_some()));
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ApiStyle { OpenAi, Anthropic, OllamaChat, OllamaGenerate }
+        let api_style = if method == "POST" && path == "/v1/chat/completions" {
+            Some(ApiStyle::OpenAi)
+        } else if method == "POST" && path == "/v1/messages" {
+            Some(ApiStyle::Anthropic)
+        } else if method == "POST" && path == "/api/chat" {
+            Some(ApiStyle::OllamaChat)
+        } else if method == "POST" && path == "/api/generate" {
+            Some(ApiStyle::OllamaGenerate)
+        } else {
+            None
+        };
+        if let Some(style) = api_style {
+            let eff_body = match style {
+                ApiStyle::OpenAi => body,
+                ApiStyle::Anthropic => match compat_api::anthropic_to_openai_json(&body, model_name) {
+                    Ok((oai, _, _)) => oai,
+                    Err(e) => return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))),
+                },
+                ApiStyle::OllamaChat => match compat_api::ollama_to_openai_json(&body, model_name, false) {
+                    Ok((oai, _, _)) => oai,
+                    Err(e) => return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))),
+                },
+                ApiStyle::OllamaGenerate => match compat_api::ollama_to_openai_json(&body, model_name, true) {
+                    Ok((oai, _, _)) => oai,
+                    Err(e) => return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))),
+                },
+            };
+            let req = match parse_nemochonk_openai_request(&eff_body, model_name) {
                 Ok(r) => r,
                 Err(e) => {
                     let js = format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e));
                     return write_json(&mut stream, "400 Bad Request", &js);
                 }
             };
-            // [P1-05] 제어 토큰 인젝션 차단 안전 채팅 인코딩
-            let ids = eng.tok.encode_nemochonk_chat(&req.messages, req.reasoning_effort.as_deref());
+            let mut img_tokens: Vec<Vec<i32>> = Vec::with_capacity(req.images.len());
+            let mut img_hashes: Vec<u64> = Vec::with_capacity(req.images.len());
+            let mut vis_embeds: Vec<u16> = Vec::new();
+            if !req.images.is_empty() {
+                let vis = match eng.vision.as_ref() {
+                    Some(v) => v,
+                    None => return write_json(&mut stream, "400 Bad Request", "{\"error\":{\"message\":\"Mistral 5 Pixtral 비전 타워가 로드되지 않았습니다\"}}"),
+                };
+                for src in &req.images {
+                    match vis.encode_image_source(src) {
+                        Ok(enc) => {
+                            img_tokens.push(enc.token_ids.clone());
+                            img_hashes.push(enc.hash);
+                            vis_embeds.extend_from_slice(&enc.embeds_f16);
+                        }
+                        Err(e) => return write_json(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"이미지 인코딩 오류: {}\"}}}}", json_escape(&e))),
+                    }
+                }
+            }
+            // [P1-05] 제어 토큰 인젝션 차단 안전 멀티모달 채팅 인코딩
+            let (ids, vis_spans) = if req.images.is_empty() {
+                (eng.tok.encode_nemochonk_chat(&req.messages, req.reasoning_effort.as_deref()), Vec::new())
+            } else {
+                eng.tok.encode_nemochonk_chat_mm(&req.messages, &img_tokens, &img_hashes, req.reasoning_effort.as_deref())
+            };
+            let n_img_toks = ids.iter().filter(|&&t| t == NC_IMG_TOKEN_ID).count();
+            if n_img_toks * 3072 != vis_embeds.len() {
+                let js = format!("{{\"error\":{{\"message\":\"이미지 토큰({})과 임베딩 행({}) 불일치\"}}}}", n_img_toks, vis_embeds.len() / 3072);
+                return write_json(&mut stream, "400 Bad Request", &js);
+            }
             // [P2-11] 제출 전 문맥 길이 사전 검증 -> 400 Bad Request
             if ids.is_empty() || ids.len() >= eng.max_seq {
                 let js = format!("{{\"error\":{{\"message\":\"프롬프트 토큰 길이({})가 max_seq({}) 범위를 벗어납니다\"}}}}", ids.len(), eng.max_seq);
                 return write_json(&mut stream, "400 Bad Request", &js);
             }
-            let (rx, cancelled) = match eng.submit(ids, req.max_tokens, req.sampling, req.min_p, req.stop) {
+            let prompt_len_in = ids.len();
+            let (rx, cancelled) = match eng.submit_mm(ids, Arc::new(vis_embeds), vis_spans, req.max_tokens, req.sampling, req.min_p, req.stop) {
                 Ok(r) => r,
                 Err(e) => {
                     let js = format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e));
                     return write_json(&mut stream, "503 Service Unavailable", &js);
                 }
             };
-            let cid = format!("chatcmpl-ml5-{}", req_seq.fetch_add(1, Ordering::Relaxed));
+            let seq_id = req_seq.fetch_add(1, Ordering::Relaxed);
+            let cid = if style == ApiStyle::Anthropic { format!("msg_ml5_{}", seq_id) } else { format!("chatcmpl-ml5-{}", seq_id) };
             let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let mut splitter = NemoThinkSplitter::new(req.enable_thinking);
             let token_timeout = Duration::from_secs(120);
@@ -5545,17 +5812,60 @@ mod cuda_impl {
             };
 
             if req.stream {
-                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
-                let mut finish = "error";
-                let mut ptoks = 0usize;
-                let mut ctoks = 0usize;
-                let mut s_steps = 0usize;
-                let mut s_emit = 0usize;
-                let mut got_done = false;
-                loop {
-                    match rx.recv_timeout(token_timeout) {
-                        Ok(StreamEv::Token { id, text }) => {
-                            for ch in splitter.push_token(id, &text) {
+                match style {
+                    ApiStyle::OpenAi => {
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")?;
+                        let mut finish = "error";
+                        let mut ptoks = 0usize;
+                        let mut ctoks = 0usize;
+                        let mut s_steps = 0usize;
+                        let mut s_emit = 0usize;
+                        let mut got_done = false;
+                        loop {
+                            match rx.recv_timeout(token_timeout) {
+                                Ok(StreamEv::Token { id, text }) => {
+                                    for ch in splitter.push_token(id, &text) {
+                                        let delta = match ch {
+                                            NemoSplitChunk::Reasoning(s) => format!("{{\"reasoning_content\":\"{}\"}}", json_escape(&s)),
+                                            NemoSplitChunk::Content(s) => format!("{{\"content\":\"{}\"}}", json_escape(&s)),
+                                        };
+                                        let line = format!(
+                                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{},\"finish_reason\":null}}]}}\n\n",
+                                            cid, created, json_escape(&req.model), delta
+                                        );
+                                        if stream.write_all(line.as_bytes()).is_err() {
+                                            cancelled.store(true, Ordering::Release);
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                                Ok(StreamEv::Done { finish_reason, prompt_tokens, completion_tokens, spec_steps, spec_emitted_tokens, .. }) => {
+                                    finish = finish_reason;
+                                    ptoks = prompt_tokens;
+                                    ctoks = completion_tokens;
+                                    s_steps = spec_steps;
+                                    s_emit = spec_emitted_tokens;
+                                    got_done = true;
+                                    break;
+                                }
+                                Ok(StreamEv::Error(e)) => {
+                                    let err_ev = format!("data: {{\"error\":{{\"message\":\"{}\"}}}}\n\n", json_escape(&e));
+                                    let _ = stream.write_all(err_ev.as_bytes());
+                                    break;
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    cancelled.store(true, Ordering::Release);
+                                    let _ = stream.write_all(b"data: {\"error\":{\"message\":\"inference timeout\"}}\n\n");
+                                    break;
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    let _ = stream.write_all(b"data: {\"error\":{\"message\":\"worker stream disconnected\"}}\n\n");
+                                    break;
+                                }
+                            }
+                        }
+                        if got_done {
+                            for ch in splitter.flush_pending() {
                                 let delta = match ch {
                                     NemoSplitChunk::Reasoning(s) => format!("{{\"reasoning_content\":\"{}\"}}", json_escape(&s)),
                                     NemoSplitChunk::Content(s) => format!("{{\"content\":\"{}\"}}", json_escape(&s)),
@@ -5564,57 +5874,144 @@ mod cuda_impl {
                                     "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{},\"finish_reason\":null}}]}}\n\n",
                                     cid, created, json_escape(&req.model), delta
                                 );
-                                if stream.write_all(line.as_bytes()).is_err() {
+                                let _ = stream.write_all(line.as_bytes());
+                            }
+                        }
+                        let usage_js = build_usage_json(ptoks, ctoks, s_steps, s_emit);
+                        let end_line = format!(
+                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}],\"usage\":{}}}\n\ndata: [DONE]\n\n",
+                            cid, created, json_escape(&req.model), finish, usage_js
+                        );
+                        let _ = stream.write_all(end_line.as_bytes());
+                        return Ok(());
+                    }
+                    ApiStyle::Anthropic => {
+                        let mut aw = compat_api::AnthropicSseWriter::new();
+                        if aw.write_headers_and_start(&mut stream, &cid, &req.model, prompt_len_in).is_err() {
+                            cancelled.store(true, Ordering::Release);
+                            return Ok(());
+                        }
+                        let mut finish = "end_turn";
+                        let mut ctoks = 0usize;
+                        let mut got_done = false;
+                        loop {
+                            match rx.recv_timeout(token_timeout) {
+                                Ok(StreamEv::Token { id, text }) => {
+                                    for ch in splitter.push_token(id, &text) {
+                                        let r = match ch {
+                                            NemoSplitChunk::Reasoning(s) => aw.write_thinking(&mut stream, &s),
+                                            NemoSplitChunk::Content(s) => aw.write_text(&mut stream, &s),
+                                        };
+                                        if r.is_err() {
+                                            cancelled.store(true, Ordering::Release);
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                                Ok(StreamEv::Done { finish_reason, completion_tokens, .. }) => {
+                                    finish = finish_reason;
+                                    ctoks = completion_tokens;
+                                    got_done = true;
+                                    break;
+                                }
+                                Ok(StreamEv::Error(e)) => {
                                     cancelled.store(true, Ordering::Release);
+                                    let _ = aw.write_error(&mut stream, &e);
                                     return Ok(());
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    cancelled.store(true, Ordering::Release);
+                                    let _ = aw.write_error(&mut stream, "inference timeout");
+                                    return Ok(());
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    cancelled.store(true, Ordering::Release);
+                                    break;
                                 }
                             }
                         }
-                        Ok(StreamEv::Done { finish_reason, prompt_tokens, completion_tokens, spec_steps, spec_emitted_tokens, .. }) => {
-                            finish = finish_reason;
-                            ptoks = prompt_tokens;
-                            ctoks = completion_tokens;
-                            s_steps = spec_steps;
-                            s_emit = spec_emitted_tokens;
-                            got_done = true;
-                            break;
+                        if got_done {
+                            for ch in splitter.flush_pending() {
+                                match ch {
+                                    NemoSplitChunk::Reasoning(s) => { let _ = aw.write_thinking(&mut stream, &s); }
+                                    NemoSplitChunk::Content(s) => { let _ = aw.write_text(&mut stream, &s); }
+                                }
+                            }
+                            let _ = aw.finish(&mut stream, finish, ctoks);
+                        } else {
+                            let _ = aw.write_error(&mut stream, "worker stream terminated without completion");
                         }
-                        Ok(StreamEv::Error(e)) => {
-                            let err_ev = format!("data: {{\"error\":{{\"message\":\"{}\"}}}}\n\n", json_escape(&e));
-                            let _ = stream.write_all(err_ev.as_bytes());
-                            break;
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        return Ok(());
+                    }
+                    ApiStyle::OllamaChat | ApiStyle::OllamaGenerate => {
+                        let is_gen = style == ApiStyle::OllamaGenerate;
+                        if compat_api::write_ollama_ndjson_headers(&mut stream).is_err() {
                             cancelled.store(true, Ordering::Release);
-                            let _ = stream.write_all(b"data: {\"error\":{\"message\":\"inference timeout\"}}\n\n");
-                            break;
+                            return Ok(());
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            let _ = stream.write_all(b"data: {\"error\":{\"message\":\"worker stream disconnected\"}}\n\n");
-                            break;
+                        let mut ptoks = prompt_len_in;
+                        let mut ctoks = 0usize;
+                        let mut got_done = false;
+                        loop {
+                            match rx.recv_timeout(token_timeout) {
+                                Ok(StreamEv::Token { id, text }) => {
+                                    for ch in splitter.push_token(id, &text) {
+                                        let line = match ch {
+                                            NemoSplitChunk::Reasoning(s) => compat_api::format_ollama_chunk(&req.model, is_gen, "", &s, false, 0, 0),
+                                            NemoSplitChunk::Content(s) => compat_api::format_ollama_chunk(&req.model, is_gen, &s, "", false, 0, 0),
+                                        };
+                                        if stream.write_all(line.as_bytes()).is_err() {
+                                            cancelled.store(true, Ordering::Release);
+                                            return Ok(());
+                                        }
+                                        let _ = stream.flush();
+                                    }
+                                }
+                                Ok(StreamEv::Done { prompt_tokens, completion_tokens, .. }) => {
+                                    ptoks = prompt_tokens;
+                                    ctoks = completion_tokens;
+                                    got_done = true;
+                                    break;
+                                }
+                                Ok(StreamEv::Error(e)) => {
+                                    cancelled.store(true, Ordering::Release);
+                                    let eline = compat_api::format_ollama_error(&e);
+                                    let _ = stream.write_all(eline.as_bytes());
+                                    let _ = stream.flush();
+                                    return Ok(());
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    cancelled.store(true, Ordering::Release);
+                                    let eline = compat_api::format_ollama_error("inference timeout");
+                                    let _ = stream.write_all(eline.as_bytes());
+                                    let _ = stream.flush();
+                                    return Ok(());
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    cancelled.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
                         }
+                        if got_done {
+                            for ch in splitter.flush_pending() {
+                                let line = match ch {
+                                    NemoSplitChunk::Reasoning(s) => compat_api::format_ollama_chunk(&req.model, is_gen, "", &s, false, 0, 0),
+                                    NemoSplitChunk::Content(s) => compat_api::format_ollama_chunk(&req.model, is_gen, &s, "", false, 0, 0),
+                                };
+                                let _ = stream.write_all(line.as_bytes());
+                            }
+                            let fin = compat_api::format_ollama_chunk(&req.model, is_gen, "", "", true, ptoks, ctoks);
+                            let _ = stream.write_all(fin.as_bytes());
+                            let _ = stream.flush();
+                        } else {
+                            let eline = compat_api::format_ollama_error("worker stream terminated without completion");
+                            let _ = stream.write_all(eline.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        return Ok(());
                     }
                 }
-                if got_done {
-                    for ch in splitter.flush_pending() {
-                        let delta = match ch {
-                            NemoSplitChunk::Reasoning(s) => format!("{{\"reasoning_content\":\"{}\"}}", json_escape(&s)),
-                            NemoSplitChunk::Content(s) => format!("{{\"content\":\"{}\"}}", json_escape(&s)),
-                        };
-                        let line = format!(
-                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{},\"finish_reason\":null}}]}}\n\n",
-                            cid, created, json_escape(&req.model), delta
-                        );
-                        let _ = stream.write_all(line.as_bytes());
-                    }
-                }
-                let usage_js = build_usage_json(ptoks, ctoks, s_steps, s_emit);
-                let end_line = format!(
-                    "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}],\"usage\":{}}}\n\ndata: [DONE]\n\n",
-                    cid, created, json_escape(&req.model), finish, usage_js
-                );
-                let _ = stream.write_all(end_line.as_bytes());
-                return Ok(());
             } else {
                 let mut reasoning = String::new();
                 let mut content = String::new();
@@ -5663,17 +6060,29 @@ mod cuda_impl {
                         NemoSplitChunk::Content(s) => content.push_str(&s),
                     }
                 }
-                let rc_field = if reasoning.is_empty() {
-                    String::new()
-                } else {
-                    format!(",\"reasoning_content\":\"{}\"", json_escape(&reasoning))
+                return match style {
+                    ApiStyle::OpenAi => {
+                        let rc_field = if reasoning.is_empty() {
+                            String::new()
+                        } else {
+                            format!(",\"reasoning_content\":\"{}\"", json_escape(&reasoning))
+                        };
+                        let usage_js = build_usage_json(ptoks, ctoks, s_steps, s_emit);
+                        let js = format!(
+                            "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{}}},\"finish_reason\":\"{}\"}}],\"usage\":{}}}",
+                            cid, created, json_escape(&req.model), json_escape(&content), rc_field, finish, usage_js
+                        );
+                        write_json(&mut stream, "200 OK", &js)
+                    }
+                    ApiStyle::Anthropic => {
+                        let js = compat_api::format_anthropic_nonstream(&cid, &req.model, &reasoning, &content, finish, ptoks, ctoks);
+                        write_json(&mut stream, "200 OK", &js)
+                    }
+                    ApiStyle::OllamaChat | ApiStyle::OllamaGenerate => {
+                        let js = compat_api::format_ollama_chunk(&req.model, style == ApiStyle::OllamaGenerate, &content, &reasoning, true, ptoks, ctoks);
+                        write_json(&mut stream, "200 OK", js.trim_end())
+                    }
                 };
-                let usage_js = build_usage_json(ptoks, ctoks, s_steps, s_emit);
-                let js = format!(
-                    "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{}}},\"finish_reason\":\"{}\"}}],\"usage\":{}}}",
-                    cid, created, json_escape(&req.model), json_escape(&content), rc_field, finish, usage_js
-                );
-                return write_json(&mut stream, "200 OK", &js);
             }
         }
         write_json(&mut stream, "404 Not Found", "{\"error\":\"not found\"}")
@@ -5681,7 +6090,7 @@ mod cuda_impl {
 
     fn write_json(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
         let resp = format!(
-            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             status, body.len(), body
         );
         stream.write_all(resp.as_bytes())
