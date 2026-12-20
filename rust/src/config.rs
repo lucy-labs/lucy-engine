@@ -405,6 +405,8 @@ impl Profile {
 pub enum ModelFamily {
     Qwen4_35B,
     Qwen38FlashNext125B,
+    Mistral5_95B,
+    MuseGlimmer30B,
 }
 
 impl ModelFamily {
@@ -414,8 +416,13 @@ impl ModelFamily {
             "125b" | "fn" | "flash-next" | "qwen3.8-125b" | "qwen4-125b" => {
                 Ok(Self::Qwen38FlashNext125B)
             }
+            "mistral5" | "mistral-5" | "mistral5-95b" | "mistral-5-95b" | "nemochonk"
+            | "nemochonk-nano-95b" | "95b" => Ok(Self::Mistral5_95B),
+            "muse" | "muse-glimmer" | "muse-glimmer-30b" | "muse-glimmer-1.5-30b" | "30b" => {
+                Ok(Self::MuseGlimmer30B)
+            }
             other => Err(format!(
-                "invalid model_family '{}' (expected: 35b, 125b)",
+                "invalid model_family '{}' (expected: 35b, 125b, mistral5, muse-glimmer)",
                 other
             )),
         }
@@ -425,6 +432,8 @@ impl ModelFamily {
         match self {
             Self::Qwen4_35B => "qwen4-35b-a3b",
             Self::Qwen38FlashNext125B => "qwen3.8-flash-next-125b",
+            Self::Mistral5_95B => "mistral-5-95b",
+            Self::MuseGlimmer30B => "muse-glimmer-1.5-30b",
         }
     }
 
@@ -432,6 +441,8 @@ impl ModelFamily {
         match self {
             Self::Qwen4_35B => "35b",
             Self::Qwen38FlashNext125B => "125b",
+            Self::Mistral5_95B => "mistral5",
+            Self::MuseGlimmer30B => "muse-glimmer",
         }
     }
 
@@ -440,6 +451,8 @@ impl ModelFamily {
             (Self::Qwen4_35B, 1) => "lucy-qwen4-35b-a3b-tp1",
             (Self::Qwen4_35B, _) => "lucy-qwen4-35b-a3b",
             (Self::Qwen38FlashNext125B, _) => "lucy-qwen4-flash-next",
+            (Self::Mistral5_95B, _) => "mistral-5-95b",
+            (Self::MuseGlimmer30B, _) => "muse-glimmer-1.5-30b",
         }
     }
 }
@@ -922,6 +935,7 @@ pub struct ServeLayer {
     pub mtp_k: Option<AutoOrUsize>,
     pub batch_dflash2: Option<bool>,
     pub no_graph: Option<bool>,
+    pub vision_mode: Option<String>,
     pub advanced_env: BTreeMap<String, String>,
 }
 
@@ -998,7 +1012,8 @@ impl ServeLayer {
         const VALID_SECTIONS: &[&str] = &["serve", "memory", "speculation", "quant", "advanced"];
         const VALID_SERVE_KEYS: &[&str] = &[
             "model", "model_dir", "model_family", "model_name", "profile", "gpus", "tp",
-            "tp_size", "bind", "max_slots", "max_seq", "interconnect", "no_graph",
+            "tp_size", "bind", "port", "max_slots", "max_seq", "max_context", "interconnect",
+            "no_graph", "vision",
         ];
         const VALID_MEMORY_KEYS: &[&str] = &[
             "gpu_moe_layers", "moe_cache", "moe_cache_slots", "kv_pool_gb", "ram_prefix_gb", "prefix_disk_dir",
@@ -1078,11 +1093,25 @@ impl ServeLayer {
                 ("serve", "bind") => {
                     layer.bind = Some(parse_toml_string(val).map_err(|e| format!("TOML line {}: {}", line_no, e))?);
                 }
+                ("serve", "port") => {
+                    let p = parse_toml_usize(val).map_err(|e| format!("TOML line {}: {}", line_no, e))?;
+                    if p == 0 || p > 65535 {
+                        return Err(format!("TOML line {}: invalid port {}", line_no, p));
+                    }
+                    layer.bind = Some(format!("0.0.0.0:{}", p));
+                }
                 ("serve", "max_slots") => {
                     layer.max_slots = Some(parse_toml_usize(val).map_err(|e| format!("TOML line {}: {}", line_no, e))?);
                 }
-                ("serve", "max_seq") => {
+                ("serve", "max_seq") | ("serve", "max_context") => {
                     layer.max_seq = Some(parse_toml_usize(val).map_err(|e| format!("TOML line {}: {}", line_no, e))?);
+                }
+                ("serve", "vision") => {
+                    let s = parse_toml_string(val).map_err(|e| format!("TOML line {}: {}", line_no, e))?.to_ascii_lowercase();
+                    if !matches!(s.as_str(), "auto" | "vram" | "stream" | "off") {
+                        return Err(format!("TOML line {}: invalid vision '{}' (expected auto, vram, stream, off)", line_no, s));
+                    }
+                    layer.vision_mode = Some(s);
                 }
                 ("serve", "interconnect") => {
                     let s = parse_toml_string(val).map_err(|e| format!("TOML line {}: {}", line_no, e))?;
@@ -1189,6 +1218,7 @@ impl ServeLayer {
             mtp_k: high.mtp_k.or(low.mtp_k),
             batch_dflash2: high.batch_dflash2.or(low.batch_dflash2),
             no_graph: high.no_graph.or(low.no_graph),
+            vision_mode: high.vision_mode.clone().or_else(|| low.vision_mode.clone()),
             advanced_env,
         }
     }
@@ -1305,10 +1335,35 @@ fn extract_json_usize(json: &str, key: &str) -> Option<usize> {
 }
 
 pub fn detect_model_family(model_dir: &str) -> ModelFamily {
-    let cfg_path = Path::new(model_dir).join("config.json");
+    let base = Path::new(model_dir);
+    // 1. Mistral 5 / NemoChonk-Nano-95B (Mistral native params.json + tekken.json)
+    let params_path = base.join("params.json");
+    if params_path.is_file() {
+        if base.join("tekken.json").is_file() {
+            return ModelFamily::Mistral5_95B;
+        }
+        if let Ok(ptxt) = std::fs::read_to_string(&params_path) {
+            let pl = ptxt.to_ascii_lowercase();
+            if pl.contains("delta") || pl.contains("nemochonk") || pl.contains("mistral") {
+                return ModelFamily::Mistral5_95B;
+            }
+        }
+    }
+    // 2. Hugging Face config.json inspection (Muse-Glimmer 52L/6656 vs Qwen 125B/35B)
+    let cfg_path = base.join("config.json");
     if let Ok(txt) = std::fs::read_to_string(&cfg_path) {
+        let low_cfg = txt.to_ascii_lowercase();
         let layers = extract_json_usize(&txt, "num_hidden_layers").unwrap_or(0);
         let hidden = extract_json_usize(&txt, "hidden_size").unwrap_or(0);
+        if low_cfg.contains("muse")
+            || low_cfg.contains("glimmer")
+            || (layers == 52 && hidden == 6656)
+        {
+            return ModelFamily::MuseGlimmer30B;
+        }
+        if low_cfg.contains("nemochonk") || low_cfg.contains("mistral5") {
+            return ModelFamily::Mistral5_95B;
+        }
         if layers >= 48 || hidden >= 2560 {
             return ModelFamily::Qwen38FlashNext125B;
         }
@@ -1316,8 +1371,22 @@ pub fn detect_model_family(model_dir: &str) -> ModelFamily {
             return ModelFamily::Qwen4_35B;
         }
     }
+    // 3. Directory name heuristic fallback
     let lower = model_dir.to_ascii_lowercase();
-    if lower.contains("125b") || lower.contains("flash-next") || lower.contains("qwen4-moe-awq-g32") {
+    if lower.contains("mistral5")
+        || lower.contains("mistral-5")
+        || lower.contains("nemochonk")
+    {
+        ModelFamily::Mistral5_95B
+    } else if lower.contains("muse-glimmer")
+        || lower.contains("muse_glimmer")
+        || lower.contains("glimmer")
+    {
+        ModelFamily::MuseGlimmer30B
+    } else if lower.contains("125b")
+        || lower.contains("flash-next")
+        || lower.contains("qwen4-moe-awq-g32")
+    {
         ModelFamily::Qwen38FlashNext125B
     } else {
         ModelFamily::Qwen4_35B
@@ -1392,6 +1461,16 @@ pub fn parse_serve_cli_args(args: &[String]) -> Result<ServeCliOptions, String> 
             "--bind" | "--listen" => {
                 opts.layer.bind = Some(next_val(&mut i, arg)?);
             }
+            "--port" | "-p" => {
+                let v = next_val(&mut i, arg)?;
+                let port: u16 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --port '{}' (expected 1..65535)", v))?;
+                if port == 0 {
+                    return Err("--port must be 1..65535".into());
+                }
+                opts.layer.bind = Some(format!("0.0.0.0:{}", port));
+            }
             "--max-slots" => {
                 let v = next_val(&mut i, arg)?;
                 opts.layer.max_slots = Some(
@@ -1399,12 +1478,22 @@ pub fn parse_serve_cli_args(args: &[String]) -> Result<ServeCliOptions, String> 
                         .map_err(|_| format!("invalid --max-slots '{}'", v))?,
                 );
             }
-            "--max-seq" => {
+            "--max-seq" | "--max-context" | "--ctx" => {
                 let v = next_val(&mut i, arg)?;
                 opts.layer.max_seq = Some(
                     v.parse::<usize>()
-                        .map_err(|_| format!("invalid --max-seq '{}'", v))?,
+                        .map_err(|_| format!("invalid {} '{}'", arg, v))?,
                 );
+            }
+            "--vision" => {
+                let v = next_val(&mut i, arg)?.trim().to_ascii_lowercase();
+                if !matches!(v.as_str(), "auto" | "vram" | "stream" | "off") {
+                    return Err(format!(
+                        "invalid --vision '{}' (expected: auto, vram, stream, off)",
+                        v
+                    ));
+                }
+                opts.layer.vision_mode = Some(v);
             }
             "--interconnect" => {
                 let v = next_val(&mut i, arg)?;
@@ -1458,7 +1547,7 @@ pub fn parse_serve_cli_args(args: &[String]) -> Result<ServeCliOptions, String> 
                 const KNOWN_FLAGS: &[&str] = &[
                     "--config", "--plan", "--dry-run", "--emit-config", "--simulate-gpu",
                     "--model", "--model-family", "--model-name", "--profile", "--gpus",
-                    "--tp", "--bind", "--max-slots", "--max-seq", "--interconnect",
+                    "--tp", "--bind", "--port", "--max-slots", "--max-seq", "--max-context", "--vision", "--interconnect",
                     "--gpu-moe-layers", "--moe-cache", "--moe-cache-slots", "--kv-gb", "--prefix-ram-gb", "--prefix-disk",
                     "--fitq-dir", "--lvq", "--drafter", "--mtp-k", "--batch-dflash2",
                     "--no-graph",
@@ -1527,7 +1616,9 @@ pub struct ResolvedPlan {
     pub no_graph: bool,
     pub bind: String,
     pub max_slots: usize,
+    pub explicit_max_slots: bool,
     pub max_seq: usize,
+    pub vision_mode: String,
     pub advanced_env: BTreeMap<String, String>,
     pub simulated: bool,
     pub notes: Vec<String>,
@@ -1600,6 +1691,7 @@ pub fn resolve_plan(
         || cli.mtp_k.is_some()
         || cli.batch_dflash2.is_some()
         || cli.no_graph.is_some()
+        || cli.vision_mode.is_some()
         || !cli.advanced_env.is_empty();
     let source_label = match (toml.is_some(), cli_has_any) {
         (true, true) => "cli+toml",
@@ -1636,8 +1728,8 @@ pub fn resolve_plan(
             let target_tp = match cfg.tp_size {
                 Some(tp) => tp,
                 None => match model_family {
-                    ModelFamily::Qwen38FlashNext125B => 4,
-                    ModelFamily::Qwen4_35B => {
+                    ModelFamily::Qwen38FlashNext125B | ModelFamily::Mistral5_95B => 4,
+                    ModelFamily::Qwen4_35B | ModelFamily::MuseGlimmer30B => {
                         if probe.gpus.len() >= 4 {
                             4
                         } else if probe.gpus.len() >= 2 {
@@ -1652,9 +1744,21 @@ pub fn resolve_plan(
         }
     };
     let tp_size = devices.len();
-    if model_family == ModelFamily::Qwen38FlashNext125B && tp_size != 4 {
+    if model_family == ModelFamily::Qwen38FlashNext125B && tp_size != 4 && tp_size != 1 {
         return Err(format!(
-            "Qwen3.8-Flash-Next 125B requires TP4 (4 GPUs), got TP{} ({:?})",
+            "Qwen3.8-Flash-Next 125B requires TP4 (4 GPUs) or TP1 (Pure-GGUF 96-128GB), got TP{} ({:?})",
+            tp_size, devices
+        ));
+    }
+    if model_family == ModelFamily::Qwen38FlashNext125B && tp_size == 1 && probe.gpus.iter().map(|g| g.vram_gb).fold(f64::INFINITY, f64::min) < 80.0 {
+        return Err(format!(
+            "Qwen3.8-Flash-Next 125B requires TP4 (4 GPUs) on <=32GB GPUs, got TP1 ({:?})",
+            devices
+        ));
+    }
+    if model_family == ModelFamily::Mistral5_95B && tp_size != 4 {
+        return Err(format!(
+            "Mistral 5 95B requires TP4 (4 GPUs, e.g. 4x V100 or 4x P100), got TP{} ({:?})",
             tp_size, devices
         ));
     }
@@ -1919,6 +2023,40 @@ pub fn resolve_plan(
                 }
                 (48, 48, 0, 0, 0.0, 380.0, 23.0, 0.0, kv_pool_gb, mtp_k, mtp_k > 0)
             }
+            (ModelFamily::Mistral5_95B, _) => {
+                let low_vram_p100 = min_vram_gb <= 18.0;
+                let est_w = if low_vram_p100 { 13.4 } else { 14.9 };
+                let mtp_k = match cfg.mtp_k {
+                    Some(AutoOrUsize::Fixed(k)) => k,
+                    _ => 3,
+                };
+                if low_vram_p100 {
+                    notes.push("16GB GPU detected: auto-enabling LUCY_NEMOCHONK_HOST_EMB=1 (4K->28 slots, 8K->15 slots, 16K->7 slots)".into());
+                } else {
+                    notes.push("32GB+ GPU detected: 16K up to 64 slots or 128K up to 13 slots with native 30L Pixtral vision".into());
+                }
+                (28, 28, 0, 0, 0.0, 420.0, est_w, if low_vram_p100 { 1.5 } else { 0.0 }, 0.0, mtp_k, mtp_k > 0)
+            }
+            (ModelFamily::MuseGlimmer30B, tp) => {
+                let single_16g = tp == 1 && min_vram_gb <= 18.0;
+                let est_w = match tp {
+                    4 => 4.9,
+                    2 => 8.4,
+                    _ => if single_16g { 13.9 } else { 15.6 },
+                };
+                let mtp_k = match cfg.mtp_k {
+                    Some(AutoOrUsize::Fixed(k)) => k,
+                    _ => if drafter_explicit_off { 0 } else { 15 },
+                };
+                if single_16g {
+                    notes.push("1x 16GB GPU detected: auto-enabling HostFq4Embed + Stream 50L Vision (0 MiB extra VRAM, 16K 1 slot)".into());
+                } else if cc_major < 7 && tp > 1 {
+                    notes.push("Pascal sm_60 multi-GPU: set --drafter off (LUCY_MUSE_DFLASH=0) for highest non-speculative C=1 & batched throughput".into());
+                } else {
+                    notes.push("Muse-Glimmer-1.5-30B: native 50L ViT (auto Vram/Stream) + DFlash-2 lossless T>0".into());
+                }
+                (0, 0, 0, 0, 0.0, 0.0, est_w, if single_16g { 1.6 } else { 0.0 }, 0.0, mtp_k, mtp_k > 0)
+            }
             _ => unreachable!(),
         };
 
@@ -1947,29 +2085,38 @@ pub fn resolve_plan(
     let default_bind = match (model_family, tp_size) {
         (ModelFamily::Qwen38FlashNext125B, _) => "0.0.0.0:18089",
         (ModelFamily::Qwen4_35B, 4) => "0.0.0.0:18090",
+        (ModelFamily::Mistral5_95B, _) => "0.0.0.0:18095",
+        (ModelFamily::MuseGlimmer30B, _) => "0.0.0.0:18097",
         _ => "0.0.0.0:18092",
     };
     let bind = cfg.bind.unwrap_or_else(|| default_bind.to_string());
 
-    let default_slots = match (profile, tp_size, host_moe_layers > 0) {
-        (Profile::LowVram, _, _) => 4,
-        (_, _, true) => 4,
-        (Profile::Pcie, _, _) => 16,
-        (_, 1, false) => 16,
-        (_, 2, false) => 32,
-        (_, 4, false) => 64,
+    let explicit_max_slots = cfg.max_slots.is_some();
+    let default_slots = match (model_family, profile, tp_size, host_moe_layers > 0) {
+        (ModelFamily::Mistral5_95B, _, _, _) => if min_vram_gb <= 18.0 { 15 } else { 64 },
+        (ModelFamily::MuseGlimmer30B, _, 1, _) if min_vram_gb <= 18.0 => 1,
+        (ModelFamily::MuseGlimmer30B, _, _, _) => 64,
+        (_, Profile::LowVram, _, _) => 4,
+        (_, _, _, true) => 4,
+        (_, Profile::Pcie, _, _) => 16,
+        (_, _, 1, false) => 16,
+        (_, _, 2, false) => 32,
+        (_, _, 4, false) => 64,
         _ => 16,
     };
     let max_slots = cfg.max_slots.unwrap_or(default_slots);
 
-    let default_seq = match (profile, tp_size, host_moe_layers > 0) {
-        (Profile::LowVram, _, _) => 16384,
-        (_, _, true) => 16384,
-        (_, 1, false) => 65536,
-        (_, 2, false) => 131072,
+    let default_seq = match (model_family, profile, tp_size, host_moe_layers > 0) {
+        (ModelFamily::Mistral5_95B, _, _, _) => if min_vram_gb <= 18.0 { 8192 } else { 16384 },
+        (ModelFamily::MuseGlimmer30B, _, _, _) => 16384,
+        (_, Profile::LowVram, _, _) => 16384,
+        (_, _, _, true) => 16384,
+        (_, _, 1, false) => 65536,
+        (_, _, 2, false) => 131072,
         _ => 32768,
     };
     let max_seq = cfg.max_seq.unwrap_or(default_seq);
+    let vision_mode = cfg.vision_mode.unwrap_or_else(|| "auto".to_string());
 
     let model_name = cfg
         .model_name
@@ -2012,7 +2159,9 @@ pub fn resolve_plan(
         no_graph,
         bind,
         max_slots,
+        explicit_max_slots,
         max_seq,
+        vision_mode,
         advanced_env: cfg.advanced_env,
         simulated: probe.simulated,
         notes,
@@ -2067,6 +2216,46 @@ impl ResolvedPlan {
         }
         if self.no_graph {
             std::env::set_var("LUCY_SERVE_NO_GRAPH", "1");
+        }
+        match self.model_family {
+            ModelFamily::Mistral5_95B => {
+                if self.vram_gb <= 18.0 && std::env::var_os("LUCY_NEMOCHONK_HOST_EMB").is_none() {
+                    std::env::set_var("LUCY_NEMOCHONK_HOST_EMB", "1");
+                }
+                if std::env::var_os("LUCY_NEMOCHONK_VISION_MODE").is_none() || self.vision_mode != "auto" {
+                    std::env::set_var("LUCY_NEMOCHONK_VISION_MODE", &self.vision_mode);
+                }
+                if std::env::var_os("LUCY_NEMOCHONK_PREFIX_CACHE_GB").is_none() {
+                    std::env::set_var("LUCY_NEMOCHONK_PREFIX_CACHE_GB", self.ram_prefix_gb.to_string());
+                }
+                if self.no_graph {
+                    std::env::set_var("LUCY_NEMOCHONK_GRAPH", "0");
+                }
+                if self.mtp_k == 0 {
+                    std::env::set_var("LUCY_NEMOCHONK_MTP", "0");
+                }
+                if self.explicit_max_slots {
+                    std::env::set_var("LUCY_NEMOCHONK_MAX_SLOTS", self.max_slots.to_string());
+                }
+            }
+            ModelFamily::MuseGlimmer30B => {
+                if self.tp_size == 1 && self.vram_gb <= 18.0 && std::env::var_os("LUCY_MUSE_HOST_EMB").is_none() {
+                    std::env::set_var("LUCY_MUSE_HOST_EMB", "1");
+                }
+                if std::env::var_os("LUCY_MUSE_VISION_MODE").is_none() || self.vision_mode != "auto" {
+                    std::env::set_var("LUCY_MUSE_VISION_MODE", &self.vision_mode);
+                }
+                if self.no_graph {
+                    std::env::set_var("LUCY_MUSE_GRAPH", "0");
+                }
+                if self.drafter_explicit_off {
+                    std::env::set_var("LUCY_MUSE_DFLASH", "0");
+                }
+                if self.explicit_max_slots {
+                    std::env::set_var("LUCY_MUSE_MAX_SLOTS", self.max_slots.to_string());
+                }
+            }
+            _ => {}
         }
         // Publish pre-launch snapshot immediately (overwritten with live device metrics once loaded)
         let snap = RuntimeHealthSnapshot {
@@ -2161,8 +2350,8 @@ impl ResolvedPlan {
             if self.no_graph { "off" } else { "on" }
         ));
         s.push_str(&format!(
-            "  Endpoint     : http://{} | max_slots={} | max_seq={}\n",
-            self.bind, self.max_slots, self.max_seq
+            "  Endpoint     : http://{} (Web UI: /ui) | max_slots={} | max_seq={} | vision={}\n",
+            self.bind, self.max_slots, self.max_seq, self.vision_mode
         ));
         if !self.advanced_env.is_empty() {
             s.push_str("  Advanced Env :\n");
@@ -2202,6 +2391,7 @@ impl ResolvedPlan {
         out.push_str(&format!("max_seq = {}\n", self.max_seq));
         out.push_str(&format!("interconnect = \"{}\"\n", ic_toml));
         out.push_str(&format!("no_graph = {}\n", self.no_graph));
+        out.push_str(&format!("vision = \"{}\"\n", escape_toml_str(&self.vision_mode)));
         out.push_str("\n[memory]\n");
         out.push_str(&format!("gpu_moe_layers = {}\n", self.gpu_moe_layers));
         out.push_str(&format!("moe_cache = \"{}\"\n", self.moe_cache_mode.as_str()));
@@ -2285,6 +2475,191 @@ fn detect_drafter_has_t1(dir: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Unit tests (100% CPU-only, no CUDA / no process env mutation)
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// `lucy-engine doctor`: one-shot hardware, runtime & model readiness check
+// ---------------------------------------------------------------------------
+
+fn arch_label_for_cc(major: i32, minor: i32) -> &'static str {
+    match (major, minor) {
+        (6, 0) => "Pascal (Tesla P100 — native sm_60 __hfma2)",
+        (6, 1) => "Pascal (Tesla P40 / GTX 10-series — sm_61 dp4a)",
+        (7, 0) => "Volta (Tesla V100 — native sm_70 WMMA)",
+        (7, 5) => "Turing (sm_75)",
+        (8, 0) => "Ampere (A100 — sm_80)",
+        (8, 6) => "Ampere (RTX 30 / A10 — sm_86)",
+        (8, 9) => "Ada Lovelace (RTX 40 / L40 — sm_89)",
+        (9, 0) => "Hopper (H100 — sm_90)",
+        (10, _) | (12, 0) => "Blackwell (sm_120)",
+        (12, 1) => "Blackwell GB10 / DGX Spark (sm_121)",
+        _ => "CUDA GPU",
+    }
+}
+
+fn query_nvidia_driver_version() -> Option<String> {
+    let out = Command::new("nvidia-smi")
+        .args(["--query-gpu=driver_version", "--format=csv,noheader"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn find_cuda_kernel_lib() -> Option<String> {
+    let lib_name = if cfg!(windows) { "v100_sm70.dll" } else { "libv100_sm70.so" };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join(lib_name);
+            if cand.is_file() {
+                return Some(cand.display().to_string());
+            }
+            let rel = dir.join("../../../cuda/build").join(lib_name);
+            if rel.is_file() {
+                return Some(rel.display().to_string());
+            }
+        }
+    }
+    for p in [
+        format!("./{}", lib_name),
+        format!("./cuda/build/{}", lib_name),
+    ] {
+        if Path::new(&p).is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn format_doctor_report(probe: &HardwareProbe, driver_ver: Option<&str>, kernel_lib: Option<&str>) -> String {
+    let mut out = String::new();
+    let sim_tag = if probe.simulated { " [SIMULATED]" } else { "" };
+    out.push_str(&format!(
+        "=== Lucy Engine v{} Doctor{} ===\n",
+        env!("CARGO_PKG_VERSION"),
+        sim_tag
+    ));
+    out.push_str(&format!(
+        "  [OK] Platform     : {} / {} | CUDA feature={}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        if cfg!(feature = "cuda") { "enabled" } else { "cpu-only" }
+    ));
+    out.push_str(&format!(
+        "  [OK] Host RAM     : {} GiB total ({} GiB available)\n",
+        probe.host_ram_total_gb, probe.host_ram_avail_gb
+    ));
+    if let Some(dv) = driver_ver {
+        out.push_str(&format!("  [OK] NVIDIA Driver: {}\n", dv));
+    } else if !probe.simulated {
+        out.push_str("  [WARN] NVIDIA Driver: nvidia-smi not found (install NVIDIA driver >= 535)\n");
+    }
+    if let Some(lib) = kernel_lib {
+        out.push_str(&format!("  [OK] Kernel Lib   : {}\n", lib));
+    } else if !probe.simulated {
+        out.push_str("  [WARN] Kernel Lib   : libv100_sm70.so not next to binary (run `./build.sh auto` or extract a prebuilt release)\n");
+    }
+
+    if probe.gpus.is_empty() {
+        out.push_str("  [ERR] GPUs        : 0 CUDA GPUs detected (check nvidia-smi / CUDA visibility)\n");
+    } else {
+        out.push_str(&format!("  [OK] GPUs         : {} detected\n", probe.gpus.len()));
+        for g in &probe.gpus {
+            out.push_str(&format!(
+                "       GPU {} : {} | sm_{}{} ({}) | {:.1} GiB VRAM\n",
+                g.index,
+                g.name,
+                g.cc_major,
+                g.cc_minor,
+                arch_label_for_cc(g.cc_major, g.cc_minor),
+                g.vram_gb
+            ));
+        }
+        let topo = if probe.gpus.len() <= 1 {
+            "single_gpu".to_string()
+        } else if probe.has_nvlink {
+            format!("NVLink P2P ({} pairs)", probe.nvlink_pairs.len())
+        } else {
+            "PCIe DDIO Zero-Copy (no NVLink required)".to_string()
+        };
+        out.push_str(&format!("  [OK] Interconnect : {}\n", topo));
+    }
+
+    let env_warns = audit_process_env();
+    if env_warns.is_empty() {
+        out.push_str(&format!(
+            "  [OK] Environment  : 0 unknown LUCY_* vars ({} registered)\n",
+            KNOWN_LUCY_ENV_VARS.len()
+        ));
+    } else {
+        out.push_str(&format!(
+            "  [WARN] Environment: {} unknown LUCY_* var(s) (run `--check-env` for details)\n",
+            env_warns.len()
+        ));
+    }
+
+    if !probe.gpus.is_empty() {
+        let n = probe.gpus.len();
+        let min_vram = probe.gpus.iter().map(|g| g.vram_gb).fold(f64::INFINITY, f64::min);
+        let cc_maj = probe.gpus[0].cc_major;
+        let cc_min = probe.gpus[0].cc_minor;
+        let build_hint = match (cc_maj, cc_min, probe.has_nvlink) {
+            (6, 0, _) => "./build.sh p100",
+            (6, 1, _) => "./build.sh pascal",
+            (7, 0, true) => "./build.sh v100-nvlink",
+            (7, 0, false) => "./build.sh v100-pcie",
+            (12, 1, _) => "./build.sh sm121",
+            (12, 0, _) => "./build.sh sm120",
+            _ => "./build.sh auto",
+        };
+        out.push_str("\nRecommended Build & Models for This Machine:\n");
+        out.push_str(&format!("  Build profile     : {}\n", build_hint));
+        if n >= 4 && min_vram >= 28.0 {
+            out.push_str("  1) Mistral 5 95B (30L Vision, 16K 64 slots / 128K 13 slots):\n");
+            out.push_str("     ./lucy-engine serve ./models/NemoChonk-Nano-95B-A7B-Preview --gpus 0,1,2,3 --port 18095 --max-context 16384\n");
+            out.push_str("  2) Muse-Glimmer 30B (50L Vision, 16K 64 slots / 128K 27 slots):\n");
+            out.push_str("     ./lucy-engine serve ./models/Muse-Glimmer-1.5-30B-INT4 --gpus 0,1,2,3 --port 18097 --max-context 16384\n");
+            out.push_str("  3) Qwen3.8-Flash-Next 125B / Qwen4-35B-A3B:\n");
+            out.push_str("     ./lucy-engine serve ./models/qwen4-35b-a3b-awq --gpus 0,1 --port 18090\n");
+        } else if n >= 4 && min_vram >= 15.0 {
+            out.push_str("  1) Mistral 5 95B (auto HOST_EMB=1, 4K 28 slots / 8K 15 slots / 16K 7 slots, 30L Vision):\n");
+            out.push_str("     ./lucy-engine serve ./models/NemoChonk-Nano-95B-A7B-Preview --gpus 0,1,2,3 --port 18095 --max-context 8192\n");
+            out.push_str("  2) Muse-Glimmer 30B (16K 64 slots TP4 or 40 slots TP2, 50L Vision):\n");
+            out.push_str("     ./lucy-engine serve ./models/Muse-Glimmer-1.5-30B-INT4 --gpus 0,1,2,3 --port 18097 --max-context 16384\n");
+        } else if n >= 2 && min_vram >= 15.0 {
+            out.push_str("  1) Muse-Glimmer 30B TP2 (16K 40+ slots, 50L Vision):\n");
+            out.push_str("     ./lucy-engine serve ./models/Muse-Glimmer-1.5-30B-INT4 --gpus 0,1 --port 18097 --max-context 16384\n");
+            out.push_str("  2) Qwen4-35B-A3B TP2:\n");
+            out.push_str("     ./lucy-engine serve ./models/qwen4-35b-a3b-awq --gpus 0,1 --port 18090\n");
+        } else if min_vram >= 15.0 {
+            out.push_str("  1) Muse-Glimmer 30B 1x16GB Full VRAM (auto HostEmb + Stream 50L Vision, 16K 1 slot):\n");
+            out.push_str("     ./lucy-engine serve ./models/Muse-Glimmer-1.5-30B-INT4 --gpus 0 --port 18097 --max-context 16384\n");
+            out.push_str("  2) Qwen4-35B-A3B TP1 (auto LRU / Host-RAM MoE offload):\n");
+            out.push_str("     ./lucy-engine serve ./models/qwen4-35b-a3b-awq --gpus 0 --port 18092\n");
+        } else {
+            out.push_str("  1) Qwen4-35B-A3B TP1 (auto Per-Expert LRU + CPU SIMD MoE offload):\n");
+            out.push_str("     ./lucy-engine serve ./models/qwen4-35b-a3b-awq --gpus 0 --port 18092\n");
+        }
+        out.push_str("  Web UI & APIs     : http://127.0.0.1:<port>/ui (OpenAI /v1/chat/completions, Anthropic /v1/messages, Ollama /api/*)\n");
+        out.push_str("  Community Bench   : python3 benchmarks/lucy_bench.py --base-url http://127.0.0.1:<port> --model <name> --tracks c1\n");
+    }
+    out
+}
+
+pub fn run_doctor_report(sim_spec: Option<&str>) -> Result<String, String> {
+    let probe = match sim_spec {
+        Some(s) => HardwareProbe::from_sim_spec(s)?,
+        None => HardwareProbe::detect_cpu_only(),
+    };
+    let dv = if probe.simulated { Some("simulated".to_string()) } else { query_nvidia_driver_version() };
+    let lib = if probe.simulated { Some("simulated".to_string()) } else { find_cuda_kernel_lib() };
+    Ok(format_doctor_report(&probe, dv.as_deref(), lib.as_deref()))
+}
 
 #[cfg(test)]
 mod tests {
@@ -2561,5 +2936,81 @@ GPU5	SYS	SYS	SYS	SYS	NV4	 X
         assert_eq!(opts.layer.gpus, Some(GpuSelection::Explicit(vec![0, 1])));
         assert_eq!(opts.layer.gpu_moe_layers, Some(AutoOrUsize::Fixed(28)));
         assert_eq!(opts.layer.drafter, Some(DrafterChoice::Off));
+    }
+
+    #[test]
+    fn test_detect_mistral5_and_muse_glimmer_families() {
+        assert_eq!(detect_model_family("/models/NemoChonk-Nano-95B-A7B-Preview"), ModelFamily::Mistral5_95B);
+        assert_eq!(detect_model_family("/models/Mistral-5-Nano"), ModelFamily::Mistral5_95B);
+        assert_eq!(detect_model_family("/models/Muse-Glimmer-1.5-30B-INT4"), ModelFamily::MuseGlimmer30B);
+        assert_eq!(ModelFamily::parse("mistral5").unwrap(), ModelFamily::Mistral5_95B);
+        assert_eq!(ModelFamily::parse("muse-glimmer").unwrap(), ModelFamily::MuseGlimmer30B);
+    }
+
+    #[test]
+    fn test_sim_mistral5_v100_and_p100_auto_host_emb() {
+        let p_v100 = HardwareProbe::from_sim_spec("4x32:7.0:nvlink:256").unwrap();
+        let cli = ServeLayer {
+            model_dir: Some("/models/NemoChonk-Nano-95B-A7B-Preview".into()),
+            ..Default::default()
+        };
+        let plan_v = resolve_plan(&cli, None, &ServeLayer::default(), &p_v100).unwrap();
+        assert_eq!(plan_v.model_family, ModelFamily::Mistral5_95B);
+        assert_eq!(plan_v.tp_size, 4);
+        assert_eq!(plan_v.max_seq, 16384);
+        assert_eq!(plan_v.max_slots, 64);
+        assert_eq!(plan_v.bind, "0.0.0.0:18095");
+
+        let p_p100 = HardwareProbe::from_sim_spec("4x16:6.0:pcie:128").unwrap();
+        let plan_p = resolve_plan(&cli, None, &ServeLayer::default(), &p_p100).unwrap();
+        assert_eq!(plan_p.model_family, ModelFamily::Mistral5_95B);
+        assert_eq!(plan_p.max_seq, 8192);
+        assert_eq!(plan_p.max_slots, 15);
+        assert!(plan_p.notes.iter().any(|n| n.contains("HOST_EMB")));
+    }
+
+    #[test]
+    fn test_sim_muse_glimmer_1x_p100_16gb_auto_plan() {
+        let probe = HardwareProbe::from_sim_spec("1x16:6.0:pcie:64").unwrap();
+        let cli = ServeLayer {
+            model_dir: Some("/models/Muse-Glimmer-1.5-30B-INT4".into()),
+            ..Default::default()
+        };
+        let plan = resolve_plan(&cli, None, &ServeLayer::default(), &probe).unwrap();
+        assert_eq!(plan.model_family, ModelFamily::MuseGlimmer30B);
+        assert_eq!(plan.tp_size, 1);
+        assert_eq!(plan.max_slots, 1);
+        assert_eq!(plan.max_seq, 16384);
+        assert!(plan.notes.iter().any(|n| n.contains("HostFq4Embed")));
+    }
+
+    #[test]
+    fn test_serve_cli_port_max_context_and_vision_flags() {
+        let args: Vec<String> = [
+            "./models/Mistral-5-Nano",
+            "--gpus", "0,1,2,3",
+            "--port", "18095",
+            "--max-context", "131072",
+            "--vision", "stream",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let opts = parse_serve_cli_args(&args).unwrap();
+        assert_eq!(opts.layer.bind.as_deref(), Some("0.0.0.0:18095"));
+        assert_eq!(opts.layer.max_seq, Some(131072));
+        assert_eq!(opts.layer.vision_mode.as_deref(), Some("stream"));
+    }
+
+    #[test]
+    fn test_format_doctor_report_simulated_v100_and_p100() {
+        let r_v = run_doctor_report(Some("4x32:7.0:nvlink:256")).unwrap();
+        assert!(r_v.contains("sm_70"));
+        assert!(r_v.contains("Mistral 5 95B"));
+        assert!(r_v.contains("./build.sh v100-nvlink"));
+        let r_p = run_doctor_report(Some("1x16:6.0:pcie:64")).unwrap();
+        assert!(r_p.contains("sm_60"));
+        assert!(r_p.contains("Muse-Glimmer 30B 1x16GB"));
+        assert!(r_p.contains("./build.sh p100"));
     }
 }

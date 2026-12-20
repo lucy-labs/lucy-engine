@@ -14,17 +14,22 @@ fn main() {
         println!("Lucy Engine — Pure-Rust + CUDA (sm_60 / sm_61 / sm_70 / sm_75+ ) LLM Inference Engine");
         println!();
         println!("Quick Start (Unified Auto-Detecting CLI):");
+        println!("  lucy-engine doctor [--simulate-gpu <spec>]");
+        println!("      Diagnoses NVIDIA driver, GPU compute capability, NVLink/PCIe topology, VRAM/RAM,");
+        println!("      kernel library, LUCY_* env vars, and prints recommended commands for this machine.");
         println!("  lucy-engine serve <model_dir> [options]");
-        println!("      Auto-detects model family (35B/125B), GPU count & topology (NVLink/PCIe DDIO),");
-        println!("      VRAM/Host-RAM MoE split, KV pool, and Host RAM Prefix Cache.");
+        println!("      Auto-detects model (Mistral 5 95B / Muse-Glimmer 30B / Qwen4-35B / Qwen3.8-125B),");
+        println!("      GPU topology (NVLink/PCIe DDIO), Vision tier (Vram/Stream), KV & Prefix Cache.");
         println!("  Options for `serve` (precedence: CLI > TOML > Env > Auto):");
         println!("      --config <file.toml>          Load reproducible TOML config (or LUCY_CONFIG)");
         println!("      --plan | --dry-run            Print resolved execution plan without touching GPUs");
         println!("      --emit-config <file.toml>     Write resolved plan as a locked TOML file and exit");
         println!("      --profile <auto|speed|low-vram|pcie>");
         println!("      --gpus <auto|0|0,1|0,1,2,3>   Explicit GPU device indices (or --tp <1|2|4>)");
-        println!("      --bind <host:port>            HTTP bind address (OpenAI-compatible API + /health)");
-        println!("      --max-slots <N> --max-seq <N> --model-name <name> --model-family <35b|125b>");
+        println!("      --port <PORT> | --bind <h:p>  HTTP listen address (OpenAI, Anthropic, Ollama & /ui)");
+        println!("      --max-context <N> | --max-seq <N>  Context window length (e.g. 16384, 131072)");
+        println!("      --vision <auto|vram|stream|off>    Vision encoder tier (auto Vram / 0-MiB Stream)");
+        println!("      --max-slots <N> --model-name <name> --model-family <mistral5|muse-glimmer|35b|125b>");
         println!("      --interconnect <auto|nvlink|ddio>   --gpu-moe-layers <auto|0..40>");
         println!("      --kv-gb <auto|f64>  --prefix-ram-gb <auto|u64>  --prefix-disk <dir>");
         println!("      --fitq-dir <dir>    --lvq <file.lvq>  --drafter <auto|off|dir>  --mtp-k <N>");
@@ -60,6 +65,20 @@ fn main() {
         println!("  LUCY_FORCE_DDIO=1                 Force PCIe DDIO Zero-Copy AllReduce instead of NVLink P2P");
         println!("  LUCY_SERVE_MTP_K=<0..5>           MTP draft tokens (default: 4 for TP4, 3 for TP2/TP1)");
         println!("  CUDA_MODULE_LOADING=EAGER         Recommended for multi-GPU / multi-island startup");
+        return;
+    }
+    if let Some(pos) = cli_args.iter().position(|a| a == "doctor" || a == "--doctor") {
+        let sim = cli_args
+            .get(pos + 1..)
+            .and_then(|rest| rest.iter().position(|a| a == "--simulate-gpu").and_then(|i| rest.get(i + 1)))
+            .map(|s| s.as_str());
+        match lucy_engine::config::run_doctor_report(sim) {
+            Ok(report) => print!("{}", report),
+            Err(e) => {
+                eprintln!("ERR: {}", e);
+                std::process::exit(1);
+            }
+        }
         return;
     }
     if cli_args.iter().any(|a| a == "--check-env") {
@@ -155,6 +174,18 @@ fn main() {
                 (lucy_engine::config::ModelFamily::Qwen38FlashNext125B, 4) => {
                     lucy_engine::fn_qwen4_tp4::run_fn_tp4_serve(
                         &plan.model_dir, [plan.devices[0], plan.devices[1], plan.devices[2], plan.devices[3]], &plan.bind, &plan.model_name, plan.max_slots, plan.max_seq
+                    )
+                }
+                (lucy_engine::config::ModelFamily::Mistral5_95B, 4) => {
+                    let gpus_csv: String = plan.devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+                    lucy_engine::nemochonk_tp4::run_nemochonk_serve_cli(
+                        &plan.model_dir, &gpus_csv, &plan.bind, plan.max_seq, &plan.model_name
+                    )
+                }
+                (lucy_engine::config::ModelFamily::MuseGlimmer30B, 1 | 2 | 4) => {
+                    let gpus_csv: String = plan.devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+                    lucy_engine::muse_glimmer_tp4::run_muse_glimmer_serve_cli(
+                        &plan.model_dir, &gpus_csv, &plan.bind, plan.max_seq, &plan.model_name
                     )
                 }
                 _ => Err(format!("unsupported dispatch: {:?} TP{}", plan.model_family, plan.tp_size)),

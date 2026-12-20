@@ -1,18 +1,30 @@
 # Contributing to Lucy Engine
 
-Contributions, hardware compatibility reports, and kernel/runtime PRs are welcome.
+Contributions of all kinds are welcome — especially **cross-GPU hardware benchmarks**, bug reports, CUDA kernel optimizations (`sm_60` / `sm_70` / `sm_75+`), and new model backends.
 
-## Before Opening a Pull Request
+## 1. Submitting a Hardware Benchmark PR
 
-1. **Zero external runtime dependencies**: Keep the Rust engine stdlib-only (`rust/Cargo.toml`) so the release binary stays compact and Python-free.
-2. **Verify CPU unit tests**:
-   ```bash
-   cd rust && cargo test --lib
-   ```
-3. **Verify CUDA build** on your target architecture (`./build.sh auto` or explicit `v100-nvlink`, `p100`, `sm80`, `sm89`, `sm90`, `sm120`, `sm121`).
-4. **Benchmark transparency**: For performance changes, include exact GPU model, clocks/power limit, quantization format, and end-to-end OpenAI HTTP/SSE numbers following [docs/BENCHMARK_SPEC.md](docs/BENCHMARK_SPEC.md).
-5. **Clean-room code & assets**: Submit only original MIT-compatible code and cleanly attributed assets.
+The easiest way to help is sharing reproducible measurements on GPUs we do not have in-house (e.g., **V100 PCIe**, **P100**, **P40**, **T4**, **RTX 3090/4090**, **A100**, **H100**):
 
-## License
+1. Run `./lucy-engine doctor` to capture driver, GPU compute capability, interconnect, and VRAM.
+2. Run `python3 benchmarks/lucy_bench.py --base-url http://127.0.0.1:<port> --model <name> --tracks c1`.
+3. Add your row to [docs/community.md](docs/community.md) and open a Pull Request.
 
-By contributing, you agree that your contributions will be licensed under the [MIT License](LICENSE).
+## 2. Building & Running Tests
+
+```bash
+# CPU-only unit tests (works on any machine without GPUs):
+cargo test --manifest-path rust/Cargo.toml --lib
+
+# Full CUDA + Rust build (auto-detects local GPU arch):
+./build.sh auto
+
+# CUDA unit tests:
+cargo test --manifest-path rust/Cargo.toml --release --features cuda --lib
+```
+
+## 3. Guidelines
+
+- **Zero external Rust crates**: `rust/Cargo.toml` intentionally keeps zero third-party dependencies so builds stay fast and self-contained.
+- **Verify fidelity before speed**: Any quantization or speculative decoding change must preserve `T=0.0` parity (`0` mismatch) and lossless `T > 0` marginal distribution equivalence.
+- **Measurement transparency**: Report end-to-end HTTP/SSE `tok/s`, hardware clocks (stock vs OC), context window, and `0 NaN` / `0 Xid` status.
